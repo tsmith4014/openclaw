@@ -1,8 +1,8 @@
 # USER.md - About Your Human
 
-- **Name:** Chad Thompson Smith _(inferred from workspace path; confirm)_
-- **What to call them:** Chad _(confirm preferred)_
-- **Pronouns:** _(optional; not set)_
+- **Name:** Chad Thompson Smith
+- **What to call them:** Chad
+- **Pronouns:** he/him
 - **Timezone:** America/Chicago
 - **Notes:**
   - Likes direct, practical collaboration.
@@ -10,8 +10,9 @@
 
 ## Context
 
-- Current focus: initializing this OpenClaw workspace and establishing identity/memory hygiene.
+- Current focus: financial research/monitoring setup using OpenClaw + heartbeat automation.
 - Preference: move from planning to execution quickly.
+- Interest: ongoing assessment of financial instruments and market conditions.
 
 ---
 
