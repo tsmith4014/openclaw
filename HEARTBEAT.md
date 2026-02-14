@@ -1,0 +1,45 @@
+# HEARTBEAT.md
+
+Financial monitoring heartbeat (lean v1).
+
+## Purpose
+Catch meaningful market state changes with low token burn.
+
+## When to run checks (America/Chicago)
+- 02:15 — London open context pulse
+- 08:30 — US open pulse
+- 09:15 — US open follow-up
+- 11:45 — Europe close context pulse
+- 15:00 — US close pulse
+- 15:45 — US close follow-up + EOD summary
+
+If current time is outside these windows, do not run a full market pass; return HEARTBEAT_OK unless there is an outstanding unresolved alert.
+
+## Instruments (v1)
+- SLV, GLD
+- SPY (SPX proxy), QQQ (Nasdaq proxy), IWV (Russell 3000 proxy)
+- BTC-USD
+- DXY proxy (if unavailable, UUP proxy)
+- ^VIX
+
+## Trigger checks
+1) Fib breach levels (SLV priority)
+2) Volume anomaly vs rolling baseline
+3) Volatility regime shift (VIX + realized vol proxy)
+4) Correlation break (SLV vs SPY/QQQ/DXY proxies)
+5) Unusual options activity for SLV (volume/OI anomalies, notable call/put skew)
+
+## Alert policy
+- Post every trigger to Slack (for calibration phase).
+- Mark CRITICAL when major level breach + (volume OR volatility confirmation).
+- Otherwise post standard trigger alert.
+
+## Output format
+- Traffic light: Bull / Neutral / Bear
+- Confidence: 0-100
+- Top 3 drivers
+- Expanded detail only on trigger events and at 15:45 EOD pass
+
+## Token discipline
+- Keep heartbeat output concise unless trigger detected.
+- If no trigger and no window event: HEARTBEAT_OK
