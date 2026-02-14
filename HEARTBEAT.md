@@ -10,6 +10,8 @@ Catch meaningful market state changes with low token burn.
 - 08:30 — US open pulse
 - 09:15 — US open follow-up
 - 11:45 — Europe close context pulse
+- 12:00 — Midday pre-break pulse
+- 14:30 — Midday post-break pulse
 - 15:00 — US close pulse
 - 15:45 — US close follow-up + EOD summary
 

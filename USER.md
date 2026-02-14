@@ -16,6 +16,7 @@
 - Interest: ongoing assessment of financial instruments and market conditions.
 - Trades SLV options; wants unusual options activity checks included.
 - Prefers lean/no-fee tooling first, with evolution toward stronger tooling over time.
+- Trading preference: conservative, higher-probability setups; fewer trades and small consistent wins.
 
 ---
 
