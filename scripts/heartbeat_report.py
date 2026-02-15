@@ -42,6 +42,8 @@ BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartb
 UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
+UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC = 0.25
+UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC = 0.75
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_BUDGET_PRESSURE_MAX = 5
 UNIVERSE_BATCH_MIN_NORMAL = 6
@@ -409,30 +411,44 @@ def analyze_universe_batch(state):
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
 
     deepened = 0
+    deepen_budget_skips = 0
+    deepen_targets_left = len(deepen_map)
     for row in coarse:
         final = dict(row)
-        # Leave a little headroom so deepening does not blow the budget.
-        if (row["ticker"], row["sym"]) in deepen_map and (time.monotonic() - start) < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.9):
-            try:
-                d = parse_daily(row["sym"], timeout=1.0)
-                if len(d) >= 60:
-                    closes = [x["close"] for x in d]
-                    final["r1"] = pct(closes[-1], closes[-2])
-                    sma20 = statistics.fmean(closes[-20:])
-                    sma50 = statistics.fmean(closes[-50:])
-                    score = 0
-                    if closes[-1] > sma20:
-                        score += 1
-                    if sma20 > sma50:
-                        score += 1
-                    if final["r1"] > 1.25:
-                        score += 1
-                    if final["r1"] < -1.25:
-                        score -= 1
-                    final["score"] = score
-                    deepened += 1
-            except Exception:
-                pass
+        key = (row["ticker"], row["sym"])
+        # Leave headroom so deepening cannot blow the scan budget.
+        if key in deepen_map:
+            remaining_budget = UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start)
+            if remaining_budget <= UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC:
+                deepen_budget_skips += 1
+                deepen_targets_left = max(0, deepen_targets_left - 1)
+            else:
+                per_daily_timeout = clamp(
+                    remaining_budget / max(1, deepen_targets_left + 1),
+                    UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC,
+                    UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC,
+                )
+                deepen_targets_left = max(0, deepen_targets_left - 1)
+                try:
+                    d = parse_daily(row["sym"], timeout=per_daily_timeout)
+                    if len(d) >= 60:
+                        closes = [x["close"] for x in d]
+                        final["r1"] = pct(closes[-1], closes[-2])
+                        sma20 = statistics.fmean(closes[-20:])
+                        sma50 = statistics.fmean(closes[-50:])
+                        score = 0
+                        if closes[-1] > sma20:
+                            score += 1
+                        if sma20 > sma50:
+                            score += 1
+                        if final["r1"] > 1.25:
+                            score += 1
+                        if final["r1"] < -1.25:
+                            score -= 1
+                        final["score"] = score
+                        deepened += 1
+                except Exception:
+                    pass
         leaders.append({"ticker": final["ticker"], "r1": final["r1"], "score": final["score"], "bucket": final["bucket"]})
 
     elapsed = time.monotonic() - start
@@ -468,6 +484,7 @@ def analyze_universe_batch(state):
         "attempted": attempted,
         "processed": len(coarse),
         "deepened": deepened,
+        "deepenBudgetSkips": deepen_budget_skips,
         "timedOut": timed_out_hard,
         "timeoutStreak": state.get("universeTimeoutStreak", 0),
         "budgetHit": timed_out,
@@ -538,6 +555,17 @@ def calibration_outcome(row):
     return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1) or (row.get("should_alert", 0) == 1)) else 0.0
 
 
+def calibration_outcome_horizon(rows, idx):
+    # Actionable-signal quality should reward persistence, not one-off noise.
+    if idx + 1 >= len(rows):
+        return None
+    next1 = calibration_outcome(rows[idx + 1])
+    if idx + 2 >= len(rows):
+        return next1
+    next2 = calibration_outcome(rows[idx + 2])
+    return (next1 * 0.7) + (next2 * 0.3)
+
+
 def empirical_quality_from_rows(rows, raw_conf, window=90):
     # Use recent history only for regime-sensitivity.
     recent = rows[-window:] if len(rows) > window else rows
@@ -547,8 +575,9 @@ def empirical_quality_from_rows(rows, raw_conf, window=90):
     pairs = []
     for i in range(len(recent) - 1):
         cur = recent[i]
-        nxt = recent[i + 1]
-        outcome = calibration_outcome(nxt)
+        outcome = calibration_outcome_horizon(recent, i)
+        if outcome is None:
+            continue
         pairs.append((float(cur["confidence"]), outcome))
 
     lo = max(40.0, raw_conf - 7.0)
@@ -585,8 +614,9 @@ def empirical_quality_details_from_rows(rows, raw_conf, window=90):
     pairs = []
     for i in range(len(recent) - 1):
         cur = recent[i]
-        nxt = recent[i + 1]
-        outcome = calibration_outcome(nxt)
+        outcome = calibration_outcome_horizon(recent, i)
+        if outcome is None:
+            continue
         pairs.append((float(cur["confidence"]), outcome))
 
     lo = max(40.0, raw_conf - 7.0)
@@ -618,8 +648,9 @@ def compute_calibration_from_rows(rows, min_samples=30):
     n = len(rows)
     for i in range(n - 1):
         cur = rows[i]
-        nxt = rows[i + 1]
-        outcome = calibration_outcome(nxt)
+        outcome = calibration_outcome_horizon(rows, i)
+        if outcome is None:
+            continue
 
         # Recency weighting prevents stale history from dominating calibration.
         recency = 0.985 ** (n - 2 - i)
@@ -677,6 +708,7 @@ def compute_calibration_from_rows(rows, min_samples=30):
         "hiRate": round(hi_rate, 3),
         "loRate": round(lo_rate, 3),
         "lift": round(lift, 3),
+        "outcomeMode": "next_run_70_next2_30",
     }
 
 

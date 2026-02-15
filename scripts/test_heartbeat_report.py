@@ -195,6 +195,27 @@ class CalibrationQualityTests(unittest.TestCase):
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         self.assertIsNotNone(cal)
 
+    def test_outcome_horizon_blends_next_two_runs(self):
+        rows = [
+            {"confidence": 55, "trigger_count": 0, "critical": 0, "should_alert": 0},
+            {"confidence": 56, "trigger_count": 1, "critical": 0, "should_alert": 0},
+            {"confidence": 57, "trigger_count": 0, "critical": 0, "should_alert": 0},
+        ]
+        out = hr.calibration_outcome_horizon(rows, 0)
+        self.assertAlmostEqual(out, 0.7, places=4)
+
+    def test_calibration_reports_outcome_mode(self):
+        rows = []
+        for i in range(40):
+            rows.append({
+                "confidence": 45 + i,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        self.assertEqual(cal.get("outcomeMode"), "next_run_70_next2_30")
+
 
 if __name__ == "__main__":
     unittest.main()
