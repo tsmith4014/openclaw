@@ -29,6 +29,20 @@ class HeartbeatCalibrationTests(unittest.TestCase):
 
 
 class RotatingBatchTests(unittest.TestCase):
+    def test_calibration_reports_effective_samples_and_brier(self):
+        rows = []
+        for i in range(50):
+            rows.append({
+                "confidence": 45 + i % 30,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 4 == 0 else 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        self.assertIn("effectiveSamples", cal)
+        self.assertIn("brier", cal)
+        self.assertGreater(cal["effectiveSamples"], 0)
+
     def test_unhealthy_bucket_gets_deprioritized_but_not_removed(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -71,6 +85,16 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 8)
 
+    def test_budget_pressure_reduces_batch_by_one(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBudgetPressure": 2,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 8)
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_weak_or_inverted_fit_is_damped(self):
@@ -100,6 +124,23 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
         self.assertTrue(40 <= adjusted <= 85)
+
+
+    def test_high_brier_is_treated_as_weak_signal(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.1,
+            "samples": 160,
+            "effectiveSamples": 110.0,
+            "observedRate": 0.45,
+            "r2": 0.6,
+            "lift": 0.09,
+            "brier": 0.31,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(67, cal)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
+
 
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []

@@ -43,6 +43,7 @@ UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
+UNIVERSE_BUDGET_PRESSURE_MAX = 5
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 2
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
@@ -154,6 +155,7 @@ def load_state():
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
         "universeTimeoutStreak": 0,
+        "universeBudgetPressure": 0,
         "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeLastAlloc": {"SPX": 0, "NDX": 0, "R3K": 0},
     }
@@ -279,9 +281,12 @@ def fetch_yahoo_options_summary(symbol="SLV"):
 def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
+    budget_pressure = int(state.get("universeBudgetPressure", 0))
     target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), 6, 12))
     # If we are in a timeout streak, shave the active batch slightly to protect budget while still rotating coverage.
     if timeout_streak >= 2:
+        target_batch = int(clamp(target_batch - 1, 6, 12))
+    if budget_pressure >= 2:
         target_batch = int(clamp(target_batch - 1, 6, 12))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
@@ -388,6 +393,7 @@ def analyze_universe_batch(state):
             "bucketHits": bucket_hits,
             "bucketCap": bucket_caps,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
+            "budgetPressure": state.get("universeBudgetPressure", 0),
             "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
         return [], [], meta
@@ -438,6 +444,12 @@ def analyze_universe_batch(state):
         if attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.70):
             state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
 
+    prev_pressure = int(state.get("universeBudgetPressure", 0))
+    if timed_out:
+        state["universeBudgetPressure"] = min(UNIVERSE_BUDGET_PRESSURE_MAX, prev_pressure + 1)
+    elif elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.75):
+        state["universeBudgetPressure"] = max(0, prev_pressure - 1)
+
     fail_streak = state.get("universeBucketFailStreak", {})
     for b in UNIVERSE_BUCKETS.keys():
         if bucket_attempts.get(b, 0) > 0 and bucket_hits.get(b, 0) == 0:
@@ -461,6 +473,7 @@ def analyze_universe_batch(state):
         "bucketHits": bucket_hits,
         "bucketCap": bucket_caps,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
+        "budgetPressure": state.get("universeBudgetPressure", 0),
         "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
     return leaders[:3], laggards[:3], meta
@@ -584,6 +597,8 @@ def compute_calibration_from_rows(rows, min_samples=30):
         return None
 
     w_sum = sum(w for _, _, w in samples)
+    w2_sum = sum(w * w for _, _, w in samples)
+    eff_n = (w_sum * w_sum / w2_sum) if w2_sum > 1e-9 else float(len(samples))
     x_bar = sum(x * w for x, _, w in samples) / w_sum
     y_bar = sum(y * w for _, y, w in samples) / w_sum
 
@@ -606,13 +621,22 @@ def compute_calibration_from_rows(rows, min_samples=30):
     lo_rate = (sum(y * w for y, w in lo) / sum(w for _, w in lo)) if lo and sum(w for _, w in lo) > 0 else y_bar
     lift = hi_rate - lo_rate
 
+    # Weighted Brier score on naive confidence->probability mapping.
+    brier_num = 0.0
+    for x, y, w in samples:
+        p = clamp((x - 40.0) / 45.0, 0.05, 0.95)
+        brier_num += w * ((p - y) ** 2)
+    brier = (brier_num / w_sum) if w_sum > 0 else 0.25
+
     return {
         "slope": slope,
         "intercept": intercept,
         "samples": len(samples),
+        "effectiveSamples": round(eff_n, 1),
         "observedRate": y_bar,
         "r2": r2,
         "weightedSum": round(w_sum, 3),
+        "brier": round(brier, 4),
         "hiRate": round(hi_rate, 3),
         "loRate": round(lo_rate, 3),
         "lift": round(lift, 3),
@@ -654,11 +678,18 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     base_adj = target - raw_conf
 
     # Sample-aware damping + fit-quality damping for noisy calibration windows.
-    sample_factor = clamp(cal.get("samples", 0) / 120.0, 0.35, 1.0)
+    eff_samples = cal.get("effectiveSamples", cal.get("samples", 0))
+    sample_factor = clamp(eff_samples / 120.0, 0.35, 1.0)
     fit_factor = clamp(0.22 + cal.get("r2", 0.0), 0.22, 1.0)
+    brier = cal.get("brier")
+    reliability_factor = 1.0
+    if isinstance(brier, (int, float)):
+        # Lower factor when historical confidence mapping has poor reliability.
+        reliability_factor = clamp((0.30 - float(brier)) / 0.16, 0.35, 1.0)
+    fit_factor *= reliability_factor
 
     status = "ok"
-    if cal.get("slope", 0.0) <= 0 or cal.get("lift", 0.0) < 0.03:
+    if cal.get("slope", 0.0) <= 0 or cal.get("lift", 0.0) < 0.03 or (isinstance(brier, (int, float)) and brier >= 0.27):
         # Inverted/flat fit or tiny confidence-separation lift means weak calibration signal.
         status = "weak-signal"
         fit_factor = min(fit_factor, 0.35)
@@ -678,6 +709,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),
         "fitFactor": round(fit_factor, 3),
+        "reliabilityFactor": round(reliability_factor, 3),
+        "effectiveSamples": eff_samples,
+        "brier": brier,
         "weightedSamples": cal.get("weightedSum"),
         "lift": cal.get("lift"),
         "hiRate": cal.get("hiRate"),
@@ -800,6 +834,7 @@ def main():
             "universeBatchSize": state.get("universeBatchSize", 8),
             "universeBucketCursor": state.get("universeBucketCursor", 0),
             "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
+            "universeBudgetPressure": state.get("universeBudgetPressure", 0),
             "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
         }
