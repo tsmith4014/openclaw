@@ -82,6 +82,16 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def step_toward(current, target, step=1):
+    cur = int(current)
+    tgt = int(target)
+    if cur < tgt:
+        return min(cur + step, tgt)
+    if cur > tgt:
+        return max(cur - step, tgt)
+    return cur
+
+
 def fetch_csv(url, timeout=3.0, allow_stale=True):
     if url in _FETCH_CACHE:
         return _FETCH_CACHE[url]
@@ -892,6 +902,10 @@ def blend_calibrations(base_cal, recent_cal):
         "outcomeMode": recent_cal.get("outcomeMode", base_cal.get("outcomeMode", "next_run_70_next2_30")),
         "mode": "blended-base-recent",
         "blendWeights": {"base": round(w_base, 3), "recent": round(w_recent, 3)},
+        "blendDiagnostics": {
+            "slopeDelta": round(abs(float(recent_cal.get("slope", 0.0)) - float(base_cal.get("slope", 0.0))), 4),
+            "liftDelta": round(abs(float(recent_cal.get("lift", 0.0)) - float(base_cal.get("lift", 0.0))), 4),
+        },
     }
     return out
 
@@ -935,6 +949,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     timeout_hits = 0
     soft_stop_hits = 0
+    batch_sizes = []
+    attempted_counts = []
+    processed_counts = []
+    broad_coverage_hits = 0
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     run_count = 0
@@ -951,6 +969,20 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 timeout_hits += 1
             if scan.get("softBudgetStop"):
                 soft_stop_hits += 1
+
+            bs = scan.get("batchSize")
+            at = scan.get("attempted")
+            pr = scan.get("processed")
+            if isinstance(bs, (int, float)) and bs > 0:
+                batch_sizes.append(float(bs))
+            if isinstance(at, (int, float)) and at >= 0:
+                attempted_counts.append(float(at))
+            if isinstance(pr, (int, float)) and pr >= 0:
+                processed_counts.append(float(pr))
+
+            if all((bucket_attempts.get(b, 0) or 0) >= 1 for b in UNIVERSE_BUCKETS.keys()):
+                broad_coverage_hits += 1
+
             for b in UNIVERSE_BUCKETS.keys():
                 attempts[b] += float(bucket_attempts.get(b, 0) or 0)
                 hits[b] += float(bucket_hits.get(b, 0) or 0)
@@ -975,6 +1007,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
         deepen_cap = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
     else:
         deepen_cap = UNIVERSE_DAILY_DEEPEN_LIMIT
+
+    avg_batch = statistics.fmean(batch_sizes) if batch_sizes else 0.0
+    avg_attempted = statistics.fmean(attempted_counts) if attempted_counts else 0.0
+    avg_processed = statistics.fmean(processed_counts) if processed_counts else 0.0
+    processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
+    broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
+
+    target = avg_batch if avg_batch > 0 else UNIVERSE_BATCH_MIN_NORMAL
+    if timeout_rate >= 0.30:
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+    elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
+        target = target + 1
+    recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
 
     total_attempts = sum(attempts.values())
     coverage_bias = {}
@@ -1011,6 +1056,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "coverageHealth": coverage_health,
         "timeoutRate": round(timeout_rate, 3),
         "softBudgetStopRate": round(soft_stop_rate, 3),
+        "avgBatchSize": round(avg_batch, 2),
+        "avgAttempted": round(avg_attempted, 2),
+        "avgProcessed": round(avg_processed, 2),
+        "processedRatio": round(processed_ratio, 3),
+        "broadCoverageRate": round(broad_coverage_rate, 3),
+        "recommendedBatchSize": recommended_batch_size,
         "sampleRuns": run_count,
     }
 
@@ -1187,6 +1238,17 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     monotonicity_factor, monotonicity_meta = confidence_monotonicity_factor(rows or [])
     fit_factor *= monotonicity_factor
 
+    blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
+    slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
+    lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
+    stability_factor = 1.0
+    if cal.get("mode") == "blended-base-recent":
+        # If calibration windows diverge sharply, taper influence to avoid overreacting to unstable history.
+        slope_stability = clamp(1.0 - (slope_delta / 0.06), 0.45, 1.0)
+        lift_stability = clamp(1.0 - (lift_delta / 0.20), 0.45, 1.0)
+        stability_factor = min(slope_stability, lift_stability)
+        fit_factor *= stability_factor
+
     status = "ok"
     if (
         cal.get("slope", 0.0) <= 0
@@ -1241,6 +1303,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "recentLiftFactor": round(recent_lift_factor, 3),
         "distributionFactor": round(distribution_factor, 3),
         "distributionStats": dist,
+        "stabilityFactor": round(stability_factor, 3),
         "monotonicityFactor": round(monotonicity_factor, 3),
         "monotonicityMeta": monotonicity_meta,
         "effectiveSamples": eff_samples,
@@ -1383,6 +1446,13 @@ def main():
     state["universeDeepenCap"] = runtime_tuning.get("deepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT)
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
+
+    rec_batch = runtime_tuning.get("recommendedBatchSize")
+    if isinstance(rec_batch, (int, float)):
+        current_batch = int(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE))
+        ceiling = int(state.get("universeBatchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT))
+        target_batch = int(clamp(rec_batch, UNIVERSE_BATCH_MIN_STRESSED, ceiling))
+        state["universeBatchSize"] = step_toward(current_batch, target_batch, step=1)
 
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.72 + raw_conf * 0.28)

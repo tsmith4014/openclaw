@@ -217,6 +217,32 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(blended["intercept"], base["intercept"])
         self.assertGreater(blended["r2"], base["r2"])
         self.assertGreater(blended["blendWeights"]["recent"], 0.3)
+        self.assertIn("blendDiagnostics", blended)
+
+    def test_blend_instability_reduces_calibration_influence(self):
+        stable_cal = {
+            "slope": 0.08,
+            "intercept": 0.05,
+            "samples": 150,
+            "effectiveSamples": 120.0,
+            "observedRate": 0.55,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.17,
+            "mode": "blended-base-recent",
+            "blendDiagnostics": {"slopeDelta": 0.01, "liftDelta": 0.02},
+        }
+        unstable_cal = dict(stable_cal)
+        unstable_cal["blendDiagnostics"] = {"slopeDelta": 0.10, "liftDelta": 0.28}
+
+        _, stable_meta = hr.apply_confidence_calibration(66, stable_cal, rows=[])
+        adjusted, meta = hr.apply_confidence_calibration(66, unstable_cal, rows=[])
+
+        self.assertLess(meta.get("stabilityFactor", 1.0), stable_meta.get("stabilityFactor", 1.0))
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), abs(stable_meta.get("adjustment", 0)))
+        self.assertTrue(40 <= adjusted <= 85)
 
     def test_weak_or_inverted_fit_is_damped(self):
         cal = {
@@ -528,6 +554,33 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertEqual(tuning["coverageHealth"]["SPX"], 0.0)
         self.assertEqual(tuning["coverageBias"]["SPX"], 0)
+
+    def test_runtime_tuning_surfaces_recommended_batch_size(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(10):
+            payload = {
+                "universeScan": {
+                    "batchSize": 12,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": True,
+                    "budgetHit": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertIn("recommendedBatchSize", tuning)
+        self.assertLessEqual(tuning["recommendedBatchSize"], 8)
+        self.assertLessEqual(tuning["recommendedBatchSize"], tuning["batchCeiling"])
 
     def test_runtime_tuning_reduces_deepen_cap_under_timeout_pressure(self):
         conn = hr.sqlite3.connect(":memory:")
