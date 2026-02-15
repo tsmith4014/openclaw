@@ -95,6 +95,17 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 8)
 
+    def test_severe_timeout_pressure_allows_lower_floor(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 5,
+            "universeTimeoutStreak": 3,
+            "universeBudgetPressure": 4,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 5)
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_weak_or_inverted_fit_is_damped(self):
@@ -155,6 +166,8 @@ class CalibrationQualityTests(unittest.TestCase):
         adjusted, meta = hr.apply_confidence_calibration(62, cal, rows)
         self.assertIn("empiricalQuality", meta)
         self.assertIsNotNone(meta.get("empiricalQuality"))
+        self.assertIsNotNone(meta.get("empiricalSupport"))
+        self.assertIsNotNone(meta.get("empiricalStderr"))
         self.assertTrue(40 <= adjusted <= 85)
 
     def test_empirical_quality_uses_bin_fallback_when_local_sparse(self):

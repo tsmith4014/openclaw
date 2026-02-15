@@ -44,6 +44,8 @@ UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_BUDGET_PRESSURE_MAX = 5
+UNIVERSE_BATCH_MIN_NORMAL = 6
+UNIVERSE_BATCH_MIN_STRESSED = 5
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 2
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
@@ -282,12 +284,13 @@ def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
     budget_pressure = int(state.get("universeBudgetPressure", 0))
-    target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), 6, 12))
+    min_batch = UNIVERSE_BATCH_MIN_STRESSED if (timeout_streak >= 3 or budget_pressure >= 4) else UNIVERSE_BATCH_MIN_NORMAL
+    target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), min_batch, 12))
     # If we are in a timeout streak, shave the active batch slightly to protect budget while still rotating coverage.
     if timeout_streak >= 2:
-        target_batch = int(clamp(target_batch - 1, 6, 12))
+        target_batch = int(clamp(target_batch - 1, min_batch, 12))
     if budget_pressure >= 2:
-        target_batch = int(clamp(target_batch - 1, 6, 12))
+        target_batch = int(clamp(target_batch - 1, min_batch, 12))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
         return []
@@ -438,11 +441,11 @@ def analyze_universe_batch(state):
         new_streak = min(UNIVERSE_TIMEOUT_STREAK_MAX, prev_streak + 1)
         state["universeTimeoutStreak"] = new_streak
         if new_streak >= 2:
-            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, 6, 12))
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, UNIVERSE_BATCH_MIN_STRESSED, 12))
     else:
         state["universeTimeoutStreak"] = 0
         if attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.70):
-            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, UNIVERSE_BATCH_MIN_NORMAL, 12))
 
     prev_pressure = int(state.get("universeBudgetPressure", 0))
     if timed_out:
@@ -573,6 +576,40 @@ def empirical_quality_from_rows(rows, raw_conf, window=90):
     return est_local if est_local is not None else est_bin
 
 
+def empirical_quality_details_from_rows(rows, raw_conf, window=90):
+    q = empirical_quality_from_rows(rows, raw_conf, window=window)
+    if q is None:
+        return None
+
+    recent = rows[-window:] if len(rows) > window else rows
+    pairs = []
+    for i in range(len(recent) - 1):
+        cur = recent[i]
+        nxt = recent[i + 1]
+        outcome = calibration_outcome(nxt)
+        pairs.append((float(cur["confidence"]), outcome))
+
+    lo = max(40.0, raw_conf - 7.0)
+    hi = min(85.0, raw_conf + 7.0)
+    local = [y for x, y in pairs if lo <= x <= hi]
+    if len(local) < 8:
+        local = []
+
+    bin_w = 5.0
+    bins = {}
+    for x, y in pairs:
+        b = int((x // bin_w) * bin_w)
+        bins.setdefault(b, []).append(y)
+    b0 = int((raw_conf // bin_w) * bin_w)
+    bin_vals = bins.get(b0, []) + bins.get(b0 - int(bin_w), []) + bins.get(b0 + int(bin_w), [])
+
+    support = len(local) if local else len(bin_vals)
+    # Higher uncertainty => weaker empirical influence.
+    err = math.sqrt((q * (1.0 - q)) / max(1, support))
+    confidence = clamp(1.0 - (err / 0.20), 0.15, 1.0)
+    return {"quality": q, "support": support, "stderr": round(err, 4), "confidence": confidence}
+
+
 def compute_calibration_from_rows(rows, min_samples=30):
     if len(rows) < max(3, min_samples):
         return None
@@ -668,10 +705,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     q = cal["intercept"] + cal["slope"] * raw_conf
     q = clamp(q, 0.10, 0.92)
 
-    empirical_q = empirical_quality_from_rows(rows or [], raw_conf)
+    empirical = empirical_quality_details_from_rows(rows or [], raw_conf)
+    empirical_q = empirical["quality"] if empirical else None
     if empirical_q is not None:
-        # Blend model fit with nearby empirical hit-rate for better calibration.
-        q = (q * 0.65) + (empirical_q * 0.35)
+        # Blend model fit with nearby empirical hit-rate; dynamic weight avoids noisy overfit.
+        empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
+        q = (q * (1.0 - empirical_weight)) + (empirical_q * empirical_weight)
 
     # Conservative mapping: calibration nudges confidence, never dominates.
     target = round(42 + q * 42)  # 46..81 typical
@@ -705,6 +744,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
         "empiricalQuality": round(empirical_q, 3) if empirical_q is not None else None,
+        "empiricalSupport": empirical.get("support") if empirical else None,
+        "empiricalStderr": empirical.get("stderr") if empirical else None,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),
