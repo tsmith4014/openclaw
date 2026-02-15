@@ -155,6 +155,7 @@ def load_state():
         "universeBucketCursor": 0,
         "universeTimeoutStreak": 0,
         "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+        "universeLastAlloc": {"SPX": 0, "NDX": 0, "R3K": 0},
     }
 
 
@@ -277,7 +278,11 @@ def fetch_yahoo_options_summary(symbol="SLV"):
 
 def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
+    timeout_streak = int(state.get("universeTimeoutStreak", 0))
     target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), 6, 12))
+    # If we are in a timeout streak, shave the active batch slightly to protect budget while still rotating coverage.
+    if timeout_streak >= 2:
+        target_batch = int(clamp(target_batch - 1, 6, 12))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
         return []
@@ -322,6 +327,7 @@ def build_rotating_batch(state):
 
     state["universeOffsets"] = offsets
     state["universeBucketCursor"] = (cursor + 1) % len(bucket_names)
+    state["universeLastAlloc"] = alloc
     return batch
 
 
@@ -336,13 +342,18 @@ def analyze_universe_batch(state):
     bucket_attempts = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
     bucket_hits = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
 
-    bucket_cap = int(clamp(math.ceil(len(batch) / max(1, len(UNIVERSE_BUCKETS))), UNIVERSE_MIN_ATTEMPTS_PER_BUCKET, UNIVERSE_MAX_ATTEMPTS_PER_BUCKET))
+    last_alloc = state.get("universeLastAlloc", {})
+    default_cap = int(clamp(math.ceil(len(batch) / max(1, len(UNIVERSE_BUCKETS))), UNIVERSE_MIN_ATTEMPTS_PER_BUCKET, UNIVERSE_MAX_ATTEMPTS_PER_BUCKET))
+    bucket_caps = {
+        b: int(clamp(last_alloc.get(b, default_cap), UNIVERSE_MIN_ATTEMPTS_PER_BUCKET, UNIVERSE_MAX_ATTEMPTS_PER_BUCKET))
+        for b in UNIVERSE_BUCKETS.keys()
+    }
 
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
-        if bucket_attempts.get(bucket_name, 0) >= bucket_cap:
+        if bucket_attempts.get(bucket_name, 0) >= bucket_caps.get(bucket_name, default_cap):
             continue
         attempted += 1
         bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
@@ -375,14 +386,16 @@ def analyze_universe_batch(state):
             "timedOut": timed_out_hard,
             "bucketAttempts": bucket_attempts,
             "bucketHits": bucket_hits,
-            "bucketCap": bucket_cap,
+            "bucketCap": bucket_caps,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
             "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
         return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
-    deepen_limit = min(UNIVERSE_DAILY_DEEPEN_LIMIT, max(1, len(coarse) // 3 + 1))
+    timeout_streak = int(state.get("universeTimeoutStreak", 0))
+    deepen_ceiling = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - min(2, timeout_streak))
+    deepen_limit = min(deepen_ceiling, max(1, len(coarse) // 3 + 1))
     deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:deepen_limit]
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
 
@@ -446,7 +459,7 @@ def analyze_universe_batch(state):
         "elapsedSec": round(elapsed, 3),
         "bucketAttempts": bucket_attempts,
         "bucketHits": bucket_hits,
-        "bucketCap": bucket_cap,
+        "bucketCap": bucket_caps,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
         "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
@@ -587,6 +600,12 @@ def compute_calibration_from_rows(rows, min_samples=30):
     if y_var > 1e-9:
         r2 = clamp((cov * cov) / (var * y_var), 0.0, 1.0)
 
+    hi = [(y, w) for x, y, w in samples if x >= 65.0]
+    lo = [(y, w) for x, y, w in samples if x <= 55.0]
+    hi_rate = (sum(y * w for y, w in hi) / sum(w for _, w in hi)) if hi and sum(w for _, w in hi) > 0 else y_bar
+    lo_rate = (sum(y * w for y, w in lo) / sum(w for _, w in lo)) if lo and sum(w for _, w in lo) > 0 else y_bar
+    lift = hi_rate - lo_rate
+
     return {
         "slope": slope,
         "intercept": intercept,
@@ -594,6 +613,9 @@ def compute_calibration_from_rows(rows, min_samples=30):
         "observedRate": y_bar,
         "r2": r2,
         "weightedSum": round(w_sum, 3),
+        "hiRate": round(hi_rate, 3),
+        "loRate": round(lo_rate, 3),
+        "lift": round(lift, 3),
     }
 
 
@@ -636,8 +658,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     fit_factor = clamp(0.22 + cal.get("r2", 0.0), 0.22, 1.0)
 
     status = "ok"
-    if cal.get("slope", 0.0) <= 0:
-        # Inverted/flat fit usually means weak signal; keep impact minimal.
+    if cal.get("slope", 0.0) <= 0 or cal.get("lift", 0.0) < 0.03:
+        # Inverted/flat fit or tiny confidence-separation lift means weak calibration signal.
         status = "weak-signal"
         fit_factor = min(fit_factor, 0.35)
 
@@ -657,6 +679,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "fitR2": round(cal.get("r2", 0.0), 3),
         "fitFactor": round(fit_factor, 3),
         "weightedSamples": cal.get("weightedSum"),
+        "lift": cal.get("lift"),
+        "hiRate": cal.get("hiRate"),
+        "loRate": cal.get("loRate"),
     }
 
 
@@ -776,6 +801,7 @@ def main():
             "universeBucketCursor": state.get("universeBucketCursor", 0),
             "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
             "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
+            "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
         }
 
     prev_conf = state.get("prevConfidence", 52)

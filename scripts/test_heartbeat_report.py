@@ -61,6 +61,16 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 8)
 
+    def test_timeout_streak_reduces_batch_by_one(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeTimeoutStreak": 2,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 8)
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_weak_or_inverted_fit_is_damped(self):
@@ -70,8 +80,23 @@ class CalibrationQualityTests(unittest.TestCase):
             "samples": 150,
             "observedRate": 0.45,
             "r2": 0.9,
+            "lift": 0.08,
         }
         adjusted, meta = hr.apply_confidence_calibration(70, cal)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
+        self.assertTrue(40 <= adjusted <= 85)
+
+    def test_low_lift_fit_is_treated_as_weak_signal(self):
+        cal = {
+            "slope": 0.01,
+            "intercept": 0.2,
+            "samples": 150,
+            "observedRate": 0.5,
+            "r2": 0.7,
+            "lift": 0.0,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal)
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
         self.assertTrue(40 <= adjusted <= 85)
