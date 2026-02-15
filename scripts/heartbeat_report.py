@@ -147,6 +147,7 @@ def load_state():
         "alertsSent": 0,
         "prevConfidence": 52,
         "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+        "universeBatchSize": 8,
     }
 
 
@@ -269,7 +270,8 @@ def fetch_yahoo_options_summary(symbol="SLV"):
 
 def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
-    per_bucket = max(1, UNIVERSE_SCAN_BATCH_SIZE // max(1, len(UNIVERSE_BUCKETS)))
+    target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), 6, 12))
+    per_bucket = max(1, target_batch // max(1, len(UNIVERSE_BUCKETS)))
     batch = []
     for bucket_name, bucket in UNIVERSE_BUCKETS.items():
         items = list(bucket.items())
@@ -290,9 +292,13 @@ def analyze_universe_batch(state):
     batch = build_rotating_batch(state)
 
     coarse = []
+    attempted = 0
+    timed_out = False
     for bucket_name, ticker, sym in batch:
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
+            timed_out = True
             break
+        attempted += 1
         try:
             q = parse_quote(sym, timeout=1.1)
             if not q:
@@ -303,13 +309,17 @@ def analyze_universe_batch(state):
         except Exception:
             continue
 
+    timed_out_hard = timed_out and attempted < max(4, len(batch) // 2)
+
     if not coarse:
-        return [], []
+        meta = {"batchSize": len(batch), "attempted": attempted, "timedOut": timed_out_hard}
+        return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
     deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:UNIVERSE_DAILY_DEEPEN_LIMIT]
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
 
+    deepened = 0
     for row in coarse:
         final = dict(row)
         if (row["ticker"], row["sym"]) in deepen_map and (time.monotonic() - start) < UNIVERSE_SCAN_TIME_BUDGET_SEC:
@@ -330,13 +340,30 @@ def analyze_universe_batch(state):
                     if final["r1"] < -1.25:
                         score -= 1
                     final["score"] = score
+                    deepened += 1
             except Exception:
                 pass
         leaders.append({"ticker": final["ticker"], "r1": final["r1"], "score": final["score"], "bucket": final["bucket"]})
 
+    elapsed = time.monotonic() - start
+    if timed_out_hard:
+        state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, 6, 12))
+    elif attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.75):
+        state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
+
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
     laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
-    return leaders[:3], laggards[:3]
+    meta = {
+        "batchSize": len(batch),
+        "attempted": attempted,
+        "processed": len(coarse),
+        "deepened": deepened,
+        "timedOut": timed_out_hard,
+        "budgetHit": timed_out,
+        "elapsedSec": round(elapsed, 3),
+        "nextBatchSize": state.get("universeBatchSize", len(batch)),
+    }
+    return leaders[:3], laggards[:3], meta
 
 
 def market_profile_spy(spy_daily, bins=24, lookback=60):
@@ -456,7 +483,12 @@ def apply_confidence_calibration(raw_conf, cal):
 
     # Conservative mapping: calibration nudges confidence, never dominates.
     target = round(42 + q * 42)  # 46..81 typical
-    adj = clamp(target - raw_conf, -8, 6)
+    base_adj = target - raw_conf
+
+    # Sample-aware damping: scale impact up as history matures.
+    sample_factor = clamp(cal.get("samples", 0) / 120.0, 0.35, 1.0)
+    adj = clamp(round(base_adj * sample_factor), -8, 6)
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": "ok",
@@ -464,6 +496,7 @@ def apply_confidence_calibration(raw_conf, cal):
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
         "adjustment": int(adj),
+        "sampleFactor": round(sample_factor, 3),
     }
 
 
@@ -578,6 +611,7 @@ def main():
             "alertsSent": 0,
             "prevConfidence": 52,
             "universeOffsets": state.get("universeOffsets", {"SPX": 0, "NDX": 0, "R3K": 0}),
+            "universeBatchSize": state.get("universeBatchSize", 8),
         }
 
     prev_conf = state.get("prevConfidence", 52)
@@ -604,7 +638,7 @@ def main():
     if should_alert:
         state["alertsSent"] += 1
 
-    leaders, laggards = analyze_universe_batch(state)
+    leaders, laggards, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
     out = {
@@ -620,6 +654,7 @@ def main():
         "optionsMode": options_mode,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
+        "universeScan": universe_scan_meta,
         "marketProfileSPY": mp,
         "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
         "dbPath": DB_PATH,
