@@ -44,13 +44,21 @@ UNIVERSE_SCaffold = {
     "core_assets": ["SLV", "GLD", "BTC", "UUP"],
 }
 
-UNIVERSE_BATCH = {
-    # expanded liquid cross-sector basket; scanned in rotating chunks for speed
-    "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us", "GOOGL": "googl.us",
-    "META": "meta.us", "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us",
-    "LLY": "lly.us", "AVGO": "avgo.us", "COST": "cost.us", "HD": "hd.us", "PG": "pg.us",
-    "V": "v.us", "MA": "ma.us", "AMD": "amd.us", "NFLX": "nflx.us", "BAC": "bac.us",
-    "WMT": "wmt.us", "KO": "ko.us", "PEP": "pep.us", "CVX": "cvx.us", "ORCL": "orcl.us",
+# Balanced cross-index universe buckets (SPX / NDX / Russell proxy set)
+UNIVERSE_BUCKETS = {
+    "SPX": {
+        "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us", "LLY": "lly.us",
+        "HD": "hd.us", "PG": "pg.us", "V": "v.us", "MA": "ma.us", "BAC": "bac.us",
+        "WMT": "wmt.us", "KO": "ko.us", "PEP": "pep.us", "CVX": "cvx.us",
+    },
+    "NDX": {
+        "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us", "GOOGL": "googl.us",
+        "META": "meta.us", "AVGO": "avgo.us", "COST": "cost.us", "AMD": "amd.us", "NFLX": "nflx.us", "ORCL": "orcl.us",
+    },
+    "R3K": {
+        "URI": "uri.us", "FANG": "fang.us", "TT": "tt.us", "AXON": "axon.us", "DECK": "deck.us",
+        "PWR": "pwr.us", "EME": "eme.us", "JBL": "jbl.us", "PODD": "podd.us", "WSM": "wsm.us",
+    },
 }
 
 
@@ -127,7 +135,7 @@ def load_state():
                 return json.load(f)
     except Exception:
         pass
-    return {"date": None, "alertsSent": 0, "prevConfidence": 52, "universeOffset": 0}
+    return {"date": None, "alertsSent": 0, "prevConfidence": 52, "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0}}
 
 
 def save_state(state):
@@ -242,15 +250,22 @@ def fetch_yahoo_options_summary(symbol="SLV"):
 
 def analyze_universe_batch(state):
     leaders = []
-    items = list(UNIVERSE_BATCH.items())
-    n = len(items)
-    offset = int(state.get("universeOffset", 0)) % max(1, n)
-    batch = []
-    for i in range(min(UNIVERSE_SCAN_BATCH_SIZE, n)):
-        batch.append(items[(offset + i) % n])
-    state["universeOffset"] = (offset + len(batch)) % max(1, n)
+    offsets = state.get("universeOffsets", {})
+    per_bucket = max(1, UNIVERSE_SCAN_BATCH_SIZE // 3)
 
-    for ticker, sym in batch:
+    batch = []
+    for bucket_name, bucket in UNIVERSE_BUCKETS.items():
+        items = list(bucket.items())
+        n = len(items)
+        off = int(offsets.get(bucket_name, 0)) % max(1, n)
+        for i in range(min(per_bucket, n)):
+            t, s = items[(off + i) % n]
+            batch.append((bucket_name, t, s))
+        offsets[bucket_name] = (off + min(per_bucket, n)) % max(1, n)
+
+    state["universeOffsets"] = offsets
+
+    for bucket_name, ticker, sym in batch:
         try:
             d = parse_daily(sym)
             if len(d) < 60:
@@ -268,7 +283,7 @@ def analyze_universe_batch(state):
                 score += 1
             if r1 < -1.25:
                 score -= 1
-            leaders.append({"ticker": ticker, "r1": r1, "score": score})
+            leaders.append({"ticker": ticker, "r1": r1, "score": score, "bucket": bucket_name})
         except Exception:
             continue
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
@@ -413,18 +428,30 @@ def main():
             if avg5 and (slv["volume"] / avg5) >= 2.2:
                 triggers.append("SLV unusual options ACTIVITY PROXY: outsized underlying volume shock")
 
+    paid_data_gaps = []
     # Score (stabilized confidence to reduce noisy swings)
     raw_conf = 50 + min(30, len(triggers) * 7)
     if slv and slv["close"] < FIB["slv_down_50"]:
         raw_conf += 4
     if any("Vol regime shift" in t for t in triggers):
         raw_conf += 3
+    if options_mode != "yahoo-chain":
+        raw_conf -= 5
+        paid_data_gaps.append("Options flow quality limited (using proxy/fallback). Paid OPRA-grade feed would improve sweep/flow accuracy.")
+    if data_errors:
+        raw_conf -= min(6, len(data_errors) * 2)
+        paid_data_gaps.append("Data continuity incomplete on some symbols; paid resilient feed would reduce gaps.")
     raw_conf = max(40, min(85, raw_conf))
 
     state = load_state()
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
-        state = {"date": today, "alertsSent": 0, "prevConfidence": 52, "universeOffset": state.get("universeOffset", 0)}
+        state = {
+            "date": today,
+            "alertsSent": 0,
+            "prevConfidence": 52,
+            "universeOffsets": state.get("universeOffsets", {"SPX": 0, "NDX": 0, "R3K": 0}),
+        }
 
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.7 + raw_conf * 0.3)
@@ -452,7 +479,8 @@ def main():
     critical = bool(is_major_fib and (has_vol_confirm or has_volreg_confirm))
 
     trigger_count = len(triggers)
-    should_alert = trigger_count > 0 and (state["alertsSent"] < ALERT_CAP_PER_DAY or critical)
+    base_gate = (trigger_count >= 2 and conf >= 55) or critical
+    should_alert = base_gate and (state["alertsSent"] < ALERT_CAP_PER_DAY or critical)
     if should_alert:
         state["alertsSent"] += 1
 
@@ -476,9 +504,11 @@ def main():
         "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
         "dbPath": DB_PATH,
         "dbBackupPath": BACKUP_DB_PATH,
+        "alertGate": {"baseGate": base_gate, "rule": "trigger_count>=2 and confidence>=55 unless CRITICAL"},
+        "paidDataGaps": paid_data_gaps,
         "notes": [
             "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
-            "Index-universe batch scan active on a liquid cross-sector starter basket."
+            "Balanced cross-index rotating scan active (SPX/NDX/R3K buckets)."
         ]
     }
     try:
