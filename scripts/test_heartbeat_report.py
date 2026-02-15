@@ -228,6 +228,34 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIsNotNone(q)
         self.assertTrue(0.0 <= q <= 1.0)
 
+    def test_empirical_pairs_use_recency_weighting(self):
+        rows = []
+        for i in range(30):
+            rows.append({
+                "confidence": 50 + (i % 10),
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        pairs = hr.build_empirical_quality_pairs(rows, window=30)
+        self.assertGreater(len(pairs), 20)
+        self.assertEqual(len(pairs[0]), 3)
+        self.assertLess(pairs[0][2], pairs[-1][2])
+
+    def test_empirical_quality_details_reports_effective_support(self):
+        rows = []
+        for i in range(45):
+            rows.append({
+                "confidence": 58 + (i % 6),
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 4 == 0 else 0,
+            })
+        d = hr.empirical_quality_details_from_rows(rows, 60, window=45)
+        self.assertIsNotNone(d)
+        self.assertGreater(d.get("support", 0), 0)
+        self.assertIsInstance(d.get("support"), float)
+
     def test_should_alert_counts_as_actionable_outcome(self):
         rows = []
         for i in range(35):

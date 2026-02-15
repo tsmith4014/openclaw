@@ -52,6 +52,8 @@ UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
 UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC = 0.8
+UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC = 0.34
+UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC = 0.24
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -374,6 +376,7 @@ def analyze_universe_batch(state):
     }
 
     pressure = int(state.get("universeBudgetPressure", 0))
+    timeout_streak = int(state.get("universeTimeoutStreak", 0))
     stable_runs = int(state.get("universeStableRuns", 0))
 
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
@@ -384,9 +387,10 @@ def analyze_universe_batch(state):
             continue
         attempted += 1
         bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
-        remaining = max(0.25, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
+        remaining = max(0.20, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
         timeout_cap = UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC if pressure >= 3 else 1.0
-        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), 0.45, timeout_cap)
+        timeout_floor = UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC if (pressure >= 2 or timeout_streak >= 2) else UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC
+        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), timeout_floor, timeout_cap)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
             if not q:
@@ -422,7 +426,6 @@ def analyze_universe_batch(state):
         return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
-    timeout_streak = int(state.get("universeTimeoutStreak", 0))
     deepen_ceiling = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - min(2, timeout_streak))
     if pressure >= 3:
         deepen_ceiling = max(1, deepen_ceiling - 1)
@@ -592,40 +595,49 @@ def calibration_outcome_horizon(rows, idx):
     return (next1 * 0.7) + (next2 * 0.3)
 
 
-def empirical_quality_from_rows(rows, raw_conf, window=90):
-    # Use recent history only for regime-sensitivity.
+def build_empirical_quality_pairs(rows, window=90):
     recent = rows[-window:] if len(rows) > window else rows
     if len(recent) < 20:
-        return None
-
+        return []
     pairs = []
-    for i in range(len(recent) - 1):
+    n = len(recent)
+    for i in range(n - 1):
         cur = recent[i]
         outcome = calibration_outcome_horizon(recent, i)
         if outcome is None:
             continue
-        pairs.append((float(cur["confidence"]), outcome))
+        recency = 0.99 ** (n - 2 - i)
+        pairs.append((float(cur["confidence"]), outcome, recency))
+    return pairs
+
+
+def empirical_quality_from_rows(rows, raw_conf, window=90):
+    pairs = build_empirical_quality_pairs(rows, window=window)
+    if len(pairs) < 20:
+        return None
 
     lo = max(40.0, raw_conf - 7.0)
     hi = min(85.0, raw_conf + 7.0)
-    local = [y for x, y in pairs if lo <= x <= hi]
-    if len(local) < 8:
+    local = [(y, w) for x, y, w in pairs if lo <= x <= hi]
+    local_w_sum = sum(w for _, w in local)
+    if local_w_sum < 8.0:
         local = []
 
     # Confidence-bin estimate for stability when local neighborhood is sparse.
     bin_w = 5.0
     bins = {}
-    for x, y in pairs:
+    for x, y, w in pairs:
         b = int((x // bin_w) * bin_w)
-        bins.setdefault(b, []).append(y)
+        bins.setdefault(b, []).append((y, w))
     b0 = int((raw_conf // bin_w) * bin_w)
     bin_vals = bins.get(b0, []) + bins.get(b0 - int(bin_w), []) + bins.get(b0 + int(bin_w), [])
+    bin_w_sum = sum(w for _, w in bin_vals)
 
     # Bayesian shrinkage toward neutral baseline to reduce noisy swings.
     prior_mean = 0.50
     prior_weight = 10.0
-    est_local = (sum(local) + prior_mean * prior_weight) / (len(local) + prior_weight) if local else None
-    est_bin = (sum(bin_vals) + prior_mean * prior_weight) / (len(bin_vals) + prior_weight) if len(bin_vals) >= 8 else None
+    est_local = ((sum(y * w for y, w in local) + prior_mean * prior_weight) / (local_w_sum + prior_weight)) if local else None
+    est_bin = ((sum(y * w for y, w in bin_vals) + prior_mean * prior_weight) / (bin_w_sum + prior_weight)) if bin_w_sum >= 8.0 else None
     if est_local is not None and est_bin is not None:
         return (est_local * 0.6) + (est_bin * 0.4)
     return est_local if est_local is not None else est_bin
@@ -636,38 +648,39 @@ def empirical_quality_details_from_rows(rows, raw_conf, window=90):
     if q is None:
         return None
 
-    recent = rows[-window:] if len(rows) > window else rows
-    pairs = []
-    for i in range(len(recent) - 1):
-        cur = recent[i]
-        outcome = calibration_outcome_horizon(recent, i)
-        if outcome is None:
-            continue
-        pairs.append((float(cur["confidence"]), outcome))
+    pairs = build_empirical_quality_pairs(rows, window=window)
+    if not pairs:
+        return None
 
     lo = max(40.0, raw_conf - 7.0)
     hi = min(85.0, raw_conf + 7.0)
-    local = [y for x, y in pairs if lo <= x <= hi]
-    if len(local) < 8:
+    local = [(y, w) for x, y, w in pairs if lo <= x <= hi]
+    local_w_sum = sum(w for _, w in local)
+    if local_w_sum < 8.0:
         local = []
 
     bin_w = 5.0
     bins = {}
-    for x, y in pairs:
+    for x, y, w in pairs:
         b = int((x // bin_w) * bin_w)
-        bins.setdefault(b, []).append(y)
+        bins.setdefault(b, []).append((y, w))
     b0 = int((raw_conf // bin_w) * bin_w)
     bin_vals = bins.get(b0, []) + bins.get(b0 - int(bin_w), []) + bins.get(b0 + int(bin_w), [])
 
-    support = len(local) if local else len(bin_vals)
+    active = local if local else bin_vals
+    support = sum(w for _, w in active)
+    support_eff_num = support * support
+    support_eff_den = sum(w * w for _, w in active)
+    support_eff = (support_eff_num / support_eff_den) if support_eff_den > 1e-9 else support
+
     # Higher uncertainty => weaker empirical influence.
-    err = math.sqrt((q * (1.0 - q)) / max(1, support))
+    err = math.sqrt((q * (1.0 - q)) / max(1.0, support_eff))
     confidence = clamp(1.0 - (err / 0.20), 0.15, 1.0)
     conservative_q = clamp(q - min(0.12, 1.28 * err), 0.0, 1.0)
     return {
         "quality": q,
         "conservativeQuality": conservative_q,
-        "support": support,
+        "support": round(support_eff, 1),
         "stderr": round(err, 4),
         "confidence": confidence,
     }
