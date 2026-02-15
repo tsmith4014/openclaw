@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 STOOQ_QUOTE = "https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
 STOOQ_DAILY = "https://stooq.com/q/d/l/?s={sym}&i=d"
+_FETCH_CACHE = {}
 
 SYMS = {
     "SLV": "slv.us",
@@ -46,8 +47,12 @@ UNIVERSE_BATCH = {
 
 
 def fetch_csv(url):
-    with urllib.request.urlopen(url, timeout=8) as r:
-        return r.read().decode("utf-8", errors="ignore")
+    if url in _FETCH_CACHE:
+        return _FETCH_CACHE[url]
+    with urllib.request.urlopen(url, timeout=6) as r:
+        txt = r.read().decode("utf-8", errors="ignore")
+    _FETCH_CACHE[url] = txt
+    return txt
 
 
 def parse_quote(sym):
@@ -179,11 +184,75 @@ def analyze_universe_batch():
     return leaders[:3], laggards[:3]
 
 
-def main():
-    quotes = {k: parse_quote(v) for k, v in SYMS.items()}
-    hist = {k: parse_daily(v) for k, v in SYMS.items()}
+def market_profile_spy(spy_daily, bins=24, lookback=60):
+    rows = [r for r in spy_daily[-lookback:] if r.get("close") and r.get("volume")]
+    if len(rows) < 20:
+        return None
+    closes = [r["close"] for r in rows]
+    vols = [r["volume"] for r in rows]
+    lo, hi = min(closes), max(closes)
+    if hi <= lo:
+        return None
+    step = (hi - lo) / bins
+    bucket_vol = [0.0 for _ in range(bins)]
+    for c, v in zip(closes, vols):
+        idx = min(bins - 1, max(0, int((c - lo) / step)))
+        bucket_vol[idx] += v
 
-    slv = quotes["SLV"]
+    poc_idx = max(range(bins), key=lambda i: bucket_vol[i])
+    poc_price = lo + (poc_idx + 0.5) * step
+
+    total = sum(bucket_vol)
+    target = total * 0.70
+    used = bucket_vol[poc_idx]
+    selected = {poc_idx}
+    l, r = poc_idx - 1, poc_idx + 1
+    while used < target and (l >= 0 or r < bins):
+        lv = bucket_vol[l] if l >= 0 else -1
+        rv = bucket_vol[r] if r < bins else -1
+        if rv >= lv:
+            if r < bins:
+                selected.add(r)
+                used += bucket_vol[r]
+                r += 1
+            elif l >= 0:
+                selected.add(l)
+                used += bucket_vol[l]
+                l -= 1
+        else:
+            if l >= 0:
+                selected.add(l)
+                used += bucket_vol[l]
+                l -= 1
+            elif r < bins:
+                selected.add(r)
+                used += bucket_vol[r]
+                r += 1
+
+    val_idx = min(selected)
+    vah_idx = max(selected)
+    val = lo + val_idx * step
+    vah = lo + (vah_idx + 1) * step
+    return {"poc": round(poc_price, 2), "val": round(val, 2), "vah": round(vah, 2), "lookbackDays": lookback}
+
+
+def main():
+    quotes = {}
+    hist = {}
+    data_errors = []
+    for k, v in SYMS.items():
+        try:
+            quotes[k] = parse_quote(v)
+        except Exception as e:
+            quotes[k] = None
+            data_errors.append(f"quote:{k}")
+        try:
+            hist[k] = parse_daily(v)
+        except Exception:
+            hist[k] = []
+            data_errors.append(f"daily:{k}")
+
+    slv = quotes.get("SLV")
     triggers = []
     drivers = []
 
@@ -219,7 +288,7 @@ def main():
         drivers.append(f"SPY RV20 {rv20:.1f}% vs RV60 {rv60:.1f}%")
 
     # Correlation break (SLV with SPY/QQQ/UUP)
-    slv_r = returns([x["close"] for x in hist["SLV"]])
+    slv_r = returns([x["close"] for x in hist.get("SLV", [])])
     for k in ("SPY", "QQQ", "UUP"):
         r2 = returns([x["close"] for x in hist[k]])
         c20 = corr(slv_r[-20:], r2[-20:]) if len(slv_r) >= 20 and len(r2) >= 20 else None
@@ -228,6 +297,11 @@ def main():
             delta = abs(c20 - c60)
             if delta >= 0.35:
                 triggers.append(f"Corr break SLV-{k}: 20d {c20:+.2f} vs 60d {c60:+.2f}")
+
+    # Market profile proxy (SPY as S&P proxy): POC / Value Area
+    mp = market_profile_spy(hist.get("SPY", []), bins=24, lookback=60)
+    if mp:
+        drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
     # Options activity: primary (Yahoo options summary), fallback (underlying proxy)
     options_mode = "fallback-proxy"
@@ -306,9 +380,11 @@ def main():
         "optionsMode": options_mode,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
+        "marketProfileSPY": mp,
+        "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
         "notes": [
             "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
-            "Index-universe batch scan active on a liquid 20-name cross-sector basket."
+            "Index-universe batch scan active on a liquid cross-sector starter basket."
         ]
     }
     print(json.dumps(out))
