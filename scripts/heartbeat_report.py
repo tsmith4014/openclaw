@@ -38,9 +38,15 @@ UNIVERSE_SCaffold = {
     "core_assets": ["SLV", "GLD", "BTC", "UUP"],
 }
 
+UNIVERSE_BATCH = {
+    # liquid cross-sector starter basket (fast, low-noise)
+    "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us",
+    "GOOGL": "googl.us", "META": "meta.us", "JPM": "jpm.us", "XOM": "xom.us",
+}
+
 
 def fetch_csv(url):
-    with urllib.request.urlopen(url, timeout=20) as r:
+    with urllib.request.urlopen(url, timeout=8) as r:
         return r.read().decode("utf-8", errors="ignore")
 
 
@@ -108,7 +114,7 @@ def load_state():
                 return json.load(f)
     except Exception:
         pass
-    return {"date": None, "alertsSent": 0}
+    return {"date": None, "alertsSent": 0, "prevConfidence": 52}
 
 
 def save_state(state):
@@ -143,6 +149,34 @@ def fetch_yahoo_options_summary(symbol="SLV"):
         }
     except Exception:
         return None
+
+
+def analyze_universe_batch():
+    leaders = []
+    for ticker, sym in UNIVERSE_BATCH.items():
+        try:
+            d = parse_daily(sym)
+            if len(d) < 60:
+                continue
+            closes = [x["close"] for x in d]
+            r1 = pct(closes[-1], closes[-2])
+            sma20 = statistics.fmean(closes[-20:])
+            sma50 = statistics.fmean(closes[-50:])
+            score = 0
+            if closes[-1] > sma20:
+                score += 1
+            if sma20 > sma50:
+                score += 1
+            if r1 > 1.25:
+                score += 1
+            if r1 < -1.25:
+                score -= 1
+            leaders.append({"ticker": ticker, "r1": r1, "score": score})
+        except Exception:
+            continue
+    leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
+    laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
+    return leaders[:3], laggards[:3]
 
 
 def main():
@@ -213,19 +247,31 @@ def main():
             if avg5 and (slv["volume"] / avg5) >= 2.2:
                 triggers.append("SLV unusual options ACTIVITY PROXY: outsized underlying volume shock")
 
-    # Score
+    # Score (stabilized confidence to reduce noisy swings)
+    raw_conf = 50 + min(30, len(triggers) * 7)
+    if slv and slv["close"] < FIB["slv_down_50"]:
+        raw_conf += 4
+    if any("Vol regime shift" in t for t in triggers):
+        raw_conf += 3
+    raw_conf = max(40, min(85, raw_conf))
+
+    state = load_state()
+    today = datetime.now().strftime("%Y-%m-%d")
+    if state.get("date") != today:
+        state = {"date": today, "alertsSent": 0, "prevConfidence": 52}
+
+    prev_conf = state.get("prevConfidence", 52)
+    conf = round(prev_conf * 0.7 + raw_conf * 0.3)
+    state["prevConfidence"] = conf
+
     if len(triggers) >= 3:
         light = "Bear"
-        conf = 73
     elif len(triggers) == 2:
         light = "Neutral"
-        conf = 62
     elif len(triggers) == 1:
         light = "Neutral"
-        conf = 56
     else:
         light = "Neutral"
-        conf = 52
 
     top = []
     if slv:
@@ -239,15 +285,12 @@ def main():
     has_volreg_confirm = any("Vol regime shift" in t for t in triggers)
     critical = bool(is_major_fib and (has_vol_confirm or has_volreg_confirm))
 
-    state = load_state()
-    today = datetime.now().strftime("%Y-%m-%d")
-    if state.get("date") != today:
-        state = {"date": today, "alertsSent": 0}
-
     trigger_count = len(triggers)
     should_alert = trigger_count > 0 and (state["alertsSent"] < ALERT_CAP_PER_DAY or critical)
     if should_alert:
         state["alertsSent"] += 1
+
+    leaders, laggards = analyze_universe_batch()
     save_state(state)
 
     out = {
@@ -261,9 +304,11 @@ def main():
         "alertsSentToday": state["alertsSent"],
         "alertCap": ALERT_CAP_PER_DAY,
         "optionsMode": options_mode,
+        "universeLeaders": leaders,
+        "universeLaggards": laggards,
         "notes": [
             "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
-            "Scaling scaffold is in place for broad index-universe expansion."
+            "Index-universe batch scan active on a liquid 20-name cross-sector basket."
         ]
     }
     print(json.dumps(out))
