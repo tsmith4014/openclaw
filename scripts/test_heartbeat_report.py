@@ -41,6 +41,7 @@ class RotatingBatchTests(unittest.TestCase):
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         self.assertIn("effectiveSamples", cal)
         self.assertIn("brier", cal)
+        self.assertIn("recentBrier", cal)
         self.assertGreater(cal["effectiveSamples"], 0)
 
     def test_unhealthy_bucket_gets_deprioritized_but_not_removed(self):
@@ -178,6 +179,24 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
 
+    def test_effective_brier_uses_recent_and_global_mix(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.1,
+            "samples": 160,
+            "effectiveSamples": 110.0,
+            "observedRate": 0.45,
+            "r2": 0.6,
+            "lift": 0.09,
+            "recentLift": 0.06,
+            "brier": 0.18,
+            "recentBrier": 0.28,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(67, cal)
+        self.assertIsNotNone(meta.get("effectiveBrier"))
+        self.assertTrue(0.18 <= meta.get("effectiveBrier") <= 0.28)
+        self.assertTrue(40 <= adjusted <= 85)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
@@ -191,6 +210,7 @@ class CalibrationQualityTests(unittest.TestCase):
         adjusted, meta = hr.apply_confidence_calibration(62, cal, rows)
         self.assertIn("empiricalQuality", meta)
         self.assertIsNotNone(meta.get("empiricalQuality"))
+        self.assertIsNotNone(meta.get("empiricalConservativeQuality"))
         self.assertIsNotNone(meta.get("empiricalSupport"))
         self.assertIsNotNone(meta.get("empiricalStderr"))
         self.assertTrue(40 <= adjusted <= 85)

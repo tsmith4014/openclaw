@@ -48,9 +48,10 @@ UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_BUDGET_PRESSURE_MAX = 5
 UNIVERSE_BATCH_MIN_NORMAL = 6
 UNIVERSE_BATCH_MIN_STRESSED = 5
-UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 2
+UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
+UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC = 0.8
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -162,6 +163,7 @@ def load_state():
         "universeBudgetPressure": 0,
         "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeLastAlloc": {"SPX": 0, "NDX": 0, "R3K": 0},
+        "universeStableRuns": 0,
     }
 
 
@@ -371,6 +373,9 @@ def analyze_universe_batch(state):
         for b in UNIVERSE_BUCKETS.keys()
     }
 
+    pressure = int(state.get("universeBudgetPressure", 0))
+    stable_runs = int(state.get("universeStableRuns", 0))
+
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
@@ -380,7 +385,8 @@ def analyze_universe_batch(state):
         attempted += 1
         bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
         remaining = max(0.25, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
-        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), 0.45, 1.0)
+        timeout_cap = UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC if pressure >= 3 else 1.0
+        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), 0.45, timeout_cap)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
             if not q:
@@ -418,6 +424,10 @@ def analyze_universe_batch(state):
     # Deepen only strongest movers while respecting timeout budget.
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
     deepen_ceiling = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - min(2, timeout_streak))
+    if pressure >= 3:
+        deepen_ceiling = max(1, deepen_ceiling - 1)
+    if stable_runs >= 3 and pressure == 0:
+        deepen_ceiling = min(UNIVERSE_DAILY_DEEPEN_LIMIT + 1, deepen_ceiling + 1)
     deepen_limit = min(deepen_ceiling, max(1, len(coarse) // 3 + 1))
     deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:deepen_limit]
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
@@ -468,12 +478,16 @@ def analyze_universe_batch(state):
     if timed_out_hard:
         new_streak = min(UNIVERSE_TIMEOUT_STREAK_MAX, prev_streak + 1)
         state["universeTimeoutStreak"] = new_streak
+        state["universeStableRuns"] = 0
         if new_streak >= 2:
             state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, UNIVERSE_BATCH_MIN_STRESSED, 12))
     else:
         state["universeTimeoutStreak"] = 0
+        stable_runs = int(state.get("universeStableRuns", 0)) + 1
+        state["universeStableRuns"] = stable_runs
         if attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.70):
-            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, UNIVERSE_BATCH_MIN_NORMAL, 12))
+            step = 2 if (stable_runs >= 4 and state.get("universeBudgetPressure", 0) == 0) else 1
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + step, UNIVERSE_BATCH_MIN_NORMAL, 12))
 
     prev_pressure = int(state.get("universeBudgetPressure", 0))
     if timed_out:
@@ -649,7 +663,14 @@ def empirical_quality_details_from_rows(rows, raw_conf, window=90):
     # Higher uncertainty => weaker empirical influence.
     err = math.sqrt((q * (1.0 - q)) / max(1, support))
     confidence = clamp(1.0 - (err / 0.20), 0.15, 1.0)
-    return {"quality": q, "support": support, "stderr": round(err, 4), "confidence": confidence}
+    conservative_q = clamp(q - min(0.12, 1.28 * err), 0.0, 1.0)
+    return {
+        "quality": q,
+        "conservativeQuality": conservative_q,
+        "support": support,
+        "stderr": round(err, 4),
+        "confidence": confidence,
+    }
 
 
 def compute_calibration_from_rows(rows, min_samples=30):
@@ -715,6 +736,13 @@ def compute_calibration_from_rows(rows, min_samples=30):
         brier_num += w * ((p - y) ** 2)
     brier = (brier_num / w_sum) if w_sum > 0 else 0.25
 
+    recent_w_sum = sum(w for _, _, w in recent)
+    recent_brier_num = 0.0
+    for x, y, w in recent:
+        p = clamp((x - 40.0) / 45.0, 0.05, 0.95)
+        recent_brier_num += w * ((p - y) ** 2)
+    recent_brier = (recent_brier_num / recent_w_sum) if recent_w_sum > 0 else brier
+
     return {
         "slope": slope,
         "intercept": intercept,
@@ -724,6 +752,7 @@ def compute_calibration_from_rows(rows, min_samples=30):
         "r2": r2,
         "weightedSum": round(w_sum, 3),
         "brier": round(brier, 4),
+        "recentBrier": round(recent_brier, 4),
         "hiRate": round(hi_rate, 3),
         "loRate": round(lo_rate, 3),
         "lift": round(lift, 3),
@@ -761,10 +790,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
 
     empirical = empirical_quality_details_from_rows(rows or [], raw_conf)
     empirical_q = empirical["quality"] if empirical else None
+    empirical_q_cons = empirical.get("conservativeQuality") if empirical else None
     if empirical_q is not None:
-        # Blend model fit with nearby empirical hit-rate; dynamic weight avoids noisy overfit.
+        # Blend model fit with nearby empirical hit-rate; use conservative estimate when support is thin.
         empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
-        q = (q * (1.0 - empirical_weight)) + (empirical_q * empirical_weight)
+        empirical_anchor = empirical_q_cons if empirical.get("support", 0) < 18 else empirical_q
+        q = (q * (1.0 - empirical_weight)) + (empirical_anchor * empirical_weight)
 
     # Conservative mapping: calibration nudges confidence, never dominates.
     target = round(42 + q * 42)  # 46..81 typical
@@ -775,10 +806,18 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     sample_factor = clamp(eff_samples / 120.0, 0.35, 1.0)
     fit_factor = clamp(0.22 + cal.get("r2", 0.0), 0.22, 1.0)
     brier = cal.get("brier")
+    recent_brier = cal.get("recentBrier")
     reliability_factor = 1.0
-    if isinstance(brier, (int, float)):
+    effective_brier = None
+    if isinstance(brier, (int, float)) and isinstance(recent_brier, (int, float)):
+        effective_brier = (float(brier) * 0.55) + (float(recent_brier) * 0.45)
+    elif isinstance(brier, (int, float)):
+        effective_brier = float(brier)
+    elif isinstance(recent_brier, (int, float)):
+        effective_brier = float(recent_brier)
+    if effective_brier is not None:
         # Lower factor when historical confidence mapping has poor reliability.
-        reliability_factor = clamp((0.30 - float(brier)) / 0.16, 0.35, 1.0)
+        reliability_factor = clamp((0.30 - effective_brier) / 0.16, 0.35, 1.0)
     fit_factor *= reliability_factor
 
     recent_lift = cal.get("recentLift")
@@ -793,7 +832,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         cal.get("slope", 0.0) <= 0
         or cal.get("lift", 0.0) < 0.03
         or (isinstance(recent_lift, (int, float)) and recent_lift < 0.015)
-        or (isinstance(brier, (int, float)) and brier >= 0.27)
+        or (isinstance(effective_brier, (int, float)) and effective_brier >= 0.27)
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -810,6 +849,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
         "empiricalQuality": round(empirical_q, 3) if empirical_q is not None else None,
+        "empiricalConservativeQuality": round(empirical_q_cons, 3) if empirical_q_cons is not None else None,
         "empiricalSupport": empirical.get("support") if empirical else None,
         "empiricalStderr": empirical.get("stderr") if empirical else None,
         "adjustment": int(adj),
@@ -821,6 +861,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "recentLiftFactor": round(recent_lift_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
+        "recentBrier": recent_brier,
+        "effectiveBrier": round(effective_brier, 4) if isinstance(effective_brier, (int, float)) else None,
         "weightedSamples": cal.get("weightedSum"),
         "lift": cal.get("lift"),
         "hiRate": cal.get("hiRate"),
@@ -933,6 +975,7 @@ def main():
 
     state = load_state()
     state.setdefault("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0})
+    state.setdefault("universeStableRuns", 0)
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
         state = {
@@ -946,6 +989,7 @@ def main():
             "universeBudgetPressure": state.get("universeBudgetPressure", 0),
             "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
+            "universeStableRuns": state.get("universeStableRuns", 0),
         }
 
     prev_conf = state.get("prevConfidence", 52)
