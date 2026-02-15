@@ -33,8 +33,10 @@ If current time is outside these windows, do not run a full market pass; return 
 
 ## Alert policy
 - Post every trigger to Slack (for calibration phase).
+- Daily cap: 6 alerts/day (unless CRITICAL).
 - Mark CRITICAL when major level breach + (volume OR volatility confirmation).
 - Otherwise post standard trigger alert.
+- Conservative sensitivity: prefer fewer, higher-quality triggers over frequent low-confidence alerts.
 
 ## Output format
 - Traffic light: Bull / Neutral / Bear
