@@ -43,6 +43,8 @@ UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
+UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 2
+UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -315,13 +317,16 @@ def analyze_universe_batch(state):
     timed_out = False
     bucket_attempts = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
 
-    # Quote timeout scales lightly with target breadth; stays conservative.
-    per_quote_timeout = 0.95 if len(batch) >= 10 else 1.1
+    # Quote timeout scales with breadth and remaining budget so wider scans avoid hard timeouts.
+    per_quote_timeout = 0.80 if len(batch) >= 10 else 1.0
+    bucket_cap = int(clamp(math.ceil(len(batch) / max(1, len(UNIVERSE_BUCKETS))), UNIVERSE_MIN_ATTEMPTS_PER_BUCKET, UNIVERSE_MAX_ATTEMPTS_PER_BUCKET))
 
     for bucket_name, ticker, sym in batch:
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
+        if bucket_attempts.get(bucket_name, 0) >= bucket_cap:
+            continue
         attempted += 1
         bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
         try:
@@ -342,12 +347,14 @@ def analyze_universe_batch(state):
             "attempted": attempted,
             "timedOut": timed_out_hard,
             "bucketAttempts": bucket_attempts,
+            "bucketCap": bucket_cap,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
         }
         return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
-    deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:UNIVERSE_DAILY_DEEPEN_LIMIT]
+    deepen_limit = min(UNIVERSE_DAILY_DEEPEN_LIMIT, max(1, len(coarse) // 3 + 1))
+    deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:deepen_limit]
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
 
     deepened = 0
@@ -401,6 +408,7 @@ def analyze_universe_batch(state):
         "budgetHit": timed_out,
         "elapsedSec": round(elapsed, 3),
         "bucketAttempts": bucket_attempts,
+        "bucketCap": bucket_cap,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
     }
     return leaders[:3], laggards[:3], meta
@@ -458,6 +466,10 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
     return {"poc": round(poc_price, 2), "val": round(val, 2), "vah": round(vah, 2), "lookbackDays": lookback}
 
 
+def calibration_outcome(row):
+    return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1) or (row.get("should_alert", 0) == 1)) else 0.0
+
+
 def empirical_quality_from_rows(rows, raw_conf, window=90):
     # Use recent history only for regime-sensitivity.
     recent = rows[-window:] if len(rows) > window else rows
@@ -468,7 +480,7 @@ def empirical_quality_from_rows(rows, raw_conf, window=90):
     for i in range(len(recent) - 1):
         cur = recent[i]
         nxt = recent[i + 1]
-        outcome = 1.0 if (nxt["trigger_count"] >= 1 or nxt["critical"] == 1) else 0.0
+        outcome = calibration_outcome(nxt)
         pairs.append((float(cur["confidence"]), outcome))
 
     lo = max(40.0, raw_conf - 7.0)
@@ -476,7 +488,11 @@ def empirical_quality_from_rows(rows, raw_conf, window=90):
     local = [y for x, y in pairs if lo <= x <= hi]
     if len(local) < 8:
         return None
-    return sum(local) / len(local)
+
+    # Bayesian shrinkage toward neutral baseline to reduce noisy swings.
+    prior_mean = 0.50
+    prior_weight = 10.0
+    return (sum(local) + prior_mean * prior_weight) / (len(local) + prior_weight)
 
 
 def compute_calibration_from_rows(rows, min_samples=30):
@@ -488,7 +504,7 @@ def compute_calibration_from_rows(rows, min_samples=30):
     for i in range(n - 1):
         cur = rows[i]
         nxt = rows[i + 1]
-        outcome = 1.0 if (nxt["trigger_count"] >= 1 or nxt["critical"] == 1) else 0.0
+        outcome = calibration_outcome(nxt)
 
         # Recency weighting prevents stale history from dominating calibration.
         recency = 0.985 ** (n - 2 - i)
@@ -533,7 +549,7 @@ def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT confidence, trigger_count, critical
+        SELECT confidence, trigger_count, critical, should_alert
         FROM heartbeat_runs
         WHERE confidence IS NOT NULL
         ORDER BY id DESC
@@ -543,7 +559,7 @@ def load_confidence_calibration(conn, lookback=260):
     )
     rows = cur.fetchall()
     rows = list(reversed(rows))
-    norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0} for r in rows if r[0] is not None]
+    norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0} for r in rows if r[0] is not None]
     cal = compute_calibration_from_rows(norm)
     return cal, norm
 

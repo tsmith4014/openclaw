@@ -68,12 +68,25 @@ class CalibrationQualityTests(unittest.TestCase):
                 "confidence": 60 + (i % 5),
                 "trigger_count": 1 if i % 2 == 0 else 0,
                 "critical": 0,
+                "should_alert": 1 if i % 3 == 0 else 0,
             })
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         adjusted, meta = hr.apply_confidence_calibration(62, cal, rows)
         self.assertIn("empiricalQuality", meta)
         self.assertIsNotNone(meta.get("empiricalQuality"))
         self.assertTrue(40 <= adjusted <= 85)
+
+    def test_should_alert_counts_as_actionable_outcome(self):
+        rows = []
+        for i in range(35):
+            rows.append({
+                "confidence": 50 + i,
+                "trigger_count": 0,
+                "critical": 0,
+                "should_alert": 1 if i >= 15 else 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        self.assertIsNotNone(cal)
 
 
 if __name__ == "__main__":
