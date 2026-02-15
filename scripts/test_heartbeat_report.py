@@ -140,6 +140,41 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 5)
 
+    def test_soft_budget_stop_preserves_broad_coverage_without_hard_timeout(self):
+        original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
+        original_monotonic = hr.time.monotonic
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.6, "volume": 1000.0
+            }
+            hr.parse_daily = lambda sym, timeout=3.0: [{"close": 100.0 + i, "volume": 1000.0} for i in range(65)]
+
+            ticks = {"n": 0}
+            def fake_monotonic():
+                ticks["n"] += 1
+                return ticks["n"] * 0.12
+            hr.time.monotonic = fake_monotonic
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 12,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeLastAlloc": {"SPX": 4, "NDX": 4, "R3K": 4},
+                "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeStableRuns": 0,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertTrue(meta.get("softBudgetStop"))
+            self.assertFalse(meta.get("timedOut"))
+            self.assertGreaterEqual(sum(1 for v in meta["bucketAttempts"].values() if v > 0), 3)
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
+            hr.time.monotonic = original_monotonic
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
@@ -351,6 +386,22 @@ class CalibrationQualityTests(unittest.TestCase):
             })
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         self.assertEqual(cal.get("outcomeMode"), "next_run_70_next2_30")
+
+    def test_narrow_confidence_distribution_damps_calibration(self):
+        rows = []
+        for i in range(60):
+            rows.append({
+                "confidence": 59 + (i % 3),
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 5 == 0 else 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, meta = hr.apply_confidence_calibration(60, cal, rows)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLess(meta.get("distributionFactor", 1.0), 0.8)
+        self.assertIsNotNone(meta.get("distributionStats"))
+        self.assertTrue(40 <= adjusted <= 85)
 
 
 if __name__ == "__main__":

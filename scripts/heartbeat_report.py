@@ -42,6 +42,7 @@ BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartb
 UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
+UNIVERSE_SOFT_BUDGET_UTILIZATION = 0.88
 UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC = 0.25
 UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC = 0.75
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
@@ -367,6 +368,7 @@ def analyze_universe_batch(state):
     coarse = []
     attempted = 0
     timed_out = False
+    soft_budget_stop = False
     bucket_attempts = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
     bucket_hits = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
 
@@ -387,9 +389,17 @@ def analyze_universe_batch(state):
         bucket_caps = {b: min(v, UNIVERSE_BUCKET_CAP_NORMAL) for b, v in bucket_caps.items()}
 
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
-        if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
+        elapsed_now = time.monotonic() - start
+        if elapsed_now >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
+
+        # Soft-stop before hard timeout once every bucket has at least one look.
+        bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= 1 for b in UNIVERSE_BUCKETS.keys())
+        if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * UNIVERSE_SOFT_BUDGET_UTILIZATION):
+            soft_budget_stop = True
+            break
+
         if bucket_attempts.get(bucket_name, 0) >= bucket_caps.get(bucket_name, default_cap):
             continue
         attempted += 1
@@ -423,6 +433,7 @@ def analyze_universe_batch(state):
             "batchSize": len(batch),
             "attempted": attempted,
             "timedOut": timed_out_hard,
+            "softBudgetStop": soft_budget_stop,
             "bucketAttempts": bucket_attempts,
             "bucketHits": bucket_hits,
             "bucketCap": bucket_caps,
@@ -522,6 +533,7 @@ def analyze_universe_batch(state):
         "deepened": deepened,
         "deepenBudgetSkips": deepen_budget_skips,
         "timedOut": timed_out_hard,
+        "softBudgetStop": soft_budget_stop,
         "timeoutStreak": state.get("universeTimeoutStreak", 0),
         "budgetHit": timed_out,
         "elapsedSec": round(elapsed, 3),
@@ -852,6 +864,32 @@ def load_confidence_calibration(conn, lookback=260):
     return cal, norm
 
 
+def confidence_distribution_stats(rows):
+    if not rows:
+        return None
+    vals = sorted(float(r.get("confidence")) for r in rows if r.get("confidence") is not None)
+    if len(vals) < 20:
+        return None
+
+    def q(p):
+        idx = int(clamp(round((len(vals) - 1) * p), 0, len(vals) - 1))
+        return vals[idx]
+
+    p10 = q(0.10)
+    p90 = q(0.90)
+    span = p90 - p10
+    hi_count = sum(1 for v in vals if v >= 65)
+    lo_count = sum(1 for v in vals if v <= 55)
+    return {
+        "p10": round(p10, 2),
+        "p90": round(p90, 2),
+        "span": round(span, 2),
+        "hiCount": hi_count,
+        "loCount": lo_count,
+        "n": len(vals),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -897,12 +935,22 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         recent_lift_factor = clamp((float(recent_lift) + 0.05) / 0.12, 0.3, 1.0)
         fit_factor *= recent_lift_factor
 
+    dist = confidence_distribution_stats(rows or [])
+    distribution_factor = 1.0
+    if dist:
+        # Thin confidence range or missing tails => avoid overfitting tiny local regimes.
+        span_factor = clamp((dist["span"] - 8.0) / 10.0, 0.35, 1.0)
+        tail_factor = clamp(min(dist["hiCount"], dist["loCount"]) / 10.0, 0.35, 1.0)
+        distribution_factor = min(span_factor, tail_factor)
+        fit_factor *= distribution_factor
+
     status = "ok"
     if (
         cal.get("slope", 0.0) <= 0
         or cal.get("lift", 0.0) < 0.03
         or (isinstance(recent_lift, (int, float)) and recent_lift < 0.015)
         or (isinstance(effective_brier, (int, float)) and effective_brier >= 0.27)
+        or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -931,6 +979,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "reliabilityFactor": round(reliability_factor, 3),
         "recentLift": cal.get("recentLift"),
         "recentLiftFactor": round(recent_lift_factor, 3),
+        "distributionFactor": round(distribution_factor, 3),
+        "distributionStats": dist,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
