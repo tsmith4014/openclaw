@@ -42,6 +42,7 @@ BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartb
 UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
+UNIVERSE_TIMEOUT_STREAK_MAX = 4
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -149,6 +150,7 @@ def load_state():
         "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
+        "universeTimeoutStreak": 0,
     }
 
 
@@ -311,13 +313,19 @@ def analyze_universe_batch(state):
     coarse = []
     attempted = 0
     timed_out = False
+    bucket_attempts = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
+
+    # Quote timeout scales lightly with target breadth; stays conservative.
+    per_quote_timeout = 0.95 if len(batch) >= 10 else 1.1
+
     for bucket_name, ticker, sym in batch:
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
         attempted += 1
+        bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
         try:
-            q = parse_quote(sym, timeout=1.1)
+            q = parse_quote(sym, timeout=per_quote_timeout)
             if not q:
                 continue
             r1 = pct(q["close"], q["open"]) if q.get("open") else 0.0
@@ -329,7 +337,13 @@ def analyze_universe_batch(state):
     timed_out_hard = timed_out and attempted < max(4, len(batch) // 2)
 
     if not coarse:
-        meta = {"batchSize": len(batch), "attempted": attempted, "timedOut": timed_out_hard}
+        meta = {
+            "batchSize": len(batch),
+            "attempted": attempted,
+            "timedOut": timed_out_hard,
+            "bucketAttempts": bucket_attempts,
+            "nextBatchSize": state.get("universeBatchSize", len(batch)),
+        }
         return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
@@ -339,9 +353,10 @@ def analyze_universe_batch(state):
     deepened = 0
     for row in coarse:
         final = dict(row)
-        if (row["ticker"], row["sym"]) in deepen_map and (time.monotonic() - start) < UNIVERSE_SCAN_TIME_BUDGET_SEC:
+        # Leave a little headroom so deepening does not blow the budget.
+        if (row["ticker"], row["sym"]) in deepen_map and (time.monotonic() - start) < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.9):
             try:
-                d = parse_daily(row["sym"], timeout=1.2)
+                d = parse_daily(row["sym"], timeout=1.0)
                 if len(d) >= 60:
                     closes = [x["close"] for x in d]
                     final["r1"] = pct(closes[-1], closes[-2])
@@ -363,10 +378,16 @@ def analyze_universe_batch(state):
         leaders.append({"ticker": final["ticker"], "r1": final["r1"], "score": final["score"], "bucket": final["bucket"]})
 
     elapsed = time.monotonic() - start
+    prev_streak = int(state.get("universeTimeoutStreak", 0))
     if timed_out_hard:
-        state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, 6, 12))
-    elif attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.75):
-        state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
+        new_streak = min(UNIVERSE_TIMEOUT_STREAK_MAX, prev_streak + 1)
+        state["universeTimeoutStreak"] = new_streak
+        if new_streak >= 2:
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, 6, 12))
+    else:
+        state["universeTimeoutStreak"] = 0
+        if attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.70):
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
 
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
     laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
@@ -376,8 +397,10 @@ def analyze_universe_batch(state):
         "processed": len(coarse),
         "deepened": deepened,
         "timedOut": timed_out_hard,
+        "timeoutStreak": state.get("universeTimeoutStreak", 0),
         "budgetHit": timed_out,
         "elapsedSec": round(elapsed, 3),
+        "bucketAttempts": bucket_attempts,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
     }
     return leaders[:3], laggards[:3], meta
@@ -435,20 +458,45 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
     return {"poc": round(poc_price, 2), "val": round(val, 2), "vah": round(vah, 2), "lookbackDays": lookback}
 
 
+def empirical_quality_from_rows(rows, raw_conf, window=90):
+    # Use recent history only for regime-sensitivity.
+    recent = rows[-window:] if len(rows) > window else rows
+    if len(recent) < 20:
+        return None
+
+    pairs = []
+    for i in range(len(recent) - 1):
+        cur = recent[i]
+        nxt = recent[i + 1]
+        outcome = 1.0 if (nxt["trigger_count"] >= 1 or nxt["critical"] == 1) else 0.0
+        pairs.append((float(cur["confidence"]), outcome))
+
+    lo = max(40.0, raw_conf - 7.0)
+    hi = min(85.0, raw_conf + 7.0)
+    local = [y for x, y in pairs if lo <= x <= hi]
+    if len(local) < 8:
+        return None
+    return sum(local) / len(local)
+
+
 def compute_calibration_from_rows(rows, min_samples=30):
     if len(rows) < max(3, min_samples):
         return None
 
     samples = []
-    for i in range(len(rows) - 1):
+    n = len(rows)
+    for i in range(n - 1):
         cur = rows[i]
         nxt = rows[i + 1]
         outcome = 1.0 if (nxt["trigger_count"] >= 1 or nxt["critical"] == 1) else 0.0
-        weight = 1.0
+
+        # Recency weighting prevents stale history from dominating calibration.
+        recency = 0.985 ** (n - 2 - i)
+        weight = 1.0 * recency
         if cur["critical"] == 1:
-            weight += 0.35
+            weight += 0.35 * recency
         if cur["trigger_count"] >= 3:
-            weight += 0.2
+            weight += 0.2 * recency
         samples.append((float(cur["confidence"]), outcome, weight))
 
     if len(samples) < min_samples:
@@ -477,6 +525,7 @@ def compute_calibration_from_rows(rows, min_samples=30):
         "samples": len(samples),
         "observedRate": y_bar,
         "r2": r2,
+        "weightedSum": round(w_sum, 3),
     }
 
 
@@ -495,14 +544,20 @@ def load_confidence_calibration(conn, lookback=260):
     rows = cur.fetchall()
     rows = list(reversed(rows))
     norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0} for r in rows if r[0] is not None]
-    return compute_calibration_from_rows(norm)
+    cal = compute_calibration_from_rows(norm)
+    return cal, norm
 
 
-def apply_confidence_calibration(raw_conf, cal):
+def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
     q = cal["intercept"] + cal["slope"] * raw_conf
     q = clamp(q, 0.10, 0.92)
+
+    empirical_q = empirical_quality_from_rows(rows or [], raw_conf)
+    if empirical_q is not None:
+        # Blend model fit with nearby empirical hit-rate for better calibration.
+        q = (q * 0.65) + (empirical_q * 0.35)
 
     # Conservative mapping: calibration nudges confidence, never dominates.
     target = round(42 + q * 42)  # 46..81 typical
@@ -510,13 +565,13 @@ def apply_confidence_calibration(raw_conf, cal):
 
     # Sample-aware damping + fit-quality damping for noisy calibration windows.
     sample_factor = clamp(cal.get("samples", 0) / 120.0, 0.35, 1.0)
-    fit_factor = clamp(0.25 + cal.get("r2", 0.0), 0.25, 1.0)
+    fit_factor = clamp(0.22 + cal.get("r2", 0.0), 0.22, 1.0)
 
     status = "ok"
     if cal.get("slope", 0.0) <= 0:
         # Inverted/flat fit usually means weak signal; keep impact minimal.
         status = "weak-signal"
-        fit_factor = min(fit_factor, 0.4)
+        fit_factor = min(fit_factor, 0.35)
 
     adj = clamp(round(base_adj * sample_factor * fit_factor), -6, 5)
     if status == "weak-signal":
@@ -528,10 +583,12 @@ def apply_confidence_calibration(raw_conf, cal):
         "samples": cal["samples"],
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
+        "empiricalQuality": round(empirical_q, 3) if empirical_q is not None else None,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),
         "fitFactor": round(fit_factor, 3),
+        "weightedSamples": cal.get("weightedSum"),
     }
 
 
@@ -632,9 +689,9 @@ def main():
     cal_meta = {"status": "db-unavailable"}
     try:
         conn = init_db()
-        cal = load_confidence_calibration(conn)
+        cal, cal_rows = load_confidence_calibration(conn)
         conn.close()
-        raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal)
+        raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal, cal_rows)
     except Exception:
         pass
 
@@ -648,6 +705,7 @@ def main():
             "universeOffsets": state.get("universeOffsets", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeBatchSize": state.get("universeBatchSize", 8),
             "universeBucketCursor": state.get("universeBucketCursor", 0),
+            "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
         }
 
     prev_conf = state.get("prevConfidence", 52)
