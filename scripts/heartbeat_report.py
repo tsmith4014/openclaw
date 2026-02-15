@@ -353,6 +353,31 @@ def build_rotating_batch(state):
             spare -= 1
             i += 1
 
+    reliability = state.get("universeBucketReliability", {}) or {}
+    # Rebalance one slot at a time away from persistently low quote-reliability buckets.
+    for _ in range(len(bucket_names)):
+        weak = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6))
+        strong = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6), reverse=True)
+        moved = False
+        for src in weak:
+            if alloc.get(src, 0) <= 1:
+                continue
+            if reliability.get(src, 0.6) >= 0.18:
+                continue
+            for dst in strong:
+                if dst == src:
+                    continue
+                if reliability.get(dst, 0.6) <= (reliability.get(src, 0.6) + 0.12):
+                    continue
+                alloc[src] -= 1
+                alloc[dst] += 1
+                moved = True
+                break
+            if moved:
+                break
+        if not moved:
+            break
+
     bucket_rows = {}
     for bucket_name in bucket_names:
         bucket = UNIVERSE_BUCKETS[bucket_name]
@@ -1029,6 +1054,47 @@ def confidence_distribution_stats(rows):
     }
 
 
+def confidence_monotonicity_factor(rows, bins=6):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 36:
+        return 0.8, {"status": "insufficient-history"}
+
+    ordered = sorted(vals, key=lambda x: float(x.get("confidence", 0.0)))
+    chunk = max(6, len(ordered) // bins)
+    agg = []
+    for i in range(0, len(ordered), chunk):
+        block = ordered[i:i + chunk]
+        if len(block) < 4:
+            continue
+        conf = statistics.fmean(float(x.get("confidence", 0.0)) for x in block)
+        outcome = statistics.fmean(calibration_outcome(x) for x in block)
+        agg.append((conf, outcome))
+
+    if len(agg) < 4:
+        return 0.8, {"status": "insufficient-bins"}
+
+    slope_pos = 0
+    slope_total = 0
+    for i in range(1, len(agg)):
+        d = agg[i][1] - agg[i - 1][1]
+        if abs(d) < 1e-6:
+            continue
+        slope_total += 1
+        if d > 0:
+            slope_pos += 1
+
+    if slope_total <= 0:
+        return 0.75, {"status": "flat"}
+
+    ratio = slope_pos / slope_total
+    factor = clamp(0.45 + 0.75 * ratio, 0.45, 1.0)
+    return factor, {
+        "status": "ok",
+        "positiveStepRatio": round(ratio, 3),
+        "bins": len(agg),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -1083,6 +1149,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         distribution_factor = min(span_factor, tail_factor)
         fit_factor *= distribution_factor
 
+    monotonicity_factor, monotonicity_meta = confidence_monotonicity_factor(rows or [])
+    fit_factor *= monotonicity_factor
+
     status = "ok"
     if (
         cal.get("slope", 0.0) <= 0
@@ -1090,6 +1159,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(recent_lift, (int, float)) and recent_lift < 0.015)
         or (isinstance(effective_brier, (int, float)) and effective_brier >= 0.27)
         or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
+        or monotonicity_factor < 0.62
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -1136,6 +1206,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "recentLiftFactor": round(recent_lift_factor, 3),
         "distributionFactor": round(distribution_factor, 3),
         "distributionStats": dist,
+        "monotonicityFactor": round(monotonicity_factor, 3),
+        "monotonicityMeta": monotonicity_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
@@ -1273,6 +1345,7 @@ def main():
 
     state["universeBatchCeiling"] = runtime_tuning.get("batchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT)
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
+    state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
 
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.72 + raw_conf * 0.28)

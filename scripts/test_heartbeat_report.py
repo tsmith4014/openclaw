@@ -421,6 +421,22 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIsNotNone(meta.get("distributionStats"))
         self.assertTrue(40 <= adjusted <= 85)
 
+    def test_non_monotonic_outcomes_reduce_monotonicity_factor(self):
+        rows = []
+        for i in range(72):
+            conf = 45 + (i % 24)
+            # intentionally noisy/non-monotonic mapping
+            trig = 1 if (i % 5 in (0, 3)) else 0
+            rows.append({
+                "confidence": conf,
+                "trigger_count": trig,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        f, meta = hr.confidence_monotonicity_factor(rows)
+        self.assertLess(f, 0.86)
+        self.assertEqual(meta.get("status"), "ok")
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -445,6 +461,20 @@ class RuntimeTuningTests(unittest.TestCase):
         for bucket, _, _ in b:
             counts[bucket] += 1
         self.assertGreater(counts["NDX"], counts["SPX"])
+
+    def test_reliability_rebalances_away_from_chronic_low_hit_bucket(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+            "universeBucketReliability": {"SPX": 0.05, "NDX": 0.62, "R3K": 0.58},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreaterEqual(counts["SPX"], 1)
+        self.assertLess(counts["SPX"], counts["NDX"])
 
 
 class CalibrationRegimeTests(unittest.TestCase):
