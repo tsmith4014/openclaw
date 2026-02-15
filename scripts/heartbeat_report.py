@@ -57,6 +57,9 @@ UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
 UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC = 0.8
 UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC = 0.34
 UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC = 0.24
+UNIVERSE_BATCH_CEILING_DEFAULT = 12
+UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY = 10
+UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -294,12 +297,13 @@ def build_rotating_batch(state):
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
     budget_pressure = int(state.get("universeBudgetPressure", 0))
     min_batch = UNIVERSE_BATCH_MIN_STRESSED if (timeout_streak >= 3 or budget_pressure >= 4) else UNIVERSE_BATCH_MIN_NORMAL
-    target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), min_batch, 12))
+    batch_ceiling = int(clamp(state.get("universeBatchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT), UNIVERSE_BATCH_MIN_STRESSED, UNIVERSE_BATCH_CEILING_DEFAULT))
+    target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), min_batch, batch_ceiling))
     # If we are in a timeout streak, shave the active batch slightly to protect budget while still rotating coverage.
     if timeout_streak >= 2:
-        target_batch = int(clamp(target_batch - 1, min_batch, 12))
+        target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     if budget_pressure >= 2:
-        target_batch = int(clamp(target_batch - 1, min_batch, 12))
+        target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
         return []
@@ -313,6 +317,25 @@ def build_rotating_batch(state):
     for i in range(remainder):
         b = bucket_names[(cursor + i) % len(bucket_names)]
         alloc[b] += 1
+
+    # Nudge allocation toward buckets with weaker recent coverage.
+    cov_bias = state.get("universeCoverageBias", {}) or {}
+    under = sorted((b for b in bucket_names if cov_bias.get(b, 0) > 0), key=lambda b: cov_bias.get(b, 0), reverse=True)
+    over = sorted((b for b in bucket_names if cov_bias.get(b, 0) < 0), key=lambda b: cov_bias.get(b, 0))
+    while under and over:
+        src = over[0]
+        dst = under[0]
+        if alloc.get(src, 0) <= 1:
+            over.pop(0)
+            continue
+        alloc[src] -= 1
+        alloc[dst] += 1
+        cov_bias[src] = cov_bias.get(src, 0) + 1
+        cov_bias[dst] = cov_bias.get(dst, 0) - 1
+        if cov_bias.get(src, 0) >= 0:
+            over.pop(0)
+        if cov_bias.get(dst, 0) <= 0:
+            under.pop(0)
 
     fail_streak = state.get("universeBucketFailStreak", {})
     healthy = [b for b in bucket_names if int(fail_streak.get(b, 0)) < UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN]
@@ -864,6 +887,103 @@ def load_confidence_calibration(conn, lookback=260):
     return cal, norm
 
 
+def load_universe_runtime_tuning(conn, lookback=36):
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT payload_json
+        FROM heartbeat_runs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (lookback,),
+    )
+    rows = [r[0] for r in cur.fetchall()]
+    if not rows:
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+
+    timeout_hits = 0
+    attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
+    run_count = 0
+    for raw in rows:
+        try:
+            payload = json.loads(raw)
+            scan = payload.get("universeScan", {})
+            bucket_attempts = scan.get("bucketAttempts", {})
+            if not bucket_attempts:
+                continue
+            run_count += 1
+            if scan.get("timedOut") or scan.get("budgetHit"):
+                timeout_hits += 1
+            for b in UNIVERSE_BUCKETS.keys():
+                attempts[b] += float(bucket_attempts.get(b, 0) or 0)
+        except Exception:
+            continue
+
+    if run_count <= 0:
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+
+    timeout_rate = timeout_hits / run_count
+    if timeout_rate >= 0.35:
+        ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
+    elif timeout_rate >= 0.20:
+        ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_MED
+    else:
+        ceiling = UNIVERSE_BATCH_CEILING_DEFAULT
+
+    total_attempts = sum(attempts.values())
+    coverage_bias = {}
+    if total_attempts > 0:
+        expected_share = 1.0 / max(1, len(UNIVERSE_BUCKETS))
+        for b, v in attempts.items():
+            share = v / total_attempts
+            if share < (expected_share - 0.06):
+                coverage_bias[b] = 1
+            elif share > (expected_share + 0.06):
+                coverage_bias[b] = -1
+            else:
+                coverage_bias[b] = 0
+
+    return {
+        "batchCeiling": ceiling,
+        "coverageBias": coverage_bias,
+        "timeoutRate": round(timeout_rate, 3),
+        "sampleRuns": run_count,
+    }
+
+
+def confidence_regime_adjustment(rows, raw_conf, window=36):
+    if len(rows) < 40:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    long = rows[-180:] if len(rows) > 180 else rows
+
+    def mean_outcome(xs):
+        vals = [calibration_outcome(x) for x in xs]
+        return statistics.fmean(vals) if vals else 0.0
+
+    recent_rate = mean_outcome(recent)
+    long_rate = mean_outcome(long)
+    delta = recent_rate - long_rate
+
+    adj = 0
+    if raw_conf >= 65 and delta <= -0.10:
+        adj = -2
+    elif raw_conf >= 60 and delta <= -0.06:
+        adj = -1
+    elif raw_conf <= 54 and delta >= 0.12:
+        adj = 1
+
+    return adj, {
+        "status": "ok",
+        "recentRate": round(recent_rate, 3),
+        "longRate": round(long_rate, 3),
+        "delta": round(delta, 3),
+        "window": len(recent),
+    }
+
+
 def confidence_distribution_stats(rows):
     if not rows:
         return None
@@ -902,7 +1022,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if empirical_q is not None:
         # Blend model fit with nearby empirical hit-rate; use conservative estimate when support is thin.
         empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
-        empirical_anchor = empirical_q_cons if empirical.get("support", 0) < 18 else empirical_q
+        empirical_anchor = empirical_q_cons if empirical_q_cons is not None else empirical_q
         q = (q * (1.0 - empirical_weight)) + (empirical_anchor * empirical_weight)
 
     # Conservative mapping: calibration nudges confidence, never dominates.
@@ -960,6 +1080,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if status == "weak-signal":
         adj = clamp(adj, -2, 2)
 
+    regime_adj, regime_meta = confidence_regime_adjustment(rows or [], raw_conf)
+    if isinstance(regime_adj, int) and regime_adj != 0:
+        # Regime gate only applies a small correction from recent realized hit-rate drift.
+        adj = int(clamp(adj + regime_adj, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -972,6 +1099,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "empiricalConservativeQuality": round(empirical_q_cons, 3) if empirical_q_cons is not None else None,
         "empiricalSupport": empirical.get("support") if empirical else None,
         "empiricalStderr": empirical.get("stderr") if empirical else None,
+        "regimeAdjustment": regime_adj,
+        "regimeMeta": regime_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),
@@ -1085,11 +1214,13 @@ def main():
         paid_data_gaps.append("Data continuity incomplete on some symbols; paid resilient feed would reduce gaps.")
     raw_conf = int(clamp(raw_conf, 40, 85))
 
-    # SQLite-backed confidence calibration
+    # SQLite-backed confidence calibration + runtime tuning from recent history
     cal_meta = {"status": "db-unavailable"}
+    runtime_tuning = {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
     try:
         conn = init_db()
         cal, cal_rows = load_confidence_calibration(conn)
+        runtime_tuning = load_universe_runtime_tuning(conn)
         conn.close()
         raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal, cal_rows)
     except Exception:
@@ -1113,6 +1244,9 @@ def main():
             "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeStableRuns": state.get("universeStableRuns", 0),
         }
+
+    state["universeBatchCeiling"] = runtime_tuning.get("batchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT)
+    state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
 
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.72 + raw_conf * 0.28)
@@ -1155,6 +1289,7 @@ def main():
         "universeLeaders": leaders,
         "universeLaggards": laggards,
         "universeScan": universe_scan_meta,
+        "universeRuntimeTuning": runtime_tuning,
         "marketProfileSPY": mp,
         "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
         "dbPath": DB_PATH,

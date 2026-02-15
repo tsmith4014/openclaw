@@ -404,5 +404,45 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertTrue(40 <= adjusted <= 85)
 
 
+class RuntimeTuningTests(unittest.TestCase):
+    def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBatchCeiling": 10,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 10)
+
+    def test_coverage_bias_nudges_alloc_toward_undercovered_bucket(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -1, "NDX": 1, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreater(counts["NDX"], counts["SPX"])
+
+
+class CalibrationRegimeTests(unittest.TestCase):
+    def test_regime_adjustment_dampens_when_recent_rate_falls(self):
+        rows = []
+        for i in range(80):
+            rows.append({
+                "confidence": 66 if i % 2 == 0 else 62,
+                "trigger_count": 1 if i < 50 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        adj, meta = hr.confidence_regime_adjustment(rows, raw_conf=66, window=30)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
+
+
 if __name__ == "__main__":
     unittest.main()
