@@ -1,0 +1,9 @@
+# Runtime/state artifacts
+/data/*.sqlite
+/data/*.sqlite-shm
+/data/*.sqlite-wal
+/memory/heartbeat-state.json
+
+# Backup artifacts
+/tmp-backups/
+*.tar.gz
