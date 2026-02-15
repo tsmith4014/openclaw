@@ -172,6 +172,7 @@ def load_state():
         "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeLastAlloc": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeStableRuns": 0,
+        "universeDeepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT,
     }
 
 
@@ -492,7 +493,8 @@ def analyze_universe_batch(state):
         return [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
-    deepen_ceiling = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - min(2, timeout_streak))
+    runtime_deepen_cap = int(clamp(state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT), 1, UNIVERSE_DAILY_DEEPEN_LIMIT))
+    deepen_ceiling = max(1, min(runtime_deepen_cap, UNIVERSE_DAILY_DEEPEN_LIMIT - min(2, timeout_streak)))
     if pressure >= 3:
         deepen_ceiling = max(1, deepen_ceiling - 1)
     if stable_runs >= 3 and pressure == 0:
@@ -649,6 +651,10 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
 
 def calibration_outcome(row):
     return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1) or (row.get("should_alert", 0) == 1)) else 0.0
+
+
+def confidence_to_prob(conf):
+    return clamp((float(conf) - 40.0) / 45.0, 0.05, 0.95)
 
 
 def calibration_outcome_horizon(rows, idx):
@@ -812,14 +818,14 @@ def compute_calibration_from_rows(rows, min_samples=30):
     # Weighted Brier score on naive confidence->probability mapping.
     brier_num = 0.0
     for x, y, w in samples:
-        p = clamp((x - 40.0) / 45.0, 0.05, 0.95)
+        p = confidence_to_prob(x)
         brier_num += w * ((p - y) ** 2)
     brier = (brier_num / w_sum) if w_sum > 0 else 0.25
 
     recent_w_sum = sum(w for _, _, w in recent)
     recent_brier_num = 0.0
     for x, y, w in recent:
-        p = clamp((x - 40.0) / 45.0, 0.05, 0.95)
+        p = confidence_to_prob(x)
         recent_brier_num += w * ((p - y) ** 2)
     recent_brier = (recent_brier_num / recent_w_sum) if recent_w_sum > 0 else brier
 
@@ -925,9 +931,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
     )
     rows = [r[0] for r in cur.fetchall()]
     if not rows:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
 
     timeout_hits = 0
+    soft_stop_hits = 0
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     run_count = 0
@@ -942,6 +949,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
             run_count += 1
             if scan.get("timedOut") or scan.get("budgetHit"):
                 timeout_hits += 1
+            if scan.get("softBudgetStop"):
+                soft_stop_hits += 1
             for b in UNIVERSE_BUCKETS.keys():
                 attempts[b] += float(bucket_attempts.get(b, 0) or 0)
                 hits[b] += float(bucket_hits.get(b, 0) or 0)
@@ -949,15 +958,23 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
 
     if run_count <= 0:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
 
     timeout_rate = timeout_hits / run_count
+    soft_stop_rate = soft_stop_hits / run_count
     if timeout_rate >= 0.35:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
     elif timeout_rate >= 0.20:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_MED
     else:
         ceiling = UNIVERSE_BATCH_CEILING_DEFAULT
+
+    if timeout_rate >= 0.30:
+        deepen_cap = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 2)
+    elif timeout_rate >= 0.18 or soft_stop_rate >= 0.55:
+        deepen_cap = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
+    else:
+        deepen_cap = UNIVERSE_DAILY_DEEPEN_LIMIT
 
     total_attempts = sum(attempts.values())
     coverage_bias = {}
@@ -989,9 +1006,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     return {
         "batchCeiling": ceiling,
+        "deepenCap": deepen_cap,
         "coverageBias": coverage_bias,
         "coverageHealth": coverage_health,
         "timeoutRate": round(timeout_rate, 3),
+        "softBudgetStopRate": round(soft_stop_rate, 3),
         "sampleRuns": run_count,
     }
 
@@ -1007,16 +1026,29 @@ def confidence_regime_adjustment(rows, raw_conf, window=36):
         vals = [calibration_outcome(x) for x in xs]
         return statistics.fmean(vals) if vals else 0.0
 
+    def mean_residual(xs):
+        vals = []
+        for x in xs:
+            conf = x.get("confidence")
+            if conf is None:
+                continue
+            vals.append(calibration_outcome(x) - confidence_to_prob(conf))
+        return statistics.fmean(vals) if vals else 0.0
+
     recent_rate = mean_outcome(recent)
     long_rate = mean_outcome(long)
     delta = recent_rate - long_rate
 
+    recent_resid = mean_residual(recent)
+    long_resid = mean_residual(long)
+    delta_resid = recent_resid - long_resid
+
     adj = 0
-    if raw_conf >= 65 and delta <= -0.10:
+    if raw_conf >= 67 and (delta <= -0.10 or delta_resid <= -0.08):
         adj = -2
-    elif raw_conf >= 60 and delta <= -0.06:
+    elif raw_conf >= 60 and (delta <= -0.06 or delta_resid <= -0.05):
         adj = -1
-    elif raw_conf <= 54 and delta >= 0.12:
+    elif raw_conf <= 54 and (delta >= 0.12 or delta_resid >= 0.09):
         adj = 1
 
     return adj, {
@@ -1024,6 +1056,9 @@ def confidence_regime_adjustment(rows, raw_conf, window=36):
         "recentRate": round(recent_rate, 3),
         "longRate": round(long_rate, 3),
         "delta": round(delta, 3),
+        "recentResidual": round(recent_resid, 3),
+        "longResidual": round(long_resid, 3),
+        "deltaResidual": round(delta_resid, 3),
         "window": len(recent),
     }
 
@@ -1314,7 +1349,7 @@ def main():
 
     # SQLite-backed confidence calibration + runtime tuning from recent history
     cal_meta = {"status": "db-unavailable"}
-    runtime_tuning = {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+    runtime_tuning = {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
     try:
         conn = init_db()
         cal, cal_rows = load_confidence_calibration(conn)
@@ -1341,9 +1376,11 @@ def main():
             "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeStableRuns": state.get("universeStableRuns", 0),
+            "universeDeepenCap": state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT),
         }
 
     state["universeBatchCeiling"] = runtime_tuning.get("batchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT)
+    state["universeDeepenCap"] = runtime_tuning.get("deepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT)
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
 

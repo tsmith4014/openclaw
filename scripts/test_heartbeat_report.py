@@ -491,6 +491,19 @@ class CalibrationRegimeTests(unittest.TestCase):
         self.assertLessEqual(adj, -1)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_regime_adjustment_uses_residual_overconfidence_signal(self):
+        rows = []
+        for i in range(90):
+            rows.append({
+                "confidence": 70 if i >= 60 else 58,
+                "trigger_count": 0 if i >= 60 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        adj, meta = hr.confidence_regime_adjustment(rows, raw_conf=70, window=30)
+        self.assertLessEqual(adj, -1)
+        self.assertLess(meta.get("deltaResidual", 0), 0)
+
 
 class RuntimeTuningHistoryTests(unittest.TestCase):
     def test_runtime_tuning_downweights_low_hit_bucket_bias(self):
@@ -515,6 +528,30 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertEqual(tuning["coverageHealth"]["SPX"], 0.0)
         self.assertEqual(tuning["coverageBias"]["SPX"], 0)
+
+    def test_runtime_tuning_reduces_deepen_cap_under_timeout_pressure(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(10):
+            payload = {
+                "universeScan": {
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                    "timedOut": True,
+                    "budgetHit": True,
+                    "softBudgetStop": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertLess(tuning["deepenCap"], hr.UNIVERSE_DAILY_DEEPEN_LIMIT)
+        self.assertGreaterEqual(tuning["softBudgetStopRate"], 0.9)
 
 
 if __name__ == "__main__":
