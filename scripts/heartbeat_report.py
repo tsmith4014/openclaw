@@ -7,6 +7,7 @@ import os
 import statistics
 import sqlite3
 import shutil
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -36,15 +37,12 @@ ALERT_CAP_PER_DAY = 6
 STATE_PATH = "memory/heartbeat-state.json"
 DB_PATH = "data/market_heartbeat.sqlite"
 BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
-UNIVERSE_SCAN_BATCH_SIZE = 6
 
-# Phase-2 scaling scaffold (major indexes / broad universe)
-UNIVERSE_SCaffold = {
-    "index_proxies": ["SPY", "QQQ", "IWV"],
-    "core_assets": ["SLV", "GLD", "BTC", "UUP"],
-}
+# Wider rotating coverage with strict timing controls
+UNIVERSE_SCAN_BATCH_SIZE = 12
+UNIVERSE_DAILY_DEEPEN_LIMIT = 4
+UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 
-# Balanced cross-index universe buckets (SPX / NDX / Russell proxy set)
 UNIVERSE_BUCKETS = {
     "SPX": {
         "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us", "LLY": "lly.us",
@@ -62,17 +60,26 @@ UNIVERSE_BUCKETS = {
 }
 
 
-def fetch_csv(url):
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def fetch_csv(url, timeout=3.0, allow_stale=True):
     if url in _FETCH_CACHE:
         return _FETCH_CACHE[url]
-    with urllib.request.urlopen(url, timeout=3) as r:
-        txt = r.read().decode("utf-8", errors="ignore")
-    _FETCH_CACHE[url] = txt
-    return txt
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            txt = r.read().decode("utf-8", errors="ignore")
+        _FETCH_CACHE[url] = txt
+        return txt
+    except Exception:
+        if allow_stale and url in _FETCH_CACHE:
+            return _FETCH_CACHE[url]
+        raise
 
 
-def parse_quote(sym):
-    txt = fetch_csv(STOOQ_QUOTE.format(sym=sym))
+def parse_quote(sym, timeout=2.5):
+    txt = fetch_csv(STOOQ_QUOTE.format(sym=sym), timeout=timeout)
     row = list(csv.DictReader(io.StringIO(txt)))[0]
     if row.get("Close") in (None, "N/D", ""):
         return None
@@ -86,8 +93,8 @@ def parse_quote(sym):
     }
 
 
-def parse_daily(sym):
-    txt = fetch_csv(STOOQ_DAILY.format(sym=sym))
+def parse_daily(sym, timeout=3.0):
+    txt = fetch_csv(STOOQ_DAILY.format(sym=sym), timeout=timeout)
     out = []
     for r in csv.DictReader(io.StringIO(txt)):
         try:
@@ -135,7 +142,12 @@ def load_state():
                 return json.load(f)
     except Exception:
         pass
-    return {"date": None, "alertsSent": 0, "prevConfidence": 52, "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0}}
+    return {
+        "date": None,
+        "alertsSent": 0,
+        "prevConfidence": 52,
+        "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+    }
 
 
 def save_state(state):
@@ -148,7 +160,8 @@ def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("""
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS heartbeat_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts_utc TEXT NOT NULL,
@@ -162,8 +175,10 @@ def init_db():
             trigger_count INTEGER,
             payload_json TEXT NOT NULL
         )
-    """)
-    cur.execute("""
+    """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS universe_signals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_ts_utc TEXT NOT NULL,
@@ -172,7 +187,8 @@ def init_db():
             score INTEGER,
             bucket TEXT NOT NULL
         )
-    """)
+    """
+    )
     conn.commit()
     return conn
 
@@ -201,11 +217,15 @@ def store_run(out):
     )
     ts = out.get("asOf")
     for row in out.get("universeLeaders", []):
-        cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
-                    (ts, row.get("ticker"), row.get("r1"), row.get("score"), "leader"))
+        cur.execute(
+            "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+            (ts, row.get("ticker"), row.get("r1"), row.get("score"), "leader"),
+        )
     for row in out.get("universeLaggards", []):
-        cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
-                    (ts, row.get("ticker"), row.get("r1"), row.get("score"), "laggard"))
+        cur.execute(
+            "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+            (ts, row.get("ticker"), row.get("r1"), row.get("score"), "laggard"),
+        )
     conn.commit()
     conn.close()
 
@@ -221,7 +241,6 @@ def backup_db():
 
 
 def fetch_yahoo_options_summary(symbol="SLV"):
-    # Free/lean best-effort options check; may fail/rate-limit.
     try:
         url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
         with urllib.request.urlopen(url, timeout=20) as r:
@@ -248,44 +267,73 @@ def fetch_yahoo_options_summary(symbol="SLV"):
         return None
 
 
-def analyze_universe_batch(state):
-    leaders = []
+def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
-    per_bucket = max(1, UNIVERSE_SCAN_BATCH_SIZE // 3)
-
+    per_bucket = max(1, UNIVERSE_SCAN_BATCH_SIZE // max(1, len(UNIVERSE_BUCKETS)))
     batch = []
     for bucket_name, bucket in UNIVERSE_BUCKETS.items():
         items = list(bucket.items())
         n = len(items)
         off = int(offsets.get(bucket_name, 0)) % max(1, n)
-        for i in range(min(per_bucket, n)):
+        take = min(per_bucket, n)
+        for i in range(take):
             t, s = items[(off + i) % n]
             batch.append((bucket_name, t, s))
-        offsets[bucket_name] = (off + min(per_bucket, n)) % max(1, n)
-
+        offsets[bucket_name] = (off + take) % max(1, n)
     state["universeOffsets"] = offsets
+    return batch
 
+
+def analyze_universe_batch(state):
+    start = time.monotonic()
+    leaders = []
+    batch = build_rotating_batch(state)
+
+    coarse = []
     for bucket_name, ticker, sym in batch:
+        if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
+            break
         try:
-            d = parse_daily(sym)
-            if len(d) < 60:
+            q = parse_quote(sym, timeout=1.1)
+            if not q:
                 continue
-            closes = [x["close"] for x in d]
-            r1 = pct(closes[-1], closes[-2])
-            sma20 = statistics.fmean(closes[-20:])
-            sma50 = statistics.fmean(closes[-50:])
-            score = 0
-            if closes[-1] > sma20:
-                score += 1
-            if sma20 > sma50:
-                score += 1
-            if r1 > 1.25:
-                score += 1
-            if r1 < -1.25:
-                score -= 1
-            leaders.append({"ticker": ticker, "r1": r1, "score": score, "bucket": bucket_name})
+            r1 = pct(q["close"], q["open"]) if q.get("open") else 0.0
+            coarse_score = 1 if r1 > 0.9 else (-1 if r1 < -0.9 else 0)
+            coarse.append({"bucket": bucket_name, "ticker": ticker, "sym": sym, "r1": r1, "score": coarse_score})
         except Exception:
             continue
+
+    if not coarse:
+        return [], []
+
+    # Deepen only strongest movers while respecting timeout budget.
+    deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:UNIVERSE_DAILY_DEEPEN_LIMIT]
+    deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
+
+    for row in coarse:
+        final = dict(row)
+        if (row["ticker"], row["sym"]) in deepen_map and (time.monotonic() - start) < UNIVERSE_SCAN_TIME_BUDGET_SEC:
+            try:
+                d = parse_daily(row["sym"], timeout=1.2)
+                if len(d) >= 60:
+                    closes = [x["close"] for x in d]
+                    final["r1"] = pct(closes[-1], closes[-2])
+                    sma20 = statistics.fmean(closes[-20:])
+                    sma50 = statistics.fmean(closes[-50:])
+                    score = 0
+                    if closes[-1] > sma20:
+                        score += 1
+                    if sma20 > sma50:
+                        score += 1
+                    if final["r1"] > 1.25:
+                        score += 1
+                    if final["r1"] < -1.25:
+                        score -= 1
+                    final["score"] = score
+            except Exception:
+                pass
+        leaders.append({"ticker": final["ticker"], "r1": final["r1"], "score": final["score"], "bucket": final["bucket"]})
+
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
     laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
     return leaders[:3], laggards[:3]
@@ -343,6 +391,82 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
     return {"poc": round(poc_price, 2), "val": round(val, 2), "vah": round(vah, 2), "lookbackDays": lookback}
 
 
+def compute_calibration_from_rows(rows, min_samples=30):
+    if len(rows) < max(3, min_samples):
+        return None
+
+    samples = []
+    for i in range(len(rows) - 1):
+        cur = rows[i]
+        nxt = rows[i + 1]
+        outcome = 1.0 if (nxt["trigger_count"] >= 1 or nxt["critical"] == 1) else 0.0
+        weight = 1.0
+        if cur["critical"] == 1:
+            weight += 0.35
+        if cur["trigger_count"] >= 3:
+            weight += 0.2
+        samples.append((float(cur["confidence"]), outcome, weight))
+
+    if len(samples) < min_samples:
+        return None
+
+    w_sum = sum(w for _, _, w in samples)
+    x_bar = sum(x * w for x, _, w in samples) / w_sum
+    y_bar = sum(y * w for _, y, w in samples) / w_sum
+
+    cov = sum(w * (x - x_bar) * (y - y_bar) for x, y, w in samples)
+    var = sum(w * (x - x_bar) ** 2 for x, _, w in samples)
+    if var <= 1e-9:
+        return None
+
+    slope = cov / var
+    intercept = y_bar - slope * x_bar
+
+    return {
+        "slope": slope,
+        "intercept": intercept,
+        "samples": len(samples),
+        "observedRate": y_bar,
+    }
+
+
+def load_confidence_calibration(conn, lookback=260):
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT confidence, trigger_count, critical
+        FROM heartbeat_runs
+        WHERE confidence IS NOT NULL
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (lookback,),
+    )
+    rows = cur.fetchall()
+    rows = list(reversed(rows))
+    norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0} for r in rows if r[0] is not None]
+    return compute_calibration_from_rows(norm)
+
+
+def apply_confidence_calibration(raw_conf, cal):
+    if not cal:
+        return raw_conf, {"status": "insufficient-history"}
+    q = cal["intercept"] + cal["slope"] * raw_conf
+    q = clamp(q, 0.10, 0.92)
+
+    # Conservative mapping: calibration nudges confidence, never dominates.
+    target = round(42 + q * 42)  # 46..81 typical
+    adj = clamp(target - raw_conf, -8, 6)
+    out = int(clamp(raw_conf + adj, 40, 85))
+    return out, {
+        "status": "ok",
+        "samples": cal["samples"],
+        "observedRate": round(cal["observedRate"], 3),
+        "qualityEstimate": round(q, 3),
+        "adjustment": int(adj),
+    }
+
+
 def main():
     quotes = {}
     hist = {}
@@ -350,7 +474,7 @@ def main():
     for k, v in SYMS.items():
         try:
             quotes[k] = parse_quote(v)
-        except Exception as e:
+        except Exception:
             quotes[k] = None
             data_errors.append(f"quote:{k}")
         try:
@@ -363,7 +487,6 @@ def main():
     triggers = []
     drivers = []
 
-    # Fib breach checks
     if slv:
         c = slv["close"]
         if c < FIB["slv_down_50"]:
@@ -373,7 +496,6 @@ def main():
         if c > FIB["slv_up_236"]:
             triggers.append(f"SLV above 23.6% fib resistance ({c:.2f} > {FIB['slv_up_236']:.2f})")
 
-    # Volume anomaly (SLV)
     slv_hist = hist["SLV"]
     if len(slv_hist) >= 21 and slv and slv["volume"]:
         vols = [x["volume"] for x in slv_hist[-21:-1] if x["volume"]]
@@ -384,7 +506,6 @@ def main():
                 triggers.append(f"SLV volume anomaly: {ratio:.2f}x 20d avg")
             drivers.append(f"SLV vol ratio {ratio:.2f}x vs 20d")
 
-    # Vol regime proxy using SPY realized vol
     spy_closes = [x["close"] for x in hist["SPY"]]
     if len(spy_closes) >= 61:
         r = returns(spy_closes)
@@ -394,7 +515,6 @@ def main():
             triggers.append(f"Vol regime shift proxy: SPY RV20 {rv20:.1f}% > 1.25x RV60 {rv60:.1f}%")
         drivers.append(f"SPY RV20 {rv20:.1f}% vs RV60 {rv60:.1f}%")
 
-    # Correlation break (SLV with SPY/QQQ/UUP)
     slv_r = returns([x["close"] for x in hist.get("SLV", [])])
     for k in ("SPY", "QQQ", "UUP"):
         r2 = returns([x["close"] for x in hist[k]])
@@ -405,12 +525,10 @@ def main():
             if delta >= 0.35:
                 triggers.append(f"Corr break SLV-{k}: 20d {c20:+.2f} vs 60d {c60:+.2f}")
 
-    # Market profile proxy (SPY as S&P proxy): POC / Value Area
     mp = market_profile_spy(hist.get("SPY", []), bins=24, lookback=60)
     if mp:
         drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
-    # Options activity: primary (Yahoo options summary), fallback (underlying proxy)
     options_mode = "fallback-proxy"
     opt = fetch_yahoo_options_summary("SLV")
     if opt:
@@ -429,7 +547,6 @@ def main():
                 triggers.append("SLV unusual options ACTIVITY PROXY: outsized underlying volume shock")
 
     paid_data_gaps = []
-    # Score (stabilized confidence to reduce noisy swings)
     raw_conf = 50 + min(30, len(triggers) * 7)
     if slv and slv["close"] < FIB["slv_down_50"]:
         raw_conf += 4
@@ -441,7 +558,17 @@ def main():
     if data_errors:
         raw_conf -= min(6, len(data_errors) * 2)
         paid_data_gaps.append("Data continuity incomplete on some symbols; paid resilient feed would reduce gaps.")
-    raw_conf = max(40, min(85, raw_conf))
+    raw_conf = int(clamp(raw_conf, 40, 85))
+
+    # SQLite-backed confidence calibration
+    cal_meta = {"status": "db-unavailable"}
+    try:
+        conn = init_db()
+        cal = load_confidence_calibration(conn)
+        conn.close()
+        raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal)
+    except Exception:
+        pass
 
     state = load_state()
     today = datetime.now().strftime("%Y-%m-%d")
@@ -454,17 +581,10 @@ def main():
         }
 
     prev_conf = state.get("prevConfidence", 52)
-    conf = round(prev_conf * 0.7 + raw_conf * 0.3)
+    conf = round(prev_conf * 0.72 + raw_conf * 0.28)
     state["prevConfidence"] = conf
 
-    if len(triggers) >= 3:
-        light = "Bear"
-    elif len(triggers) == 2:
-        light = "Neutral"
-    elif len(triggers) == 1:
-        light = "Neutral"
-    else:
-        light = "Neutral"
+    light = "Bear" if len(triggers) >= 3 else "Neutral"
 
     top = []
     if slv:
@@ -506,10 +626,11 @@ def main():
         "dbBackupPath": BACKUP_DB_PATH,
         "alertGate": {"baseGate": base_gate, "rule": "trigger_count>=2 and confidence>=55 unless CRITICAL"},
         "paidDataGaps": paid_data_gaps,
+        "confidenceCalibration": cal_meta,
         "notes": [
             "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
-            "Balanced cross-index rotating scan active (SPX/NDX/R3K buckets)."
-        ]
+            "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
+        ],
     }
     try:
         store_run(out)
