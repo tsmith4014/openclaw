@@ -75,6 +75,16 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 8)
 
+    def test_rotating_batch_interleaves_buckets_for_timeout_resilience(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        first_three = [x[0] for x in b[:3]]
+        self.assertEqual(set(first_three), {"SPX", "NDX", "R3K"})
+
     def test_timeout_streak_reduces_batch_by_one(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -152,6 +162,21 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
 
+    def test_negative_recent_lift_is_treated_as_weak_signal(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.1,
+            "samples": 160,
+            "effectiveSamples": 110.0,
+            "observedRate": 0.45,
+            "r2": 0.6,
+            "lift": 0.09,
+            "recentLift": -0.02,
+            "brier": 0.2,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(67, cal)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
 
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []

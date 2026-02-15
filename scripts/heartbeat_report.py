@@ -323,17 +323,29 @@ def build_rotating_batch(state):
             spare -= 1
             i += 1
 
-    batch = []
+    bucket_rows = {}
     for bucket_name in bucket_names:
         bucket = UNIVERSE_BUCKETS[bucket_name]
         items = list(bucket.items())
         n = len(items)
         off = int(offsets.get(bucket_name, 0)) % max(1, n)
         take = min(alloc[bucket_name], n)
+        rows = []
         for i in range(take):
             t, s = items[(off + i) % n]
-            batch.append((bucket_name, t, s))
+            rows.append((bucket_name, t, s))
+        bucket_rows[bucket_name] = rows
         offsets[bucket_name] = (off + take) % max(1, n)
+
+    # Interleave buckets in rotating order so timeout cuts still preserve broad coverage.
+    batch = []
+    max_take = max((len(v) for v in bucket_rows.values()), default=0)
+    for i in range(max_take):
+        for j in range(len(bucket_names)):
+            b = bucket_names[(cursor + j) % len(bucket_names)]
+            rows = bucket_rows.get(b, [])
+            if i < len(rows):
+                batch.append(rows[i])
 
     state["universeOffsets"] = offsets
     state["universeBucketCursor"] = (cursor + 1) % len(bucket_names)
@@ -689,6 +701,13 @@ def compute_calibration_from_rows(rows, min_samples=30):
     lo_rate = (sum(y * w for y, w in lo) / sum(w for _, w in lo)) if lo and sum(w for _, w in lo) > 0 else y_bar
     lift = hi_rate - lo_rate
 
+    recent = samples[-45:] if len(samples) > 45 else samples
+    recent_hi = [y for x, y, _ in recent if x >= 65.0]
+    recent_lo = [y for x, y, _ in recent if x <= 55.0]
+    recent_hi_rate = statistics.fmean(recent_hi) if recent_hi else y_bar
+    recent_lo_rate = statistics.fmean(recent_lo) if recent_lo else y_bar
+    recent_lift = recent_hi_rate - recent_lo_rate
+
     # Weighted Brier score on naive confidence->probability mapping.
     brier_num = 0.0
     for x, y, w in samples:
@@ -708,6 +727,9 @@ def compute_calibration_from_rows(rows, min_samples=30):
         "hiRate": round(hi_rate, 3),
         "loRate": round(lo_rate, 3),
         "lift": round(lift, 3),
+        "recentLift": round(recent_lift, 3),
+        "recentHiRate": round(recent_hi_rate, 3),
+        "recentLoRate": round(recent_lo_rate, 3),
         "outcomeMode": "next_run_70_next2_30",
     }
 
@@ -759,9 +781,21 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         reliability_factor = clamp((0.30 - float(brier)) / 0.16, 0.35, 1.0)
     fit_factor *= reliability_factor
 
+    recent_lift = cal.get("recentLift")
+    recent_lift_factor = 1.0
+    if isinstance(recent_lift, (int, float)):
+        # If recent confidence separation weakens, taper calibration influence.
+        recent_lift_factor = clamp((float(recent_lift) + 0.05) / 0.12, 0.3, 1.0)
+        fit_factor *= recent_lift_factor
+
     status = "ok"
-    if cal.get("slope", 0.0) <= 0 or cal.get("lift", 0.0) < 0.03 or (isinstance(brier, (int, float)) and brier >= 0.27):
-        # Inverted/flat fit or tiny confidence-separation lift means weak calibration signal.
+    if (
+        cal.get("slope", 0.0) <= 0
+        or cal.get("lift", 0.0) < 0.03
+        or (isinstance(recent_lift, (int, float)) and recent_lift < 0.015)
+        or (isinstance(brier, (int, float)) and brier >= 0.27)
+    ):
+        # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
         fit_factor = min(fit_factor, 0.35)
 
@@ -783,6 +817,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "fitR2": round(cal.get("r2", 0.0), 3),
         "fitFactor": round(fit_factor, 3),
         "reliabilityFactor": round(reliability_factor, 3),
+        "recentLift": cal.get("recentLift"),
+        "recentLiftFactor": round(recent_lift_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
         "weightedSamples": cal.get("weightedSum"),
