@@ -29,6 +29,21 @@ class HeartbeatCalibrationTests(unittest.TestCase):
 
 
 class RotatingBatchTests(unittest.TestCase):
+    def test_unhealthy_bucket_gets_deprioritized_but_not_removed(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeBucketFailStreak": {"SPX": 0, "NDX": 3, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertEqual(sum(counts.values()), 12)
+        self.assertGreaterEqual(counts["NDX"], 1)
+        self.assertLess(counts["NDX"], counts["SPX"])
+
     def test_rotating_batch_advances_offsets(self):
         state = {"universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0}}
         b1 = hr.build_rotating_batch(state)
@@ -75,6 +90,19 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIn("empiricalQuality", meta)
         self.assertIsNotNone(meta.get("empiricalQuality"))
         self.assertTrue(40 <= adjusted <= 85)
+
+    def test_empirical_quality_uses_bin_fallback_when_local_sparse(self):
+        rows = []
+        for i in range(60):
+            rows.append({
+                "confidence": 45 + ((i * 7) % 40),
+                "trigger_count": 1 if i % 4 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 5 == 0 else 0,
+            })
+        q = hr.empirical_quality_from_rows(rows, 83, window=60)
+        self.assertIsNotNone(q)
+        self.assertTrue(0.0 <= q <= 1.0)
 
     def test_should_alert_counts_as_actionable_outcome(self):
         rows = []

@@ -45,6 +45,7 @@ UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 2
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
+UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -153,6 +154,7 @@ def load_state():
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
         "universeTimeoutStreak": 0,
+        "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
     }
 
 
@@ -290,6 +292,22 @@ def build_rotating_batch(state):
         b = bucket_names[(cursor + i) % len(bucket_names)]
         alloc[b] += 1
 
+    fail_streak = state.get("universeBucketFailStreak", {})
+    healthy = [b for b in bucket_names if int(fail_streak.get(b, 0)) < UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN]
+    if healthy and len(healthy) < len(bucket_names):
+        # Keep at least one slot for each bucket, but bias spare slots to healthy buckets.
+        used = 0
+        for b in bucket_names:
+            alloc[b] = 1 if alloc[b] > 0 else 0
+            used += alloc[b]
+        spare = max(0, target_batch - used)
+        i = 0
+        while spare > 0 and healthy:
+            b = healthy[(cursor + i) % len(healthy)]
+            alloc[b] += 1
+            spare -= 1
+            i += 1
+
     batch = []
     for bucket_name in bucket_names:
         bucket = UNIVERSE_BUCKETS[bucket_name]
@@ -316,12 +334,11 @@ def analyze_universe_batch(state):
     attempted = 0
     timed_out = False
     bucket_attempts = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
+    bucket_hits = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
 
-    # Quote timeout scales with breadth and remaining budget so wider scans avoid hard timeouts.
-    per_quote_timeout = 0.80 if len(batch) >= 10 else 1.0
     bucket_cap = int(clamp(math.ceil(len(batch) / max(1, len(UNIVERSE_BUCKETS))), UNIVERSE_MIN_ATTEMPTS_PER_BUCKET, UNIVERSE_MAX_ATTEMPTS_PER_BUCKET))
 
-    for bucket_name, ticker, sym in batch:
+    for idx, (bucket_name, ticker, sym) in enumerate(batch):
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
@@ -329,6 +346,8 @@ def analyze_universe_batch(state):
             continue
         attempted += 1
         bucket_attempts[bucket_name] = bucket_attempts.get(bucket_name, 0) + 1
+        remaining = max(0.25, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
+        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), 0.45, 1.0)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
             if not q:
@@ -336,19 +355,29 @@ def analyze_universe_batch(state):
             r1 = pct(q["close"], q["open"]) if q.get("open") else 0.0
             coarse_score = 1 if r1 > 0.9 else (-1 if r1 < -0.9 else 0)
             coarse.append({"bucket": bucket_name, "ticker": ticker, "sym": sym, "r1": r1, "score": coarse_score})
+            bucket_hits[bucket_name] = bucket_hits.get(bucket_name, 0) + 1
         except Exception:
             continue
 
     timed_out_hard = timed_out and attempted < max(4, len(batch) // 2)
 
     if not coarse:
+        fail_streak = state.get("universeBucketFailStreak", {})
+        for b in UNIVERSE_BUCKETS.keys():
+            if bucket_attempts.get(b, 0) > 0 and bucket_hits.get(b, 0) == 0:
+                fail_streak[b] = int(fail_streak.get(b, 0)) + 1
+            elif bucket_hits.get(b, 0) > 0:
+                fail_streak[b] = 0
+        state["universeBucketFailStreak"] = fail_streak
         meta = {
             "batchSize": len(batch),
             "attempted": attempted,
             "timedOut": timed_out_hard,
             "bucketAttempts": bucket_attempts,
+            "bucketHits": bucket_hits,
             "bucketCap": bucket_cap,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
+            "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
         return [], [], meta
 
@@ -396,6 +425,14 @@ def analyze_universe_batch(state):
         if attempted >= len(batch) and elapsed < (UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.70):
             state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) + 1, 6, 12))
 
+    fail_streak = state.get("universeBucketFailStreak", {})
+    for b in UNIVERSE_BUCKETS.keys():
+        if bucket_attempts.get(b, 0) > 0 and bucket_hits.get(b, 0) == 0:
+            fail_streak[b] = int(fail_streak.get(b, 0)) + 1
+        elif bucket_hits.get(b, 0) > 0:
+            fail_streak[b] = 0
+    state["universeBucketFailStreak"] = fail_streak
+
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
     laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
     meta = {
@@ -408,8 +445,10 @@ def analyze_universe_batch(state):
         "budgetHit": timed_out,
         "elapsedSec": round(elapsed, 3),
         "bucketAttempts": bucket_attempts,
+        "bucketHits": bucket_hits,
         "bucketCap": bucket_cap,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
+        "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
     return leaders[:3], laggards[:3], meta
 
@@ -487,12 +526,25 @@ def empirical_quality_from_rows(rows, raw_conf, window=90):
     hi = min(85.0, raw_conf + 7.0)
     local = [y for x, y in pairs if lo <= x <= hi]
     if len(local) < 8:
-        return None
+        local = []
+
+    # Confidence-bin estimate for stability when local neighborhood is sparse.
+    bin_w = 5.0
+    bins = {}
+    for x, y in pairs:
+        b = int((x // bin_w) * bin_w)
+        bins.setdefault(b, []).append(y)
+    b0 = int((raw_conf // bin_w) * bin_w)
+    bin_vals = bins.get(b0, []) + bins.get(b0 - int(bin_w), []) + bins.get(b0 + int(bin_w), [])
 
     # Bayesian shrinkage toward neutral baseline to reduce noisy swings.
     prior_mean = 0.50
     prior_weight = 10.0
-    return (sum(local) + prior_mean * prior_weight) / (len(local) + prior_weight)
+    est_local = (sum(local) + prior_mean * prior_weight) / (len(local) + prior_weight) if local else None
+    est_bin = (sum(bin_vals) + prior_mean * prior_weight) / (len(bin_vals) + prior_weight) if len(bin_vals) >= 8 else None
+    if est_local is not None and est_bin is not None:
+        return (est_local * 0.6) + (est_bin * 0.4)
+    return est_local if est_local is not None else est_bin
 
 
 def compute_calibration_from_rows(rows, min_samples=30):
@@ -712,6 +764,7 @@ def main():
         pass
 
     state = load_state()
+    state.setdefault("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0})
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
         state = {
@@ -722,6 +775,7 @@ def main():
             "universeBatchSize": state.get("universeBatchSize", 8),
             "universeBucketCursor": state.get("universeBucketCursor", 0),
             "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
+            "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
         }
 
     prev_conf = state.get("prevConfidence", 52)
