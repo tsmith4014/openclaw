@@ -1,4 +1,5 @@
 import os
+import json
 import sys
 import unittest
 
@@ -246,6 +247,23 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertTrue(40 <= adjusted <= 85)
 
 
+
+    def test_weak_signal_does_not_inflate_confidence(self):
+        cal = {
+            "slope": 0.25,
+            "intercept": 0.5,
+            "samples": 80,
+            "effectiveSamples": 65.0,
+            "observedRate": 0.5,
+            "r2": 0.7,
+            "lift": 0.0,
+            "recentLift": 0.0,
+            "brier": 0.2,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(60, cal, rows=[])
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(adjusted, 60)
+
     def test_high_brier_is_treated_as_weak_signal(self):
         cal = {
             "slope": 0.08,
@@ -442,6 +460,31 @@ class CalibrationRegimeTests(unittest.TestCase):
         adj, meta = hr.confidence_regime_adjustment(rows, raw_conf=66, window=30)
         self.assertLessEqual(adj, -1)
         self.assertEqual(meta.get("status"), "ok")
+
+
+class RuntimeTuningHistoryTests(unittest.TestCase):
+    def test_runtime_tuning_downweights_low_hit_bucket_bias(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "bucketAttempts": {"SPX": 2, "NDX": 1, "R3K": 1},
+                    "bucketHits": {"SPX": 0, "NDX": 1, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertEqual(tuning["coverageHealth"]["SPX"], 0.0)
+        self.assertEqual(tuning["coverageBias"]["SPX"], 0)
 
 
 if __name__ == "__main__":

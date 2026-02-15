@@ -904,12 +904,14 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     timeout_hits = 0
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
+    hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     run_count = 0
     for raw in rows:
         try:
             payload = json.loads(raw)
             scan = payload.get("universeScan", {})
             bucket_attempts = scan.get("bucketAttempts", {})
+            bucket_hits = scan.get("bucketHits", {})
             if not bucket_attempts:
                 continue
             run_count += 1
@@ -917,6 +919,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 timeout_hits += 1
             for b in UNIVERSE_BUCKETS.keys():
                 attempts[b] += float(bucket_attempts.get(b, 0) or 0)
+                hits[b] += float(bucket_hits.get(b, 0) or 0)
         except Exception:
             continue
 
@@ -933,12 +936,27 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     total_attempts = sum(attempts.values())
     coverage_bias = {}
+    coverage_health = {}
     if total_attempts > 0:
         expected_share = 1.0 / max(1, len(UNIVERSE_BUCKETS))
+        effective_attempts = {}
         for b, v in attempts.items():
-            share = v / total_attempts
+            hit_rate = (hits[b] / v) if v > 0 else 0.0
+            coverage_health[b] = round(hit_rate, 3)
+            # Buckets with persistent quote misses should not be over-weighted by coverage rebalance.
+            eff_v = v * clamp(hit_rate / 0.55, 0.4, 1.1)
+            effective_attempts[b] = eff_v
+
+        eff_total = sum(effective_attempts.values())
+        if eff_total <= 0:
+            eff_total = total_attempts
+
+        for b, v in effective_attempts.items():
+            share = v / eff_total
+            hit_rate = coverage_health.get(b, 0.0)
             if share < (expected_share - 0.06):
-                coverage_bias[b] = 1
+                # Don't boost buckets with persistently low quote reliability.
+                coverage_bias[b] = 1 if hit_rate >= 0.25 else 0
             elif share > (expected_share + 0.06):
                 coverage_bias[b] = -1
             else:
@@ -947,6 +965,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     return {
         "batchCeiling": ceiling,
         "coverageBias": coverage_bias,
+        "coverageHealth": coverage_health,
         "timeoutRate": round(timeout_rate, 3),
         "sampleRuns": run_count,
     }
@@ -1079,6 +1098,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     adj = clamp(round(base_adj * sample_factor * fit_factor), -6, 5)
     if status == "weak-signal":
         adj = clamp(adj, -2, 2)
+        if adj > 0:
+            # Weak calibration signal should never inflate confidence.
+            adj = 0
+
+    if empirical and empirical.get("support", 0) < 6 and adj > 0:
+        # Sparse local support can still generate optimistic noise; avoid upward drift.
+        adj = 0
 
     regime_adj, regime_meta = confidence_regime_adjustment(rows or [], raw_conf)
     if isinstance(regime_adj, int) and regime_adj != 0:
