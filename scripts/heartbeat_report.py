@@ -5,6 +5,8 @@ import json
 import math
 import os
 import statistics
+import sqlite3
+import shutil
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -32,6 +34,9 @@ FIB = {
 
 ALERT_CAP_PER_DAY = 6
 STATE_PATH = "memory/heartbeat-state.json"
+DB_PATH = "data/market_heartbeat.sqlite"
+BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
+UNIVERSE_SCAN_BATCH_SIZE = 6
 
 # Phase-2 scaling scaffold (major indexes / broad universe)
 UNIVERSE_SCaffold = {
@@ -40,16 +45,19 @@ UNIVERSE_SCaffold = {
 }
 
 UNIVERSE_BATCH = {
-    # liquid cross-sector starter basket (fast, low-noise)
-    "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us",
-    "GOOGL": "googl.us", "META": "meta.us", "JPM": "jpm.us", "XOM": "xom.us",
+    # expanded liquid cross-sector basket; scanned in rotating chunks for speed
+    "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us", "GOOGL": "googl.us",
+    "META": "meta.us", "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us",
+    "LLY": "lly.us", "AVGO": "avgo.us", "COST": "cost.us", "HD": "hd.us", "PG": "pg.us",
+    "V": "v.us", "MA": "ma.us", "AMD": "amd.us", "NFLX": "nflx.us", "BAC": "bac.us",
+    "WMT": "wmt.us", "KO": "ko.us", "PEP": "pep.us", "CVX": "cvx.us", "ORCL": "orcl.us",
 }
 
 
 def fetch_csv(url):
     if url in _FETCH_CACHE:
         return _FETCH_CACHE[url]
-    with urllib.request.urlopen(url, timeout=6) as r:
+    with urllib.request.urlopen(url, timeout=3) as r:
         txt = r.read().decode("utf-8", errors="ignore")
     _FETCH_CACHE[url] = txt
     return txt
@@ -119,13 +127,89 @@ def load_state():
                 return json.load(f)
     except Exception:
         pass
-    return {"date": None, "alertsSent": 0, "prevConfidence": 52}
+    return {"date": None, "alertsSent": 0, "prevConfidence": 52, "universeOffset": 0}
 
 
 def save_state(state):
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(state, f)
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS heartbeat_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            traffic_light TEXT,
+            confidence INTEGER,
+            critical INTEGER,
+            should_alert INTEGER,
+            alerts_sent_today INTEGER,
+            alert_cap INTEGER,
+            options_mode TEXT,
+            trigger_count INTEGER,
+            payload_json TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS universe_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_ts_utc TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            r1 REAL,
+            score INTEGER,
+            bucket TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def store_run(out):
+    conn = init_db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO heartbeat_runs
+        (ts_utc, traffic_light, confidence, critical, should_alert, alerts_sent_today, alert_cap, options_mode, trigger_count, payload_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            out.get("asOf"),
+            out.get("trafficLight"),
+            out.get("confidence"),
+            1 if out.get("critical") else 0,
+            1 if out.get("shouldAlert") else 0,
+            out.get("alertsSentToday"),
+            out.get("alertCap"),
+            out.get("optionsMode"),
+            len(out.get("triggers", [])),
+            json.dumps(out),
+        ),
+    )
+    ts = out.get("asOf")
+    for row in out.get("universeLeaders", []):
+        cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, row.get("ticker"), row.get("r1"), row.get("score"), "leader"))
+    for row in out.get("universeLaggards", []):
+        cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, row.get("ticker"), row.get("r1"), row.get("score"), "laggard"))
+    conn.commit()
+    conn.close()
+
+
+def backup_db():
+    try:
+        os.makedirs(os.path.dirname(BACKUP_DB_PATH), exist_ok=True)
+        if os.path.exists(DB_PATH):
+            shutil.copy2(DB_PATH, BACKUP_DB_PATH)
+        return True
+    except Exception:
+        return False
 
 
 def fetch_yahoo_options_summary(symbol="SLV"):
@@ -156,9 +240,17 @@ def fetch_yahoo_options_summary(symbol="SLV"):
         return None
 
 
-def analyze_universe_batch():
+def analyze_universe_batch(state):
     leaders = []
-    for ticker, sym in UNIVERSE_BATCH.items():
+    items = list(UNIVERSE_BATCH.items())
+    n = len(items)
+    offset = int(state.get("universeOffset", 0)) % max(1, n)
+    batch = []
+    for i in range(min(UNIVERSE_SCAN_BATCH_SIZE, n)):
+        batch.append(items[(offset + i) % n])
+    state["universeOffset"] = (offset + len(batch)) % max(1, n)
+
+    for ticker, sym in batch:
         try:
             d = parse_daily(sym)
             if len(d) < 60:
@@ -332,7 +424,7 @@ def main():
     state = load_state()
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
-        state = {"date": today, "alertsSent": 0, "prevConfidence": 52}
+        state = {"date": today, "alertsSent": 0, "prevConfidence": 52, "universeOffset": state.get("universeOffset", 0)}
 
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.7 + raw_conf * 0.3)
@@ -364,7 +456,7 @@ def main():
     if should_alert:
         state["alertsSent"] += 1
 
-    leaders, laggards = analyze_universe_batch()
+    leaders, laggards = analyze_universe_batch(state)
     save_state(state)
 
     out = {
@@ -382,11 +474,19 @@ def main():
         "universeLaggards": laggards,
         "marketProfileSPY": mp,
         "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
+        "dbPath": DB_PATH,
+        "dbBackupPath": BACKUP_DB_PATH,
         "notes": [
             "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
             "Index-universe batch scan active on a liquid cross-sector starter basket."
         ]
     }
+    try:
+        store_run(out)
+        if not backup_db():
+            out.setdefault("notes", []).append("DB backup warning: OneDrive mirror copy failed")
+    except Exception as e:
+        out.setdefault("notes", []).append(f"DB write warning: {e}")
     print(json.dumps(out))
 
 
