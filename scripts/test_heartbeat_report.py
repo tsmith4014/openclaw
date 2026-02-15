@@ -463,6 +463,21 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(f, 0.86)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_sparse_confidence_bins_damp_calibration(self):
+        rows = []
+        for i in range(60):
+            rows.append({
+                "confidence": 59 if i % 2 == 0 else 60,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 4 == 0 else 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, meta = hr.apply_confidence_calibration(60, cal, rows)
+        self.assertLess(meta.get("binCoverageFactor", 1.0), 0.56)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(adjusted, 60)
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -605,6 +620,32 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertLess(tuning["deepenCap"], hr.UNIVERSE_DAILY_DEEPEN_LIMIT)
         self.assertGreaterEqual(tuning["softBudgetStopRate"], 0.9)
+
+    def test_runtime_tuning_lowers_soft_budget_utilization_when_timeouts_high(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(9):
+            payload = {
+                "universeScan": {
+                    "batchSize": 12,
+                    "attempted": 7,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 1, "R3K": 1},
+                    "timedOut": True,
+                    "budgetHit": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertIn("softBudgetUtilization", tuning)
+        self.assertLessEqual(tuning["softBudgetUtilization"], 0.82)
 
 
 if __name__ == "__main__":

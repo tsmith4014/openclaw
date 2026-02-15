@@ -43,6 +43,8 @@ UNIVERSE_SCAN_BATCH_SIZE = 12
 UNIVERSE_DAILY_DEEPEN_LIMIT = 4
 UNIVERSE_SCAN_TIME_BUDGET_SEC = 2.4
 UNIVERSE_SOFT_BUDGET_UTILIZATION = 0.88
+UNIVERSE_SOFT_BUDGET_UTILIZATION_MIN = 0.70
+UNIVERSE_SOFT_BUDGET_UTILIZATION_MAX = 0.92
 UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC = 0.25
 UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC = 0.75
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
@@ -421,6 +423,11 @@ def build_rotating_batch(state):
 
 def analyze_universe_batch(state):
     start = time.monotonic()
+    soft_budget_util = clamp(
+        float(state.get("universeSoftBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)),
+        UNIVERSE_SOFT_BUDGET_UTILIZATION_MIN,
+        UNIVERSE_SOFT_BUDGET_UTILIZATION_MAX,
+    )
     leaders = []
     batch = build_rotating_batch(state)
 
@@ -455,7 +462,7 @@ def analyze_universe_batch(state):
 
         # Soft-stop before hard timeout once every bucket has at least one look.
         bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= 1 for b in UNIVERSE_BUCKETS.keys())
-        if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * UNIVERSE_SOFT_BUDGET_UTILIZATION):
+        if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
 
@@ -498,6 +505,7 @@ def analyze_universe_batch(state):
             "bucketCap": bucket_caps,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
             "budgetPressure": state.get("universeBudgetPressure", 0),
+            "softBudgetUtilization": round(soft_budget_util, 3),
             "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
         return [], [], meta
@@ -602,6 +610,7 @@ def analyze_universe_batch(state):
         "bucketCap": bucket_caps,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
         "budgetPressure": state.get("universeBudgetPressure", 0),
+        "softBudgetUtilization": round(soft_budget_util, 3),
         "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
     return leaders[:3], laggards[:3], meta
@@ -1014,9 +1023,23 @@ def load_universe_runtime_tuning(conn, lookback=36):
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
 
+    # Lower soft-stop threshold during timeout-heavy periods to preserve broader rotation
+    # while avoiding hard budget breaches.
+    soft_budget_util = UNIVERSE_SOFT_BUDGET_UTILIZATION
+    if timeout_rate >= 0.30:
+        soft_budget_util = 0.76
+    elif timeout_rate >= 0.18:
+        soft_budget_util = 0.82
+    elif timeout_rate <= 0.08 and broad_coverage_rate >= 0.70:
+        soft_budget_util = 0.90
+
     target = avg_batch if avg_batch > 0 else UNIVERSE_BATCH_MIN_NORMAL
     if timeout_rate >= 0.30:
-        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+        timeout_safe = max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1)
+        target = min(target, timeout_safe)
+    elif timeout_rate >= 0.18:
+        timeout_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted + 0.5) if avg_attempted > 0 else target)
+        target = min(target, timeout_safe)
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
         target = target + 1
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
@@ -1054,6 +1077,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "deepenCap": deepen_cap,
         "coverageBias": coverage_bias,
         "coverageHealth": coverage_health,
+        "softBudgetUtilization": round(clamp(soft_budget_util, UNIVERSE_SOFT_BUDGET_UTILIZATION_MIN, UNIVERSE_SOFT_BUDGET_UTILIZATION_MAX), 3),
         "timeoutRate": round(timeout_rate, 3),
         "softBudgetStopRate": round(soft_stop_rate, 3),
         "avgBatchSize": round(avg_batch, 2),
@@ -1137,6 +1161,30 @@ def confidence_distribution_stats(rows):
         "hiCount": hi_count,
         "loCount": lo_count,
         "n": len(vals),
+    }
+
+
+def confidence_bin_coverage_factor(rows, bin_w=5.0):
+    vals = [float(r.get("confidence")) for r in rows if r.get("confidence") is not None]
+    if len(vals) < 40:
+        return 0.8, {"status": "insufficient-history"}
+
+    buckets = {}
+    for v in vals:
+        b = int((v // bin_w) * bin_w)
+        buckets[b] = buckets.get(b, 0) + 1
+
+    occupied = len(buckets)
+    dense_bins = sum(1 for c in buckets.values() if c >= 4)
+    occupancy = occupied / 10.0  # typical 40..85 map spans ~9 bins at width=5
+    dense_ratio = dense_bins / max(1, occupied)
+
+    factor = clamp(0.15 + 0.50 * occupancy + 0.25 * dense_ratio, 0.25, 1.0)
+    return factor, {
+        "status": "ok",
+        "occupiedBins": occupied,
+        "denseBins": dense_bins,
+        "denseRatio": round(dense_ratio, 3),
     }
 
 
@@ -1238,6 +1286,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     monotonicity_factor, monotonicity_meta = confidence_monotonicity_factor(rows or [])
     fit_factor *= monotonicity_factor
 
+    bin_coverage_factor, bin_coverage_meta = confidence_bin_coverage_factor(rows or [])
+    fit_factor *= bin_coverage_factor
+
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
@@ -1257,6 +1308,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(effective_brier, (int, float)) and effective_brier >= 0.27)
         or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
         or monotonicity_factor < 0.62
+        or bin_coverage_factor < 0.56
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -1306,6 +1358,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "stabilityFactor": round(stability_factor, 3),
         "monotonicityFactor": round(monotonicity_factor, 3),
         "monotonicityMeta": monotonicity_meta,
+        "binCoverageFactor": round(bin_coverage_factor, 3),
+        "binCoverageMeta": bin_coverage_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
@@ -1446,6 +1500,7 @@ def main():
     state["universeDeepenCap"] = runtime_tuning.get("deepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT)
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
+    state["universeSoftBudgetUtilization"] = runtime_tuning.get("softBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)
 
     rec_batch = runtime_tuning.get("recommendedBatchSize")
     if isinstance(rec_batch, (int, float)):
