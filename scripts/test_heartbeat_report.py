@@ -29,6 +29,29 @@ class HeartbeatCalibrationTests(unittest.TestCase):
 
 
 class RotatingBatchTests(unittest.TestCase):
+    def test_stressed_pressure_caps_bucket_attempts(self):
+        original_parse_quote = hr.parse_quote
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+            }
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 12,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 3,
+                "universeTimeoutStreak": 2,
+                "universeLastAlloc": {"SPX": 6, "NDX": 3, "R3K": 3},
+                "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeStableRuns": 0,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertLessEqual(meta["bucketCap"]["SPX"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
+            self.assertLessEqual(meta["bucketCap"]["NDX"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
+            self.assertLessEqual(meta["bucketCap"]["R3K"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
+        finally:
+            hr.parse_quote = original_parse_quote
+
     def test_calibration_reports_effective_samples_and_brier(self):
         rows = []
         for i in range(50):
@@ -119,6 +142,46 @@ class RotatingBatchTests(unittest.TestCase):
 
 
 class CalibrationQualityTests(unittest.TestCase):
+    def test_blended_calibration_prefers_recent_high_quality_window(self):
+        base = {
+            "slope": 0.01,
+            "intercept": 0.20,
+            "samples": 140,
+            "effectiveSamples": 120.0,
+            "observedRate": 0.45,
+            "r2": 0.15,
+            "weightedSum": 90.0,
+            "brier": 0.27,
+            "recentBrier": 0.28,
+            "hiRate": 0.48,
+            "loRate": 0.43,
+            "lift": 0.05,
+            "recentLift": 0.03,
+            "outcomeMode": "next_run_70_next2_30",
+        }
+        recent = {
+            "slope": 0.06,
+            "intercept": 0.08,
+            "samples": 60,
+            "effectiveSamples": 55.0,
+            "observedRate": 0.56,
+            "r2": 0.72,
+            "weightedSum": 42.0,
+            "brier": 0.18,
+            "recentBrier": 0.17,
+            "hiRate": 0.63,
+            "loRate": 0.45,
+            "lift": 0.18,
+            "recentLift": 0.14,
+            "outcomeMode": "next_run_70_next2_30",
+        }
+        blended = hr.blend_calibrations(base, recent)
+        self.assertEqual(blended.get("mode"), "blended-base-recent")
+        self.assertGreater(blended["slope"], base["slope"])
+        self.assertLess(blended["intercept"], base["intercept"])
+        self.assertGreater(blended["r2"], base["r2"])
+        self.assertGreater(blended["blendWeights"]["recent"], 0.3)
+
     def test_weak_or_inverted_fit_is_damped(self):
         cal = {
             "slope": -0.01,

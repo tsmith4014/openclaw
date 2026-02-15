@@ -50,6 +50,8 @@ UNIVERSE_BATCH_MIN_NORMAL = 6
 UNIVERSE_BATCH_MIN_STRESSED = 5
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
+UNIVERSE_BUCKET_CAP_NORMAL = 5
+UNIVERSE_BUCKET_CAP_STRESSED = 3
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
 UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC = 0.8
 UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC = 0.34
@@ -378,6 +380,11 @@ def analyze_universe_batch(state):
     pressure = int(state.get("universeBudgetPressure", 0))
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
     stable_runs = int(state.get("universeStableRuns", 0))
+
+    if pressure >= 3 or timeout_streak >= 2:
+        bucket_caps = {b: min(v, UNIVERSE_BUCKET_CAP_STRESSED) for b, v in bucket_caps.items()}
+    elif pressure >= 1:
+        bucket_caps = {b: min(v, UNIVERSE_BUCKET_CAP_NORMAL) for b, v in bucket_caps.items()}
 
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
         if (time.monotonic() - start) >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
@@ -776,6 +783,53 @@ def compute_calibration_from_rows(rows, min_samples=30):
     }
 
 
+def blend_calibrations(base_cal, recent_cal):
+    if not base_cal and not recent_cal:
+        return None
+    if base_cal and not recent_cal:
+        out = dict(base_cal)
+        out["mode"] = "base-only"
+        return out
+    if recent_cal and not base_cal:
+        out = dict(recent_cal)
+        out["mode"] = "recent-only"
+        return out
+
+    base_eff = float(base_cal.get("effectiveSamples", base_cal.get("samples", 0)) or 0.0)
+    recent_eff = float(recent_cal.get("effectiveSamples", recent_cal.get("samples", 0)) or 0.0)
+    base_r2 = clamp(float(base_cal.get("r2", 0.0)), 0.0, 1.0)
+    recent_r2 = clamp(float(recent_cal.get("r2", 0.0)), 0.0, 1.0)
+
+    base_w = max(0.05, base_eff * (0.25 + base_r2))
+    recent_w = max(0.05, recent_eff * (0.35 + recent_r2))
+    total_w = base_w + recent_w
+
+    w_base = base_w / total_w
+    w_recent = recent_w / total_w
+
+    out = {
+        "slope": (base_cal["slope"] * w_base) + (recent_cal["slope"] * w_recent),
+        "intercept": (base_cal["intercept"] * w_base) + (recent_cal["intercept"] * w_recent),
+        "samples": int(round((base_cal.get("samples", 0) * w_base) + (recent_cal.get("samples", 0) * w_recent))),
+        "effectiveSamples": round((base_eff * w_base) + (recent_eff * w_recent), 1),
+        "observedRate": (base_cal.get("observedRate", 0.5) * w_base) + (recent_cal.get("observedRate", 0.5) * w_recent),
+        "r2": (base_r2 * w_base) + (recent_r2 * w_recent),
+        "weightedSum": round((float(base_cal.get("weightedSum", base_eff)) * w_base) + (float(recent_cal.get("weightedSum", recent_eff)) * w_recent), 3),
+        "brier": round((float(base_cal.get("brier", 0.25)) * w_base) + (float(recent_cal.get("brier", 0.25)) * w_recent), 4),
+        "recentBrier": round(float(recent_cal.get("recentBrier", recent_cal.get("brier", 0.25))), 4),
+        "hiRate": round((float(base_cal.get("hiRate", base_cal.get("observedRate", 0.5))) * w_base) + (float(recent_cal.get("hiRate", recent_cal.get("observedRate", 0.5))) * w_recent), 3),
+        "loRate": round((float(base_cal.get("loRate", base_cal.get("observedRate", 0.5))) * w_base) + (float(recent_cal.get("loRate", recent_cal.get("observedRate", 0.5))) * w_recent), 3),
+        "lift": round((float(base_cal.get("lift", 0.0)) * w_base) + (float(recent_cal.get("lift", 0.0)) * w_recent), 3),
+        "recentLift": recent_cal.get("recentLift", base_cal.get("recentLift", 0.0)),
+        "recentHiRate": recent_cal.get("recentHiRate", base_cal.get("recentHiRate", 0.5)),
+        "recentLoRate": recent_cal.get("recentLoRate", base_cal.get("recentLoRate", 0.5)),
+        "outcomeMode": recent_cal.get("outcomeMode", base_cal.get("outcomeMode", "next_run_70_next2_30")),
+        "mode": "blended-base-recent",
+        "blendWeights": {"base": round(w_base, 3), "recent": round(w_recent, 3)},
+    }
+    return out
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -791,7 +845,10 @@ def load_confidence_calibration(conn, lookback=260):
     rows = cur.fetchall()
     rows = list(reversed(rows))
     norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0} for r in rows if r[0] is not None]
-    cal = compute_calibration_from_rows(norm)
+    base_cal = compute_calibration_from_rows(norm)
+    recent_rows = norm[-120:] if len(norm) > 120 else norm
+    recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
+    cal = blend_calibrations(base_cal, recent_cal)
     return cal, norm
 
 
@@ -858,6 +915,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
+        "mode": cal.get("mode", "single-window"),
+        "blendWeights": cal.get("blendWeights"),
         "samples": cal["samples"],
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
