@@ -3,7 +3,9 @@ import csv
 import io
 import json
 import math
+import os
 import statistics
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -25,6 +27,15 @@ FIB = {
     "slv_down_618": 58.36,
     "slv_up_236": 90.18,
     "slv_prev_high": 109.83,
+}
+
+ALERT_CAP_PER_DAY = 6
+STATE_PATH = "memory/heartbeat-state.json"
+
+# Phase-2 scaling scaffold (major indexes / broad universe)
+UNIVERSE_SCaffold = {
+    "index_proxies": ["SPY", "QQQ", "IWV"],
+    "core_assets": ["SLV", "GLD", "BTC", "UUP"],
 }
 
 
@@ -90,6 +101,50 @@ def corr(a, b):
     return sum(x * y for x, y in zip(da, db)) / (va * vb)
 
 
+def load_state():
+    try:
+        if os.path.exists(STATE_PATH):
+            with open(STATE_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {"date": None, "alertsSent": 0}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
+def fetch_yahoo_options_summary(symbol="SLV"):
+    # Free/lean best-effort options check; may fail/rate-limit.
+    try:
+        url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = json.load(r)
+        result = data["optionChain"]["result"][0]
+        opts = result.get("options", [])
+        if not opts:
+            return None
+        chain = opts[0]
+        calls = chain.get("calls", [])
+        puts = chain.get("puts", [])
+        call_vol = sum(x.get("volume") or 0 for x in calls)
+        put_vol = sum(x.get("volume") or 0 for x in puts)
+        call_oi = sum(x.get("openInterest") or 0 for x in calls)
+        put_oi = sum(x.get("openInterest") or 0 for x in puts)
+        return {
+            "callVol": call_vol,
+            "putVol": put_vol,
+            "callOI": call_oi,
+            "putOI": put_oi,
+            "putCallVol": (put_vol / call_vol) if call_vol else None,
+        }
+    except Exception:
+        return None
+
+
 def main():
     quotes = {k: parse_quote(v) for k, v in SYMS.items()}
     hist = {k: parse_daily(v) for k, v in SYMS.items()}
@@ -140,9 +195,18 @@ def main():
             if delta >= 0.35:
                 triggers.append(f"Corr break SLV-{k}: 20d {c20:+.2f} vs 60d {c60:+.2f}")
 
-    # Options activity proxy (lean mode)
-    # NOTE: true options flow not available in this free feed; use a conservative proxy.
-    if slv and len(slv_hist) >= 6 and slv["volume"]:
+    # Options activity: primary (Yahoo options summary), fallback (underlying proxy)
+    options_mode = "fallback-proxy"
+    opt = fetch_yahoo_options_summary("SLV")
+    if opt:
+        options_mode = "yahoo-chain"
+        pcv = opt.get("putCallVol")
+        tot_vol = (opt.get("callVol") or 0) + (opt.get("putVol") or 0)
+        if tot_vol >= 50000:
+            if pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
+                triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
+            drivers.append(f"SLV options vol C/P: {opt.get('callVol',0)}/{opt.get('putVol',0)}")
+    elif slv and len(slv_hist) >= 6 and slv["volume"]:
         recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
         if recent:
             avg5 = statistics.fmean(recent)
@@ -170,15 +234,36 @@ def main():
     while len(top) < 3:
         top.append("No high-confidence trigger detected")
 
+    is_major_fib = any("below 50% fib" in t or "below 61.8% fib" in t or "above 23.6% fib" in t for t in triggers)
+    has_vol_confirm = any("volume anomaly" in t for t in triggers)
+    has_volreg_confirm = any("Vol regime shift" in t for t in triggers)
+    critical = bool(is_major_fib and (has_vol_confirm or has_volreg_confirm))
+
+    state = load_state()
+    today = datetime.now().strftime("%Y-%m-%d")
+    if state.get("date") != today:
+        state = {"date": today, "alertsSent": 0}
+
+    trigger_count = len(triggers)
+    should_alert = trigger_count > 0 and (state["alertsSent"] < ALERT_CAP_PER_DAY or critical)
+    if should_alert:
+        state["alertsSent"] += 1
+    save_state(state)
+
     out = {
         "asOf": datetime.now(timezone.utc).isoformat(),
         "trafficLight": light,
         "confidence": conf,
         "topDrivers": top[:3],
         "triggers": triggers,
+        "critical": critical,
+        "shouldAlert": should_alert,
+        "alertsSentToday": state["alertsSent"],
+        "alertCap": ALERT_CAP_PER_DAY,
+        "optionsMode": options_mode,
         "notes": [
-            "Lean mode data source: Stooq (free).",
-            "Unusual options uses proxy until dedicated options flow/OI feed is wired."
+            "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
+            "Scaling scaffold is in place for broad index-universe expansion."
         ]
     }
     print(json.dumps(out))
