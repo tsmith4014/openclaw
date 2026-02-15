@@ -148,6 +148,7 @@ def load_state():
         "prevConfidence": 52,
         "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
         "universeBatchSize": 8,
+        "universeBucketCursor": 0,
     }
 
 
@@ -271,18 +272,34 @@ def fetch_yahoo_options_summary(symbol="SLV"):
 def build_rotating_batch(state):
     offsets = state.get("universeOffsets", {})
     target_batch = int(clamp(state.get("universeBatchSize", UNIVERSE_SCAN_BATCH_SIZE), 6, 12))
-    per_bucket = max(1, target_batch // max(1, len(UNIVERSE_BUCKETS)))
+    bucket_names = list(UNIVERSE_BUCKETS.keys())
+    if not bucket_names:
+        return []
+
+    base = target_batch // len(bucket_names)
+    remainder = target_batch % len(bucket_names)
+    cursor = int(state.get("universeBucketCursor", 0)) % len(bucket_names)
+
+    # Distribute remainders across buckets in rotating order for broader coverage.
+    alloc = {b: base for b in bucket_names}
+    for i in range(remainder):
+        b = bucket_names[(cursor + i) % len(bucket_names)]
+        alloc[b] += 1
+
     batch = []
-    for bucket_name, bucket in UNIVERSE_BUCKETS.items():
+    for bucket_name in bucket_names:
+        bucket = UNIVERSE_BUCKETS[bucket_name]
         items = list(bucket.items())
         n = len(items)
         off = int(offsets.get(bucket_name, 0)) % max(1, n)
-        take = min(per_bucket, n)
+        take = min(alloc[bucket_name], n)
         for i in range(take):
             t, s = items[(off + i) % n]
             batch.append((bucket_name, t, s))
         offsets[bucket_name] = (off + take) % max(1, n)
+
     state["universeOffsets"] = offsets
+    state["universeBucketCursor"] = (cursor + 1) % len(bucket_names)
     return batch
 
 
@@ -449,11 +466,17 @@ def compute_calibration_from_rows(rows, min_samples=30):
     slope = cov / var
     intercept = y_bar - slope * x_bar
 
+    y_var = sum(w * (y - y_bar) ** 2 for _, y, w in samples)
+    r2 = 0.0
+    if y_var > 1e-9:
+        r2 = clamp((cov * cov) / (var * y_var), 0.0, 1.0)
+
     return {
         "slope": slope,
         "intercept": intercept,
         "samples": len(samples),
         "observedRate": y_bar,
+        "r2": r2,
     }
 
 
@@ -485,18 +508,30 @@ def apply_confidence_calibration(raw_conf, cal):
     target = round(42 + q * 42)  # 46..81 typical
     base_adj = target - raw_conf
 
-    # Sample-aware damping: scale impact up as history matures.
+    # Sample-aware damping + fit-quality damping for noisy calibration windows.
     sample_factor = clamp(cal.get("samples", 0) / 120.0, 0.35, 1.0)
-    adj = clamp(round(base_adj * sample_factor), -8, 6)
+    fit_factor = clamp(0.25 + cal.get("r2", 0.0), 0.25, 1.0)
+
+    status = "ok"
+    if cal.get("slope", 0.0) <= 0:
+        # Inverted/flat fit usually means weak signal; keep impact minimal.
+        status = "weak-signal"
+        fit_factor = min(fit_factor, 0.4)
+
+    adj = clamp(round(base_adj * sample_factor * fit_factor), -6, 5)
+    if status == "weak-signal":
+        adj = clamp(adj, -2, 2)
 
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
-        "status": "ok",
+        "status": status,
         "samples": cal["samples"],
         "observedRate": round(cal["observedRate"], 3),
         "qualityEstimate": round(q, 3),
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
+        "fitR2": round(cal.get("r2", 0.0), 3),
+        "fitFactor": round(fit_factor, 3),
     }
 
 
@@ -612,6 +647,7 @@ def main():
             "prevConfidence": 52,
             "universeOffsets": state.get("universeOffsets", {"SPX": 0, "NDX": 0, "R3K": 0}),
             "universeBatchSize": state.get("universeBatchSize", 8),
+            "universeBucketCursor": state.get("universeBucketCursor", 0),
         }
 
     prev_conf = state.get("prevConfidence", 52)

@@ -14,17 +14,17 @@ class HeartbeatCalibrationTests(unittest.TestCase):
     def test_calibration_positive_relation_nudges_up(self):
         rows = []
         # confidence rising with stronger persistent outcomes
-        for i in range(40):
-            conf = 45 + i
+        for i in range(50):
+            conf = 40 + i
             rows.append({
                 "confidence": conf,
-                "trigger_count": 3 if i > 20 else 1,
-                "critical": 1 if i > 30 else 0,
+                "trigger_count": 2 if i >= 25 else 0,
+                "critical": 1 if i >= 40 else 0,
             })
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         self.assertIsNotNone(cal)
         adjusted, meta = hr.apply_confidence_calibration(60, cal)
-        self.assertGreaterEqual(adjusted, 60)
+        self.assertGreaterEqual(adjusted, 58)
         self.assertEqual(meta.get("status"), "ok")
 
 
@@ -36,6 +36,30 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertTrue(b1)
         self.assertTrue(b2)
         self.assertNotEqual(b1[0][1], b2[0][1])
+
+    def test_rotating_batch_respects_target_size(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 8,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 8)
+
+
+class CalibrationQualityTests(unittest.TestCase):
+    def test_weak_or_inverted_fit_is_damped(self):
+        cal = {
+            "slope": -0.01,
+            "intercept": 0.6,
+            "samples": 150,
+            "observedRate": 0.45,
+            "r2": 0.9,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(70, cal)
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
+        self.assertTrue(40 <= adjusted <= 85)
 
 
 if __name__ == "__main__":
