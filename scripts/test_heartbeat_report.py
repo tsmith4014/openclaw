@@ -1130,6 +1130,49 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLess(tuning.get("recentBreadthRatio", 1.0), 0.8)
         self.assertLess(tuning.get("breadthTrend", 0.0), 0.0)
 
+    def test_runtime_tuning_activates_combined_timeout_breadth_stress_guard(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Older baseline runs are healthy.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 9,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 3},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Recent runs hit both timeout and coverage stress.
+        for _ in range(6):
+            payload = {
+                "universeScan": {
+                    "batchSize": 11,
+                    "attempted": 7,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 7, "NDX": 0, "R3K": 0},
+                    "bucketHits": {"SPX": 4, "NDX": 0, "R3K": 0},
+                    "timedOut": True,
+                    "budgetHit": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertTrue(tuning.get("coverageTimeoutStress"))
+        self.assertGreaterEqual(tuning.get("stressScore", 0), 2)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
+
 class CalibrationRegimeTests(unittest.TestCase):
     def test_regime_adjustment_dampens_when_recent_rate_falls(self):
         rows = []
@@ -1226,6 +1269,31 @@ class CalibrationRegimeTests(unittest.TestCase):
         self.assertIn("alertPrecisionAdjustment", meta)
         self.assertIn("alertPrecisionMeta", meta)
         self.assertLessEqual(adjusted, 68)
+
+    def test_alert_precision_adjustment_focuses_on_local_confidence_band(self):
+        rows = []
+        # Older, lower-confidence alerts do fine.
+        for i in range(120):
+            rows.append({
+                "confidence": 55,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i % 3 == 0 else 0,
+            })
+        # Recent high-confidence alerts underperform.
+        for i in range(60):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        adj, meta = hr.confidence_alert_precision_adjustment(rows, raw_conf=68)
+        self.assertLessEqual(adj, -1)
+        self.assertIn("localGap", meta)
+        self.assertIn("blendedGap", meta)
+        self.assertLessEqual(meta.get("blendedGap", 0.0), -0.07)
 
 
 class RuntimeTuningHistoryTests(unittest.TestCase):

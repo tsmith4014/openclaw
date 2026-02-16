@@ -1304,6 +1304,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
             if isinstance(recent_breadth_ratio, (int, float)):
                 breadth_trend = recent_breadth_ratio - avg_breadth_ratio
 
+    coverage_timeout_stress = False
+    stress_score = 0
+    if recent_window >= 6:
+        if recent_timeout_rate >= 0.22:
+            stress_score += 1
+        if isinstance(recent_starvation_rate, (int, float)) and recent_starvation_rate >= 0.22:
+            stress_score += 1
+        if isinstance(recent_breadth_ratio, (int, float)) and recent_breadth_ratio <= 0.80:
+            stress_score += 1
+        if processed_trend_stressed:
+            stress_score += 1
+        coverage_timeout_stress = stress_score >= 2
+
     bucket_shares = []
     for payload in selected_payloads:
         try:
@@ -1369,6 +1382,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
             soft_budget_util = min(soft_budget_util, 0.83)
 
+    if coverage_timeout_stress:
+        # Combined timeout + breadth stress: shrink moderately and preserve rotation quality.
+        ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        deepen_cap = max(1, min(deepen_cap, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+        soft_budget_util = min(soft_budget_util, 0.79)
 
     if avg_starvation_rate >= 0.28:
         soft_budget_util = min(soft_budget_util, 0.80)
@@ -1420,6 +1439,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
         trend_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1)
         target = min(target, trend_safe)
+
+    if coverage_timeout_stress:
+        stress_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 1.0) if avg_attempted > 0 else target - 1)
+        target = min(target, stress_safe)
 
     # Elapsed-budget ratio is a direct timeout precursor; trim before hard timeouts rise.
     if isinstance(avg_elapsed_ratio, (int, float)):
@@ -1494,6 +1517,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgBreadthRatio": round(avg_breadth_ratio, 3),
         "recentBreadthRatio": round(recent_breadth_ratio, 3) if isinstance(recent_breadth_ratio, (int, float)) else None,
         "breadthTrend": round(breadth_trend, 3) if isinstance(breadth_trend, (int, float)) else None,
+        "coverageTimeoutStress": coverage_timeout_stress,
+        "stressScore": stress_score,
         "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
@@ -1665,37 +1690,87 @@ def confidence_alert_precision_adjustment(rows, raw_conf, window=160):
 
     recent = rows[-window:] if len(rows) > window else rows
     flagged = []
+    local_flagged = []
+    n = len(recent)
+
+    # For fired-alert precision, measure whether *subsequent market triggers/critical states*
+    # validated the alert. Including should_alert itself in the target would be circular.
+    def strict_outcome(row):
+        return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1)) else 0.0
+
+    def strict_outcome_horizon(xs, idx):
+        if idx + 1 >= len(xs):
+            return None
+        next1 = strict_outcome(xs[idx + 1])
+        if idx + 2 >= len(xs):
+            return next1
+        next2 = strict_outcome(xs[idx + 2])
+        return (next1 * 0.7) + (next2 * 0.3)
+
     for i, row in enumerate(recent):
         if int(row.get("should_alert", 0) or 0) != 1:
             continue
-        outcome = calibration_outcome_horizon(recent, i)
+        outcome = strict_outcome_horizon(recent, i)
         if outcome is None:
             continue
         conf = row.get("confidence")
         if conf is None:
             continue
-        expected = confidence_to_prob(float(conf))
-        flagged.append((outcome, expected))
+        conf_f = float(conf)
+        expected = confidence_to_prob(conf_f)
+        recency = 0.988 ** (n - 2 - i)
+        # Keep penalty focused near the current confidence neighborhood.
+        proximity = clamp(1.0 - (abs(conf_f - float(raw_conf)) / 14.0), 0.45, 1.0)
+        weight = recency * proximity
+        flagged.append((outcome, expected, weight, conf_f))
+        if abs(conf_f - float(raw_conf)) <= 5.0:
+            local_flagged.append((outcome, expected, weight, conf_f))
 
     if len(flagged) < 12:
         return 0, {"status": "insufficient-support", "n": len(flagged)}
 
-    obs = statistics.fmean(x[0] for x in flagged)
-    exp = statistics.fmean(x[1] for x in flagged)
-    gap = obs - exp
+    def wmean(vals, idx):
+        w = sum(x[2] for x in vals)
+        if w <= 1e-9:
+            return None
+        return sum(x[idx] * x[2] for x in vals) / w
+
+    obs = wmean(flagged, 0)
+    exp = wmean(flagged, 1)
+    gap = (obs - exp) if obs is not None and exp is not None else 0.0
+
+    local_obs = wmean(local_flagged, 0) if len(local_flagged) >= 6 else None
+    local_exp = wmean(local_flagged, 1) if len(local_flagged) >= 6 else None
+    local_gap = (local_obs - local_exp) if local_obs is not None and local_exp is not None else None
+
+    blend_gap = gap
+    if local_gap is not None:
+        blend_gap = (gap * 0.55) + (local_gap * 0.45)
+
+    support_w = sum(x[2] for x in flagged)
+    local_support_w = sum(x[2] for x in local_flagged) if local_flagged else 0.0
 
     adj = 0
-    if raw_conf >= 68 and gap <= -0.12:
+    if raw_conf >= 68 and blend_gap <= -0.12:
         adj = -2
-    elif raw_conf >= 64 and gap <= -0.07:
+    elif raw_conf >= 64 and blend_gap <= -0.07:
         adj = -1
+
+    # Thin weighted support should not produce aggressive penalties.
+    if support_w < 8.0:
+        adj = int(clamp(adj, -1, 1))
 
     return adj, {
         "status": "ok",
         "n": len(flagged),
-        "observed": round(obs, 3),
-        "expected": round(exp, 3),
+        "weightedSupport": round(support_w, 2),
+        "localN": len(local_flagged),
+        "localWeightedSupport": round(local_support_w, 2),
+        "observed": round(obs, 3) if obs is not None else None,
+        "expected": round(exp, 3) if exp is not None else None,
         "gap": round(gap, 3),
+        "localGap": round(local_gap, 3) if local_gap is not None else None,
+        "blendedGap": round(blend_gap, 3),
     }
 
 
