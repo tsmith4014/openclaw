@@ -823,11 +823,25 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
     return {"poc": round(poc_price, 2), "val": round(val, 2), "vah": round(vah, 2), "lookbackDays": lookback}
 
 
+def strict_calibration_outcome(row):
+    return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1)) else 0.0
+
+
+def strict_calibration_outcome_horizon(rows, idx):
+    if idx + 1 >= len(rows):
+        return None
+    next1 = strict_calibration_outcome(rows[idx + 1])
+    if idx + 2 >= len(rows):
+        return next1
+    next2 = strict_calibration_outcome(rows[idx + 2])
+    return (next1 * 0.7) + (next2 * 0.3)
+
+
 def calibration_outcome(row):
     # Confidence calibration should be anchored primarily to realized trigger/critical
     # persistence. should_alert is policy-derived, so treat alert-only rows as partial
     # evidence instead of full positives to reduce circularity in SQLite calibration.
-    if (row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1):
+    if strict_calibration_outcome(row) == 1.0:
         return 1.0
     if row.get("should_alert", 0) == 1:
         return 0.35
@@ -1129,16 +1143,29 @@ def load_confidence_calibration(conn, lookback=260):
 
 def load_universe_runtime_tuning(conn, lookback=36):
     cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT payload_json
-        FROM heartbeat_runs
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (lookback,),
-    )
-    rows = [r[0] for r in cur.fetchall()]
+    try:
+        cur.execute(
+            """
+            SELECT ts_utc, payload_json
+            FROM heartbeat_runs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lookback,),
+        )
+        rows = cur.fetchall()
+    except sqlite3.OperationalError:
+        # Backward compatibility for test/in-memory schemas that only store payload_json.
+        cur.execute(
+            """
+            SELECT payload_json
+            FROM heartbeat_runs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lookback,),
+        )
+        rows = [(None, r[0]) for r in cur.fetchall()]
     if not rows:
         return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, "recommendedBucketMaxShare": UNIVERSE_BUCKET_MAX_SHARE_NORMAL}
 
@@ -1146,19 +1173,20 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # This prevents old strict-budget history from over-throttling after budget increases.
     current_budget = float(UNIVERSE_SCAN_TIME_BUDGET_SEC)
     parsed = []
-    for raw in rows:
+    for ts_utc, raw in rows:
         try:
             payload = json.loads(raw)
             scan = payload.get("universeScan", {})
             row_budget = scan.get("scanBudgetSec")
             if not isinstance(row_budget, (int, float)):
                 row_budget = current_budget
-            parsed.append((payload, float(row_budget)))
+            parsed.append((ts_utc, payload, float(row_budget)))
         except Exception:
             continue
 
-    budget_matched = [p for (p, b) in parsed if abs(b - current_budget) / max(1e-9, current_budget) <= 0.20]
-    selected_payloads = budget_matched if len(budget_matched) >= 10 else [p for (p, _) in parsed]
+    budget_matched = [x for x in parsed if abs(x[2] - current_budget) / max(1e-9, current_budget) <= 0.20]
+    selected = budget_matched if len(budget_matched) >= 10 else parsed
+    selected_payloads = [x[1] for x in selected]
 
     timeout_hits = 0
     soft_stop_hits = 0
@@ -1213,6 +1241,46 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     if run_count <= 0:
         return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, "recommendedBucketMaxShare": UNIVERSE_BUCKET_MAX_SHARE_NORMAL}
+
+    selected_ts = [x[0] for x in selected if x and x[0]]
+    universe_symbol_total = sum(len(v) for v in UNIVERSE_BUCKETS.values())
+    symbol_coverage_rate = 0.0
+    recent_symbol_coverage_rate = None
+    symbol_coverage_trend = None
+    if selected_ts and universe_symbol_total > 0:
+        ph = ",".join("?" for _ in selected_ts)
+        try:
+            cur.execute(
+                f"""
+                SELECT DISTINCT ticker
+                FROM universe_signals
+                WHERE run_ts_utc IN ({ph})
+                  AND bucket LIKE 'sample:%'
+                """,
+                selected_ts,
+            )
+            covered = {r[0] for r in cur.fetchall() if r and r[0]}
+            symbol_coverage_rate = len(covered) / float(universe_symbol_total)
+
+            recent_ts = selected_ts[: min(12, len(selected_ts))]
+            if recent_ts:
+                ph_recent = ",".join("?" for _ in recent_ts)
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT ticker
+                    FROM universe_signals
+                    WHERE run_ts_utc IN ({ph_recent})
+                      AND bucket LIKE 'sample:%'
+                    """,
+                    recent_ts,
+                )
+                recent_covered = {r[0] for r in cur.fetchall() if r and r[0]}
+                recent_symbol_coverage_rate = len(recent_covered) / float(universe_symbol_total)
+                symbol_coverage_trend = recent_symbol_coverage_rate - symbol_coverage_rate
+        except Exception:
+            symbol_coverage_rate = 0.0
+            recent_symbol_coverage_rate = None
+            symbol_coverage_trend = None
 
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
@@ -1455,6 +1523,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
         target = target + 1
 
+    # Broader rotating universe coverage recovery (symbol-level, not just bucket-level).
+    if symbol_coverage_rate > 0 and timeout_rate <= 0.12 and broad_coverage_rate >= 0.72:
+        if symbol_coverage_rate <= 0.78:
+            target = target + 1
+        if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.70:
+            target = target + 1
+
     # If soft-budget exits are frequent and processing ratio is weak, trim target modestly
     # to preserve broad rotation without hitting hard budget edges.
     if soft_stop_rate >= 0.60 and processed_ratio < 0.68:
@@ -1523,6 +1598,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.72:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL
 
+    # If symbol-level rotation is lagging, keep per-bucket floors lighter so each run
+    # can touch more unique tickers without expanding timeout risk.
+    if symbol_coverage_rate > 0 and symbol_coverage_rate < 0.82:
+        min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -1585,6 +1665,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
         "recommendedBatchSize": recommended_batch_size,
         "minAttemptsPerBucket": min_attempts_per_bucket,
+        "symbolCoverageRate": round(symbol_coverage_rate, 3),
+        "recentSymbolCoverageRate": round(recent_symbol_coverage_rate, 3) if isinstance(recent_symbol_coverage_rate, (int, float)) else None,
+        "symbolCoverageTrend": round(symbol_coverage_trend, 3) if isinstance(symbol_coverage_trend, (int, float)) else None,
+        "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
         "scanBudgetSec": round(current_budget, 3),
@@ -1691,6 +1775,63 @@ def confidence_overconfidence_penalty(rows, raw_conf):
     }
 
 
+def confidence_high_bucket_precision_adjustment(rows, raw_conf, window=180):
+    # Strict (trigger/critical-only) precision check for high-confidence buckets.
+    # This avoids should_alert circularity and helps prevent confidence inflation
+    # when recent high-confidence runs do not persist into actionable follow-through.
+    if raw_conf < 64 or len(rows) < 80:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    hi_rows = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        if conf_f < 64.0:
+            continue
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+        recency = 0.989 ** (n - 2 - i)
+        proximity = clamp(1.0 - (abs(conf_f - float(raw_conf)) / 10.0), 0.45, 1.0)
+        weight = recency * proximity
+        hi_rows.append((out, confidence_to_prob(conf_f), weight))
+
+    if len(hi_rows) < 14:
+        return 0, {"status": "insufficient-support", "n": len(hi_rows)}
+
+    w_sum = sum(x[2] for x in hi_rows)
+    if w_sum < 8.5:
+        return 0, {"status": "insufficient-support", "n": len(hi_rows), "weightedSupport": round(w_sum, 2)}
+
+    observed = sum(x[0] * x[2] for x in hi_rows) / w_sum
+    expected = sum(x[1] * x[2] for x in hi_rows) / w_sum
+    gap = observed - expected
+
+    adj = 0
+    if raw_conf >= 70 and gap <= -0.14:
+        adj = -2
+    elif raw_conf >= 66 and gap <= -0.09:
+        adj = -1
+
+    # Guard against noisy tails.
+    if w_sum < 11.0:
+        adj = int(clamp(adj, -1, 0))
+
+    return adj, {
+        "status": "ok",
+        "n": len(hi_rows),
+        "weightedSupport": round(w_sum, 2),
+        "observed": round(observed, 3),
+        "expected": round(expected, 3),
+        "gap": round(gap, 3),
+        "window": len(recent),
+    }
+
+
 def confidence_local_residual_adjustment(rows, raw_conf, window=160, band=4.0):
     if len(rows) < 60:
         return 0, {"status": "insufficient-history"}
@@ -1756,22 +1897,11 @@ def confidence_alert_precision_adjustment(rows, raw_conf, window=160):
 
     # For fired-alert precision, measure whether *subsequent market triggers/critical states*
     # validated the alert. Including should_alert itself in the target would be circular.
-    def strict_outcome(row):
-        return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1)) else 0.0
-
-    def strict_outcome_horizon(xs, idx):
-        if idx + 1 >= len(xs):
-            return None
-        next1 = strict_outcome(xs[idx + 1])
-        if idx + 2 >= len(xs):
-            return next1
-        next2 = strict_outcome(xs[idx + 2])
-        return (next1 * 0.7) + (next2 * 0.3)
 
     for i, row in enumerate(recent):
         if int(row.get("should_alert", 0) or 0) != 1:
             continue
-        outcome = strict_outcome_horizon(recent, i)
+        outcome = strict_calibration_outcome_horizon(recent, i)
         if outcome is None:
             continue
         conf = row.get("confidence")
@@ -2430,6 +2560,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    high_bucket_adj, high_bucket_meta = confidence_high_bucket_precision_adjustment(rows or [], raw_conf)
+    if isinstance(high_bucket_adj, int) and high_bucket_adj < 0:
+        # Strict high-confidence precision check (trigger/critical only) for anti-overfit damping.
+        adj = int(clamp(adj + high_bucket_adj, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -2451,6 +2588,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "localResidualMeta": local_meta,
         "alertPrecisionAdjustment": alert_precision_adj,
         "alertPrecisionMeta": alert_precision_meta,
+        "highBucketPrecisionAdjustment": high_bucket_adj,
+        "highBucketPrecisionMeta": high_bucket_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),

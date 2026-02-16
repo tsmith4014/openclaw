@@ -1000,6 +1000,21 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLessEqual(adjusted, 67)
 
 
+    def test_high_bucket_precision_adjustment_penalizes_strict_underperformance(self):
+        rows = []
+        for i in range(180):
+            rows.append({
+                "confidence": 68 if i >= 70 else 56,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 70 else 0,
+            })
+        adj, meta = hr.confidence_high_bucket_precision_adjustment(rows, raw_conf=68)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
+
+
+
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
         state = {
@@ -1172,6 +1187,43 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertTrue(tuning.get("coverageTimeoutStress"))
         self.assertGreaterEqual(tuning.get("stressScore", 0), 2)
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
+
+    def test_runtime_tuning_reports_symbol_coverage_and_lightens_bucket_floor_when_low(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(14):
+            ts = f"2026-02-16T13:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # Deliberately low symbol-level rotation: only a small subset repeats.
+            for t in ("JPM", "XOM", "AAPL", "MSFT", "URI"):
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.5, 0, "sample:SPX"),
+                )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertIn("symbolCoverageRate", tuning)
+        self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.82)
+        self.assertEqual(tuning.get("minAttemptsPerBucket"), hr.UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED)
+
 
 class RuntimeConcentrationTests(unittest.TestCase):
     def test_runtime_tuning_reports_effective_breadth_metrics(self):
