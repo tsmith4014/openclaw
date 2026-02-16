@@ -68,6 +68,7 @@ UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
 UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC = 0.8
 UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC = 0.34
 UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC = 0.24
+UNIVERSE_QUOTE_TIMEOUT_FLOOR_POST_COVERAGE_SEC = 0.20
 UNIVERSE_BATCH_CEILING_DEFAULT = 12
 UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY = 10
 UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
@@ -594,6 +595,10 @@ def analyze_universe_batch(state):
         remaining = max(0.20, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
         timeout_cap = UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC if pressure >= 3 else 1.0
         timeout_floor = UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC if (pressure >= 2 or timeout_streak >= 2) else UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC
+        # After minimum breadth is achieved, allow slightly shorter per-quote floors to
+        # keep rotation broad and reduce hard timeout risk under heavy latency.
+        if bucket_coverage_ok:
+            timeout_floor = min(timeout_floor, UNIVERSE_QUOTE_TIMEOUT_FLOOR_POST_COVERAGE_SEC)
         reliability = float((state.get("universeBucketReliability", {}) or {}).get(bucket_name, 0.55))
         # Lower-reliability buckets get a slightly shorter timeout so broad rotation can continue.
         timeout_mult = clamp(0.75 + (reliability * 0.55), 0.70, 1.15)
@@ -819,7 +824,14 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
 
 
 def calibration_outcome(row):
-    return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1) or (row.get("should_alert", 0) == 1)) else 0.0
+    # Confidence calibration should be anchored primarily to realized trigger/critical
+    # persistence. should_alert is policy-derived, so treat alert-only rows as partial
+    # evidence instead of full positives to reduce circularity in SQLite calibration.
+    if (row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1):
+        return 1.0
+    if row.get("should_alert", 0) == 1:
+        return 0.35
+    return 0.0
 
 
 def confidence_to_prob(conf):
