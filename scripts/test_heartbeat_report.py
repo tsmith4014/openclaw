@@ -91,6 +91,20 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertTrue(b2)
         self.assertNotEqual(b1[0][1], b2[0][1])
 
+    def test_coverage_bias_magnitude_can_shift_multiple_slots(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -2, "NDX": 2, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreaterEqual(counts["NDX"] - counts["SPX"], 2)
+        self.assertEqual(sum(counts.values()), 12)
+
     def test_rotating_batch_respects_target_size(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -360,6 +374,41 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertGreater(blended["r2"], base["r2"])
         self.assertGreater(blended["blendWeights"]["recent"], 0.3)
         self.assertIn("blendDiagnostics", blended)
+
+    def test_blend_downweights_recent_window_when_recent_brier_is_worse(self):
+        base = {
+            "slope": 0.04,
+            "intercept": 0.12,
+            "samples": 120,
+            "effectiveSamples": 100.0,
+            "observedRate": 0.50,
+            "r2": 0.55,
+            "weightedSum": 80.0,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "hiRate": 0.58,
+            "loRate": 0.46,
+            "lift": 0.12,
+            "recentLift": 0.08,
+        }
+        recent = {
+            "slope": 0.07,
+            "intercept": 0.09,
+            "samples": 120,
+            "effectiveSamples": 100.0,
+            "observedRate": 0.51,
+            "r2": 0.70,
+            "weightedSum": 80.0,
+            "brier": 0.28,
+            "recentBrier": 0.29,
+            "hiRate": 0.57,
+            "loRate": 0.48,
+            "lift": 0.09,
+            "recentLift": 0.04,
+        }
+        blended = hr.blend_calibrations(base, recent)
+        self.assertLess(blended["blendWeights"]["recent"], 0.5)
+        self.assertLess(blended["blendDiagnostics"].get("recentReliability", 1.0), blended["blendDiagnostics"].get("baseReliability", 0.0))
 
     def test_blend_instability_reduces_calibration_influence(self):
         stable_cal = {

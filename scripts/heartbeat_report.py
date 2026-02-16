@@ -356,23 +356,26 @@ def build_rotating_batch(state):
         alloc[b] += 1
 
     # Nudge allocation toward buckets with weaker recent coverage.
+    # Recompute priorities each move so stronger +/- bias magnitudes can shift
+    # more than one slot when capacity allows (without collapsing breadth).
     cov_bias = state.get("universeCoverageBias", {}) or {}
-    under = sorted((b for b in bucket_names if cov_bias.get(b, 0) > 0), key=lambda b: cov_bias.get(b, 0), reverse=True)
-    over = sorted((b for b in bucket_names if cov_bias.get(b, 0) < 0), key=lambda b: cov_bias.get(b, 0))
-    while under and over:
+    max_bias_moves = max(0, target_batch // 2)
+    for _ in range(max_bias_moves):
+        under = sorted((b for b in bucket_names if cov_bias.get(b, 0) > 0), key=lambda b: cov_bias.get(b, 0), reverse=True)
+        over = sorted((b for b in bucket_names if cov_bias.get(b, 0) < 0), key=lambda b: cov_bias.get(b, 0))
+        if not under or not over:
+            break
+
         src = over[0]
         dst = under[0]
         if alloc.get(src, 0) <= 1:
-            over.pop(0)
+            cov_bias[src] = min(0, cov_bias.get(src, 0) + 1)
             continue
+
         alloc[src] -= 1
         alloc[dst] += 1
         cov_bias[src] = cov_bias.get(src, 0) + 1
         cov_bias[dst] = cov_bias.get(dst, 0) - 1
-        if cov_bias.get(src, 0) >= 0:
-            over.pop(0)
-        if cov_bias.get(dst, 0) <= 0:
-            under.pop(0)
 
     # In stable regimes, enforce a small per-bucket floor so rotating coverage stays broad.
     runtime_min_attempts = int(clamp(state.get("universeMinAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
@@ -1019,8 +1022,13 @@ def blend_calibrations(base_cal, recent_cal):
     base_r2 = clamp(float(base_cal.get("r2", 0.0)), 0.0, 1.0)
     recent_r2 = clamp(float(recent_cal.get("r2", 0.0)), 0.0, 1.0)
 
-    base_w = max(0.05, base_eff * (0.25 + base_r2))
-    recent_w = max(0.05, recent_eff * (0.35 + recent_r2))
+    base_brier = base_cal.get("brier")
+    recent_brier = recent_cal.get("recentBrier", recent_cal.get("brier"))
+    base_reliability = clamp((0.30 - float(base_brier)) / 0.16, 0.35, 1.0) if isinstance(base_brier, (int, float)) else 0.8
+    recent_reliability = clamp((0.30 - float(recent_brier)) / 0.16, 0.35, 1.0) if isinstance(recent_brier, (int, float)) else 0.8
+
+    base_w = max(0.05, base_eff * (0.25 + base_r2) * base_reliability)
+    recent_w = max(0.05, recent_eff * (0.35 + recent_r2) * recent_reliability)
     total_w = base_w + recent_w
 
     w_base = base_w / total_w
@@ -1048,6 +1056,8 @@ def blend_calibrations(base_cal, recent_cal):
         "blendDiagnostics": {
             "slopeDelta": round(abs(float(recent_cal.get("slope", 0.0)) - float(base_cal.get("slope", 0.0))), 4),
             "liftDelta": round(abs(float(recent_cal.get("lift", 0.0)) - float(base_cal.get("lift", 0.0))), 4),
+            "baseReliability": round(base_reliability, 3),
+            "recentReliability": round(recent_reliability, 3),
         },
     }
     return out
