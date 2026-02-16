@@ -553,6 +553,19 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(f, 0.9)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_tail_reliability_factor_damps_when_hi_tail_underperforms(self):
+        rows = []
+        for i in range(120):
+            rows.append({
+                "confidence": 70 if i >= 60 else 50,
+                "trigger_count": 0 if i >= 60 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        f, meta = hr.confidence_tail_reliability_factor(rows)
+        self.assertLess(f, 0.7)
+        self.assertEqual(meta.get("status"), "ok")
+
 
 
 class RuntimeTuningTests(unittest.TestCase):
@@ -592,6 +605,19 @@ class RuntimeTuningTests(unittest.TestCase):
             counts[bucket] += 1
         self.assertGreaterEqual(counts["SPX"], 1)
         self.assertLess(counts["SPX"], counts["NDX"])
+
+    def test_bucket_share_cap_prevents_single_bucket_domination(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -2, "NDX": 2, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertLessEqual(counts["NDX"], 6)
 
 
 class CalibrationRegimeTests(unittest.TestCase):
@@ -801,6 +827,7 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         conn.close()
 
         self.assertIn("softBudgetUtilization", tuning)
+        self.assertIn("maxBucketShareAvg", tuning)
         self.assertLessEqual(tuning["softBudgetUtilization"], 0.82)
 
     def test_runtime_tuning_prefers_budget_matched_history(self):

@@ -65,6 +65,8 @@ UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC = 0.24
 UNIVERSE_BATCH_CEILING_DEFAULT = 12
 UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY = 10
 UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
+UNIVERSE_BUCKET_MAX_SHARE_NORMAL = 0.50
+UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -393,6 +395,34 @@ def build_rotating_batch(state):
                 break
         if not moved:
             break
+
+    # Keep normal-regime batches broad: avoid one bucket consuming most of the scan.
+    max_share = UNIVERSE_BUCKET_MAX_SHARE_STRESSED if (timeout_streak >= 2 or budget_pressure >= 3) else UNIVERSE_BUCKET_MAX_SHARE_NORMAL
+    max_per_bucket = max(2, int(math.ceil(target_batch * max_share)))
+    overflow_share = 0
+    for b in bucket_names:
+        if alloc.get(b, 0) > max_per_bucket:
+            overflow_share += alloc[b] - max_per_bucket
+            alloc[b] = max_per_bucket
+
+    if overflow_share > 0:
+        # Push overflow toward healthier / under-allocated buckets first.
+        refill_order = sorted(
+            bucket_names,
+            key=lambda b: (
+                alloc.get(b, 0),
+                -(reliability.get(b, 0.6)),
+            ),
+        )
+        i = 0
+        while overflow_share > 0 and refill_order:
+            b = refill_order[i % len(refill_order)]
+            if alloc.get(b, 0) < max_per_bucket:
+                alloc[b] += 1
+                overflow_share -= 1
+            i += 1
+            if i > len(refill_order) * 6:
+                break
 
     # Under sustained budget stress, cap per-bucket allocation before fetching.
     # This avoids building oversized batches that immediately hit per-bucket attempt skips,
@@ -1082,6 +1112,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
 
+    bucket_shares = []
+    for payload in selected_payloads:
+        try:
+            scan = payload.get("universeScan", {})
+            ba = scan.get("bucketAttempts", {}) or {}
+            total_ba = sum(float(ba.get(b, 0) or 0) for b in UNIVERSE_BUCKETS.keys())
+            if total_ba <= 0:
+                continue
+            bucket_shares.append(max((float(ba.get(b, 0) or 0) / total_ba) for b in UNIVERSE_BUCKETS.keys()))
+        except Exception:
+            continue
+    max_bucket_share_avg = statistics.fmean(bucket_shares) if bucket_shares else 0.0
+
     # Lower soft-stop threshold during timeout-heavy periods to preserve broader rotation
     # while avoiding hard budget breaches.
     soft_budget_util = UNIVERSE_SOFT_BUDGET_UTILIZATION
@@ -1106,6 +1149,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # to preserve broad rotation without hitting hard budget edges.
     if soft_stop_rate >= 0.60 and processed_ratio < 0.68:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    # If one bucket dominates attempts too often, keep batch modest to preserve interleaved breadth.
+    if max_bucket_share_avg >= 0.54 and timeout_rate >= 0.16:
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
@@ -1157,6 +1205,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgProcessed": round(avg_processed, 2),
         "processedRatio": round(processed_ratio, 3),
         "broadCoverageRate": round(broad_coverage_rate, 3),
+        "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBatchSize": recommended_batch_size,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
@@ -1323,6 +1372,33 @@ def confidence_window_agreement_factor(rows, raw_conf):
     }
 
 
+def confidence_tail_reliability_factor(rows):
+    if len(rows) < 80:
+        return 0.85, {"status": "insufficient-history"}
+
+    recent = rows[-140:] if len(rows) > 140 else rows
+    hi = [calibration_outcome(r) for r in recent if r.get("confidence") is not None and float(r.get("confidence")) >= 68.0]
+    lo = [calibration_outcome(r) for r in recent if r.get("confidence") is not None and float(r.get("confidence")) <= 52.0]
+    if len(hi) < 10 or len(lo) < 10:
+        return 0.85, {"status": "insufficient-tail-support", "hiN": len(hi), "loN": len(lo)}
+
+    hi_rate = statistics.fmean(hi)
+    lo_rate = statistics.fmean(lo)
+    # Reward clear separation and enough support in both tails.
+    separation = hi_rate - lo_rate
+    support_factor = clamp(min(len(hi), len(lo)) / 26.0, 0.5, 1.0)
+    sep_factor = clamp((separation + 0.04) / 0.20, 0.45, 1.0)
+    factor = clamp(min(support_factor, sep_factor), 0.45, 1.0)
+    return factor, {
+        "status": "ok",
+        "hiRate": round(hi_rate, 3),
+        "loRate": round(lo_rate, 3),
+        "separation": round(separation, 3),
+        "hiN": len(hi),
+        "loN": len(lo),
+    }
+
+
 def confidence_monotonicity_factor(rows, bins=6):
     vals = [r for r in rows if r.get("confidence") is not None]
     if len(vals) < 36:
@@ -1427,6 +1503,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     window_agreement_factor, window_agreement_meta = confidence_window_agreement_factor(rows or [], raw_conf)
     fit_factor *= window_agreement_factor
 
+    tail_reliability_factor, tail_reliability_meta = confidence_tail_reliability_factor(rows or [])
+    fit_factor *= tail_reliability_factor
+
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
@@ -1447,6 +1526,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
+        or tail_reliability_factor < 0.52
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -1509,6 +1589,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "binCoverageMeta": bin_coverage_meta,
         "windowAgreementFactor": round(window_agreement_factor, 3),
         "windowAgreementMeta": window_agreement_meta,
+        "tailReliabilityFactor": round(tail_reliability_factor, 3),
+        "tailReliabilityMeta": tail_reliability_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
