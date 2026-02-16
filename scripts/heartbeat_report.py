@@ -283,6 +283,11 @@ def store_run(out):
             "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
             (ts, row.get("ticker"), row.get("r1"), row.get("score"), "laggard"),
         )
+    for row in out.get("universeSampled", []):
+        cur.execute(
+            "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+            (ts, row.get("ticker"), row.get("r1"), row.get("score"), f"sample:{row.get('bucket', 'unknown')}"),
+        )
     conn.commit()
     conn.close()
 
@@ -605,7 +610,7 @@ def analyze_universe_batch(state):
             "scanBudgetSec": round(UNIVERSE_SCAN_TIME_BUDGET_SEC, 3),
             "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
-        return [], [], meta
+        return [], [], [], meta
 
     # Deepen only strongest movers while respecting timeout budget.
     runtime_deepen_cap = int(clamp(state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT), 1, UNIVERSE_DAILY_DEEPEN_LIMIT))
@@ -695,8 +700,9 @@ def analyze_universe_batch(state):
             fail_streak[b] = 0
     state["universeBucketFailStreak"] = fail_streak
 
+    sampled = list(leaders)
     leaders.sort(key=lambda x: (x["score"], x["r1"]), reverse=True)
-    laggards = sorted(leaders, key=lambda x: (x["score"], x["r1"]))
+    laggards = sorted(sampled, key=lambda x: (x["score"], x["r1"]))
     meta = {
         "batchSize": len(batch),
         "attempted": attempted,
@@ -719,7 +725,7 @@ def analyze_universe_batch(state):
         "scanBudgetSec": round(UNIVERSE_SCAN_TIME_BUDGET_SEC, 3),
         "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
-    return leaders[:3], laggards[:3], meta
+    return leaders[:3], laggards[:3], sampled, meta
 
 
 def market_profile_spy(spy_daily, bins=24, lookback=60):
@@ -1976,7 +1982,7 @@ def main():
     if should_alert:
         state["alertsSent"] += 1
 
-    leaders, laggards, universe_scan_meta = analyze_universe_batch(state)
+    leaders, laggards, sampled, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
     out = {
@@ -1992,6 +1998,7 @@ def main():
         "optionsMode": options_mode,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
+        "universeSampled": sampled,
         "universeScan": universe_scan_meta,
         "universeRuntimeTuning": runtime_tuning,
         "marketProfileSPY": mp,

@@ -46,7 +46,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeStableRuns": 0,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertLessEqual(meta["bucketCap"]["SPX"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
             self.assertLessEqual(meta["bucketCap"]["NDX"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
             self.assertLessEqual(meta["bucketCap"]["R3K"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
@@ -180,7 +180,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeStableRuns": 0,
                 "universeSoftBudgetUtilization": 0.70,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertTrue(meta.get("softBudgetStop"))
             self.assertFalse(meta.get("timedOut"))
             self.assertGreaterEqual(sum(1 for v in meta["bucketAttempts"].values() if v > 0), 3)
@@ -219,7 +219,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeStableRuns": 0,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertEqual(meta.get("attempted"), 1)
             self.assertGreaterEqual(meta.get("deepened", 0), 1)
         finally:
@@ -251,7 +251,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeTimeoutStreak": 0,
                 "universeSoftBudgetUtilization": 0.40,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertTrue(meta.get("softBudgetStop"))
             self.assertEqual(meta.get("requiredBuckets"), ["SPX"])
         finally:
@@ -276,7 +276,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeStableRuns": 0,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertLessEqual(meta["bucketCap"]["SPX"], 2)
         finally:
             hr.parse_quote = original_parse_quote
@@ -294,7 +294,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeMinAttemptsPerBucket": 2,
                 "universeSoftBudgetUtilization": 0.7,
             }
-            _, _, meta = hr.analyze_universe_batch(state)
+            _, _, _, meta = hr.analyze_universe_batch(state)
             self.assertEqual(meta.get("requiredAttemptsPerBucket"), {"SPX": 2, "NDX": 2, "R3K": 2})
         finally:
             hr.parse_quote = original_parse_quote
