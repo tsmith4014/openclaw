@@ -504,7 +504,10 @@ def analyze_universe_batch(state):
         remaining = max(0.20, UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start))
         timeout_cap = UNIVERSE_PRESSURE_TIMEOUT_CAP_SEC if pressure >= 3 else 1.0
         timeout_floor = UNIVERSE_QUOTE_TIMEOUT_FLOOR_STRESSED_SEC if (pressure >= 2 or timeout_streak >= 2) else UNIVERSE_QUOTE_TIMEOUT_FLOOR_NORMAL_SEC
-        per_quote_timeout = clamp(remaining / max(1, len(batch) - idx), timeout_floor, timeout_cap)
+        reliability = float((state.get("universeBucketReliability", {}) or {}).get(bucket_name, 0.55))
+        # Lower-reliability buckets get a slightly shorter timeout so broad rotation can continue.
+        timeout_mult = clamp(0.75 + (reliability * 0.55), 0.70, 1.15)
+        per_quote_timeout = clamp((remaining / max(1, len(batch) - idx)) * timeout_mult, timeout_floor, timeout_cap)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
             if not q:
@@ -1098,6 +1101,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
         target = min(target, timeout_safe)
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
         target = target + 1
+
+    # If soft-budget exits are frequent and processing ratio is weak, trim target modestly
+    # to preserve broad rotation without hitting hard budget edges.
+    if soft_stop_rate >= 0.60 and processed_ratio < 0.68:
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
@@ -1295,6 +1303,26 @@ def confidence_bin_coverage_factor(rows, bin_w=5.0):
     }
 
 
+def confidence_window_agreement_factor(rows, raw_conf):
+    if len(rows) < 80:
+        return 0.85, {"status": "insufficient-history"}
+
+    short = empirical_quality_from_rows(rows, raw_conf, window=60)
+    medium = empirical_quality_from_rows(rows, raw_conf, window=120)
+    if short is None or medium is None:
+        return 0.85, {"status": "insufficient-support"}
+
+    delta = abs(short - medium)
+    # Divergence between nearby-history estimates indicates unstable calibration regime.
+    factor = clamp(1.0 - (delta / 0.22), 0.5, 1.0)
+    return factor, {
+        "status": "ok",
+        "shortQuality": round(short, 3),
+        "mediumQuality": round(medium, 3),
+        "delta": round(delta, 3),
+    }
+
+
 def confidence_monotonicity_factor(rows, bins=6):
     vals = [r for r in rows if r.get("confidence") is not None]
     if len(vals) < 36:
@@ -1396,6 +1424,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     bin_coverage_factor, bin_coverage_meta = confidence_bin_coverage_factor(rows or [])
     fit_factor *= bin_coverage_factor
 
+    window_agreement_factor, window_agreement_meta = confidence_window_agreement_factor(rows or [], raw_conf)
+    fit_factor *= window_agreement_factor
+
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
@@ -1476,6 +1507,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "monotonicityMeta": monotonicity_meta,
         "binCoverageFactor": round(bin_coverage_factor, 3),
         "binCoverageMeta": bin_coverage_meta,
+        "windowAgreementFactor": round(window_agreement_factor, 3),
+        "windowAgreementMeta": window_agreement_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,

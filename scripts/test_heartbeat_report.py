@@ -530,6 +530,30 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(adjusted, 60)
 
+    def test_window_agreement_factor_drops_when_regimes_diverge(self):
+        rows = []
+        # Older regime optimistic at the same confidence
+        for i in range(90):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Recent regime much weaker at the same confidence
+        for i in range(50):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 6 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        f, meta = hr.confidence_window_agreement_factor(rows, raw_conf=66)
+        self.assertLess(f, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -726,6 +750,32 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         conn.close()
 
         self.assertGreaterEqual(tuning["recommendedBatchSize"], hr.UNIVERSE_BATCH_ANTI_SHRINK_FLOOR)
+
+    def test_runtime_tuning_trims_batch_when_soft_stops_high_and_processed_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 6,
+                    "processed": 3,
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 6)
 
     def test_runtime_tuning_lowers_soft_budget_utilization_when_timeouts_high(self):
         conn = hr.sqlite3.connect(":memory:")
