@@ -1282,6 +1282,45 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recent_symbol_coverage_rate = None
             symbol_coverage_trend = None
 
+    # Symbol-level diversity per run (distinct sampled tickers / processed rows)
+    # complements coverage totals to catch repetitive rotation before timeouts increase.
+    avg_symbol_diversity_ratio = None
+    recent_symbol_diversity_ratio = None
+    symbol_diversity_trend = None
+    if selected_ts:
+        ph_div = ",".join("?" for _ in selected_ts)
+        try:
+            cur.execute(
+                f"""
+                SELECT run_ts_utc, COUNT(DISTINCT ticker)
+                FROM universe_signals
+                WHERE run_ts_utc IN ({ph_div})
+                  AND bucket LIKE 'sample:%'
+                GROUP BY run_ts_utc
+                """,
+                selected_ts,
+            )
+            sampled_counts = {r[0]: int(r[1] or 0) for r in cur.fetchall() if r and r[0]}
+            run_diversity = []
+            for ts_utc, payload, _ in selected:
+                if not ts_utc:
+                    continue
+                scan = payload.get("universeScan", {})
+                processed = scan.get("processed")
+                sampled = sampled_counts.get(ts_utc, 0)
+                if isinstance(processed, (int, float)) and processed > 0:
+                    run_diversity.append(clamp(sampled / float(processed), 0.0, 1.0))
+            if run_diversity:
+                avg_symbol_diversity_ratio = statistics.fmean(run_diversity)
+                recent_slice = run_diversity[: min(12, len(run_diversity))]
+                if recent_slice:
+                    recent_symbol_diversity_ratio = statistics.fmean(recent_slice)
+                    symbol_diversity_trend = recent_symbol_diversity_ratio - avg_symbol_diversity_ratio
+        except Exception:
+            avg_symbol_diversity_ratio = None
+            recent_symbol_diversity_ratio = None
+            symbol_diversity_trend = None
+
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
 
@@ -1501,6 +1540,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
             soft_budget_util = min(soft_budget_util, 0.82)
 
+    if isinstance(recent_symbol_diversity_ratio, (int, float)):
+        # If per-run sampled symbols repeat too much, rebalance sooner to keep
+        # broader rotating coverage while preserving timeout headroom.
+        if recent_symbol_diversity_ratio <= 0.70 or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.10):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.80)
+        elif recent_symbol_diversity_ratio <= 0.78:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+            soft_budget_util = min(soft_budget_util, 0.83)
+
     if coverage_timeout_stress:
         # Combined timeout + breadth stress: shrink moderately and preserve rotation quality.
         ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
@@ -1568,6 +1617,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif recent_effective_breadth <= 0.66:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
 
+    if isinstance(recent_symbol_diversity_ratio, (int, float)):
+        if recent_symbol_diversity_ratio <= 0.70 or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.10):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.7) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        elif recent_symbol_diversity_ratio <= 0.78:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.3) if avg_attempted > 0 else target - 1))
+
     if timeout_trend_stressed:
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
         trend_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1)
@@ -1601,6 +1657,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # If symbol-level rotation is lagging, keep per-bucket floors lighter so each run
     # can touch more unique tickers without expanding timeout risk.
     if symbol_coverage_rate > 0 and symbol_coverage_rate < 0.82:
+        min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+    if isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio < 0.80:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
 
     total_attempts = sum(attempts.values())
@@ -1668,6 +1726,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "symbolCoverageRate": round(symbol_coverage_rate, 3),
         "recentSymbolCoverageRate": round(recent_symbol_coverage_rate, 3) if isinstance(recent_symbol_coverage_rate, (int, float)) else None,
         "symbolCoverageTrend": round(symbol_coverage_trend, 3) if isinstance(symbol_coverage_trend, (int, float)) else None,
+        "avgSymbolDiversityRatio": round(avg_symbol_diversity_ratio, 3) if isinstance(avg_symbol_diversity_ratio, (int, float)) else None,
+        "recentSymbolDiversityRatio": round(recent_symbol_diversity_ratio, 3) if isinstance(recent_symbol_diversity_ratio, (int, float)) else None,
+        "symbolDiversityTrend": round(symbol_diversity_trend, 3) if isinstance(symbol_diversity_trend, (int, float)) else None,
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
@@ -2372,6 +2433,61 @@ def confidence_recent_bucket_alignment_factor(rows, raw_conf, window=120, band=5
     }
 
 
+def confidence_strict_quality_factor(rows, raw_conf, window=150, band=6.0):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 70:
+        return 0.9, {"status": "insufficient-history"}
+
+    recent = vals[-window:] if len(vals) > window else vals
+    weighted = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        dist = abs(conf_f - float(raw_conf))
+        if dist > (band + 3.0):
+            continue
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+
+        proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.20, 1.0)
+        recency = 0.992 ** (n - 1 - i)
+        w = proximity * recency
+        weighted.append((float(out), confidence_to_prob(conf_f), w))
+
+    w_sum = sum(w for _, _, w in weighted)
+    if w_sum < 7.0:
+        return 0.9, {"status": "insufficient-support", "weightedSupport": round(w_sum, 2)}
+
+    observed = sum(o * w for o, _, w in weighted) / w_sum
+    expected = sum(e * w for _, e, w in weighted) / w_sum
+    gap = observed - expected
+
+    if gap <= -0.15 and raw_conf >= 68:
+        factor = 0.56
+    elif gap <= -0.10 and raw_conf >= 64:
+        factor = 0.68
+    elif gap <= -0.06 and raw_conf >= 60:
+        factor = 0.80
+    else:
+        factor = 1.0
+
+    support_factor = clamp(w_sum / 18.0, 0.55, 1.0)
+    factor = min(factor, support_factor) if factor < 1.0 else factor
+
+    return factor, {
+        "status": "ok",
+        "weightedSupport": round(w_sum, 2),
+        "observed": round(observed, 3),
+        "expected": round(expected, 3),
+        "gap": round(gap, 3),
+        "window": len(recent),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -2479,6 +2595,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     recent_bucket_alignment_factor, recent_bucket_alignment_meta = confidence_recent_bucket_alignment_factor(rows or [], raw_conf)
     fit_factor *= recent_bucket_alignment_factor
 
+    strict_quality_factor, strict_quality_meta = confidence_strict_quality_factor(rows or [], raw_conf)
+    fit_factor *= strict_quality_factor
+
     empirical_support_factor = 0.88
     if empirical:
         support = float(empirical.get("support") or 0.0)
@@ -2516,6 +2635,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or outcome_balance_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
+        or strict_quality_factor < 0.58
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -2622,6 +2742,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
         "recentBucketAlignmentFactor": round(recent_bucket_alignment_factor, 3),
         "recentBucketAlignmentMeta": recent_bucket_alignment_meta,
+        "strictQualityFactor": round(strict_quality_factor, 3),
+        "strictQualityMeta": strict_quality_meta,
         "empiricalSupportFactor": round(empirical_support_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
