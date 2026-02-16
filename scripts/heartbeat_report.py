@@ -22,8 +22,12 @@ SYMS = {
     "SPY": "spy.us",
     "QQQ": "qqq.us",
     "IWV": "iwv.us",
+    "IWM": "iwm.us",
     "BTC": "btcusd",
     "UUP": "uup.us",
+    "UDN": "udn.us",
+    "TLT": "tlt.us",
+    "VIXY": "vixy.us",
 }
 
 FIB = {
@@ -75,16 +79,24 @@ UNIVERSE_BUCKETS = {
         "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us", "LLY": "lly.us",
         "HD": "hd.us", "PG": "pg.us", "V": "v.us", "MA": "ma.us", "BAC": "bac.us",
         "WMT": "wmt.us", "KO": "ko.us", "PEP": "pep.us", "CVX": "cvx.us",
+        "XLF": "xlf.us", "XLE": "xle.us", "XLV": "xlv.us", "XLI": "xli.us", "XLB": "xlb.us",
     },
     "NDX": {
         "AAPL": "aapl.us", "MSFT": "msft.us", "NVDA": "nvda.us", "AMZN": "amzn.us", "GOOGL": "googl.us",
         "META": "meta.us", "AVGO": "avgo.us", "COST": "cost.us", "AMD": "amd.us", "NFLX": "nflx.us", "ORCL": "orcl.us",
+        "SMH": "smh.us", "SOXX": "soxx.us", "CRM": "crm.us", "ADBE": "adbe.us", "PANW": "panw.us",
     },
     "R3K": {
         "URI": "uri.us", "FANG": "fang.us", "TT": "tt.us", "AXON": "axon.us", "DECK": "deck.us",
         "PWR": "pwr.us", "EME": "eme.us", "JBL": "jbl.us", "PODD": "podd.us", "WSM": "wsm.us",
+        "GDX": "gdx.us", "GDXJ": "gdxj.us", "SIL": "sil.us", "PAAS": "paas.us", "WPM": "wpm.us",
+        "AG": "ag.us", "HL": "hl.us", "CDE": "cde.us", "FSM": "fsm.us", "NEM": "nem.us",
     },
 }
+
+
+def universe_bucket_defaults(v=0):
+    return {k: v for k in UNIVERSE_BUCKETS.keys()}
 
 
 def clamp(v, lo, hi):
@@ -183,13 +195,13 @@ def load_state():
         "date": None,
         "alertsSent": 0,
         "prevConfidence": 52,
-        "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+        "universeOffsets": universe_bucket_defaults(0),
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
         "universeTimeoutStreak": 0,
         "universeBudgetPressure": 0,
-        "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
-        "universeLastAlloc": {"SPX": 0, "NDX": 0, "R3K": 0},
+        "universeBucketFailStreak": universe_bucket_defaults(0),
+        "universeLastAlloc": universe_bucket_defaults(0),
         "universeStableRuns": 0,
         "universeDeepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT,
     }
@@ -1835,8 +1847,22 @@ def main():
             triggers.append(f"Vol regime shift proxy: SPY RV20 {rv20:.1f}% > 1.25x RV60 {rv60:.1f}%")
         drivers.append(f"SPY RV20 {rv20:.1f}% vs RV60 {rv60:.1f}%")
 
+    vixy_hist = hist.get("VIXY", [])
+    if len(vixy_hist) >= 21:
+        vixy_closes = [x["close"] for x in vixy_hist]
+        vixy_ret = returns(vixy_closes)
+        if len(vixy_ret) >= 20:
+            vixy_z = 0.0
+            mean20 = statistics.fmean(vixy_ret[-20:])
+            std20 = statistics.pstdev(vixy_ret[-20:])
+            if std20 > 1e-9:
+                vixy_z = (vixy_ret[-1] - mean20) / std20
+            if vixy_z >= 2.0:
+                triggers.append(f"Vol regime shift proxy: VIXY return z-score {vixy_z:.2f} (>= 2.0)")
+            drivers.append(f"VIXY 1d return z-score {vixy_z:.2f}")
+
     slv_r = returns([x["close"] for x in hist.get("SLV", [])])
-    for k in ("SPY", "QQQ", "UUP"):
+    for k in ("SPY", "QQQ", "UUP", "UDN", "TLT"):
         r2 = returns([x["close"] for x in hist[k]])
         c20 = corr(slv_r[-20:], r2[-20:]) if len(slv_r) >= 20 and len(r2) >= 20 else None
         c60 = corr(slv_r[-60:], r2[-60:]) if len(slv_r) >= 60 and len(r2) >= 60 else None
@@ -1893,7 +1919,7 @@ def main():
         pass
 
     state = load_state()
-    state.setdefault("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0})
+    state.setdefault("universeBucketFailStreak", universe_bucket_defaults(0))
     state.setdefault("universeStableRuns", 0)
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
@@ -1901,13 +1927,13 @@ def main():
             "date": today,
             "alertsSent": 0,
             "prevConfidence": 52,
-            "universeOffsets": state.get("universeOffsets", {"SPX": 0, "NDX": 0, "R3K": 0}),
+            "universeOffsets": state.get("universeOffsets", universe_bucket_defaults(0)),
             "universeBatchSize": state.get("universeBatchSize", 8),
             "universeBucketCursor": state.get("universeBucketCursor", 0),
             "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
             "universeBudgetPressure": state.get("universeBudgetPressure", 0),
-            "universeBucketFailStreak": state.get("universeBucketFailStreak", {"SPX": 0, "NDX": 0, "R3K": 0}),
-            "universeLastAlloc": state.get("universeLastAlloc", {"SPX": 0, "NDX": 0, "R3K": 0}),
+            "universeBucketFailStreak": state.get("universeBucketFailStreak", universe_bucket_defaults(0)),
+            "universeLastAlloc": state.get("universeLastAlloc", universe_bucket_defaults(0)),
             "universeStableRuns": state.get("universeStableRuns", 0),
             "universeDeepenCap": state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT),
         }

@@ -17,12 +17,13 @@ Catch meaningful market state changes with low token burn.
 
 If current time is outside these windows, do not run a full market pass; return HEARTBEAT_OK unless there is an outstanding unresolved alert.
 
-## Instruments (v1)
-- SLV, GLD
-- SPY (SPX proxy), QQQ (Nasdaq proxy), IWV (Russell 3000 proxy)
-- BTC-USD
-- DXY proxy (if unavailable, UUP proxy)
-- ^VIX
+## Instruments (v2)
+- Core anchors: SLV, GLD, SPY, QQQ, IWV, IWM, BTC-USD
+- Macro context: UUP + UDN (dollar proxy pair), TLT (rates proxy), VIXY (volatility proxy)
+- Rotating breadth buckets:
+  - SPX leadership + sectors (financials/energy/healthcare/industrials/materials)
+  - NDX leadership + semis/software breadth
+  - R3K growth/cyclicals + precious-metals miners basket
 
 ## Trigger checks
 1) Fib breach levels (SLV priority)
