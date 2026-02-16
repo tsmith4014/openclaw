@@ -1073,6 +1073,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     batch_sizes = []
     attempted_counts = []
     processed_counts = []
+    elapsed_ratios = []
     broad_coverage_hits = 0
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
@@ -1099,6 +1100,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 attempted_counts.append(float(at))
             if isinstance(pr, (int, float)) and pr >= 0:
                 processed_counts.append(float(pr))
+
+            elapsed = scan.get("elapsedSec")
+            run_budget = scan.get("scanBudgetSec", current_budget)
+            if isinstance(elapsed, (int, float)) and isinstance(run_budget, (int, float)) and run_budget > 0:
+                elapsed_ratios.append(float(elapsed) / float(run_budget))
 
             if all((bucket_attempts.get(b, 0) or 0) >= 1 for b in UNIVERSE_BUCKETS.keys()):
                 broad_coverage_hits += 1
@@ -1131,6 +1137,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     avg_batch = statistics.fmean(batch_sizes) if batch_sizes else 0.0
     avg_attempted = statistics.fmean(attempted_counts) if attempted_counts else 0.0
     avg_processed = statistics.fmean(processed_counts) if processed_counts else 0.0
+    avg_elapsed_ratio = statistics.fmean(elapsed_ratios) if elapsed_ratios else None
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
 
@@ -1175,6 +1182,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # If one bucket dominates attempts too often, keep batch modest to preserve interleaved breadth.
     if max_bucket_share_avg >= 0.54 and timeout_rate >= 0.16:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    # Elapsed-budget ratio is a direct timeout precursor; trim before hard timeouts rise.
+    if isinstance(avg_elapsed_ratio, (int, float)):
+        if avg_elapsed_ratio >= 0.92:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+        elif avg_elapsed_ratio <= 0.68 and timeout_rate <= 0.10 and processed_ratio >= 0.74 and broad_coverage_rate >= 0.70:
+            target = target + 1
 
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
@@ -1229,6 +1243,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgBatchSize": round(avg_batch, 2),
         "avgAttempted": round(avg_attempted, 2),
         "avgProcessed": round(avg_processed, 2),
+        "avgElapsedBudgetRatio": round(avg_elapsed_ratio, 3) if isinstance(avg_elapsed_ratio, (int, float)) else None,
         "processedRatio": round(processed_ratio, 3),
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
@@ -1380,6 +1395,46 @@ def confidence_local_residual_adjustment(rows, raw_conf, window=160, band=4.0):
         "weightedSupport": round(w_sum, 2),
         "band": band,
         "window": len(recent),
+    }
+
+
+def confidence_alert_precision_adjustment(rows, raw_conf, window=160):
+    if raw_conf < 60 or len(rows) < 70:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    flagged = []
+    for i, row in enumerate(recent):
+        if int(row.get("should_alert", 0) or 0) != 1:
+            continue
+        outcome = calibration_outcome_horizon(recent, i)
+        if outcome is None:
+            continue
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        expected = confidence_to_prob(float(conf))
+        flagged.append((outcome, expected))
+
+    if len(flagged) < 12:
+        return 0, {"status": "insufficient-support", "n": len(flagged)}
+
+    obs = statistics.fmean(x[0] for x in flagged)
+    exp = statistics.fmean(x[1] for x in flagged)
+    gap = obs - exp
+
+    adj = 0
+    if raw_conf >= 68 and gap <= -0.12:
+        adj = -2
+    elif raw_conf >= 64 and gap <= -0.07:
+        adj = -1
+
+    return adj, {
+        "status": "ok",
+        "n": len(flagged),
+        "observed": round(obs, 3),
+        "expected": round(exp, 3),
+        "gap": round(gap, 3),
     }
 
 
@@ -1674,6 +1729,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    alert_precision_adj, alert_precision_meta = confidence_alert_precision_adjustment(rows or [], raw_conf)
+    if isinstance(alert_precision_adj, int) and alert_precision_adj < 0:
+        # If recent fired alerts are underperforming, taper high-confidence inflation.
+        adj = int(clamp(adj + alert_precision_adj, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -1692,6 +1754,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "overconfidenceMeta": overconf_meta,
         "localResidualAdjustment": local_adj,
         "localResidualMeta": local_meta,
+        "alertPrecisionAdjustment": alert_precision_adj,
+        "alertPrecisionMeta": alert_precision_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),

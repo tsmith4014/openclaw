@@ -773,6 +773,35 @@ class CalibrationRegimeTests(unittest.TestCase):
         self.assertLessEqual(adj, -1)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_alert_precision_adjustment_penalizes_weak_fired_alerts(self):
+        rows = []
+        for i in range(160):
+            is_alert = (i >= 40 and i % 3 == 0)
+            rows.append({
+                "confidence": 69 if i >= 40 else 56,
+                "trigger_count": 0,
+                "critical": 0,
+                "should_alert": 1 if is_alert else 0,
+            })
+        adj, meta = hr.confidence_alert_precision_adjustment(rows, raw_conf=69)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_apply_calibration_exposes_alert_precision_meta(self):
+        rows = []
+        for i in range(150):
+            rows.append({
+                "confidence": 68 if i >= 50 else 55,
+                "trigger_count": 0 if i >= 50 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 50 else 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("alertPrecisionAdjustment", meta)
+        self.assertIn("alertPrecisionMeta", meta)
+        self.assertLessEqual(adjusted, 68)
+
 
 class RuntimeTuningHistoryTests(unittest.TestCase):
     def test_runtime_tuning_downweights_low_hit_bucket_bias(self):
@@ -1058,6 +1087,61 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
         self.assertGreaterEqual(tuning.get("deepenCap", 0), 3)
+
+    def test_runtime_tuning_trims_when_elapsed_budget_ratio_runs_hot(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "elapsedSec": 3.45,
+                    "batchSize": 8,
+                    "attempted": 6,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertIsNotNone(tuning.get("avgElapsedBudgetRatio"))
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 7)
+
+    def test_runtime_tuning_can_expand_when_elapsed_budget_ratio_is_cool(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "elapsedSec": 2.1,
+                    "batchSize": 7,
+                    "attempted": 7,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 8)
 
 
 if __name__ == "__main__":
