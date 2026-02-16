@@ -374,6 +374,18 @@ def build_rotating_batch(state):
         if cov_bias.get(dst, 0) <= 0:
             under.pop(0)
 
+    # In stable regimes, enforce a small per-bucket floor so rotating coverage stays broad.
+    runtime_min_attempts = int(clamp(state.get("universeMinAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
+    if runtime_min_attempts > 1 and timeout_streak < 2 and budget_pressure < 3 and target_batch >= (len(bucket_names) * runtime_min_attempts):
+        for b in bucket_names:
+            while alloc.get(b, 0) < runtime_min_attempts:
+                donors = sorted((x for x in bucket_names if alloc.get(x, 0) > runtime_min_attempts), key=lambda x: alloc.get(x, 0), reverse=True)
+                if not donors:
+                    break
+                donor = donors[0]
+                alloc[donor] -= 1
+                alloc[b] += 1
+
     fail_streak = state.get("universeBucketFailStreak", {})
     healthy = [b for b in bucket_names if int(fail_streak.get(b, 0)) < UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN]
     if healthy and len(healthy) < len(bucket_names):
@@ -1556,6 +1568,37 @@ def confidence_recent_support_factor(rows, raw_conf, window=90, band=6.0):
     }
 
 
+def confidence_brier_trend_factor(rows, split_window=60):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < max(50, split_window + 20):
+        return 0.88, {"status": "insufficient-history"}
+
+    outcomes = [calibration_outcome(x) for x in vals]
+    probs = [confidence_to_prob(float(x.get("confidence"))) for x in vals]
+    if len(outcomes) != len(probs) or not outcomes:
+        return 0.88, {"status": "insufficient-support"}
+
+    split = min(split_window, len(outcomes) // 2)
+    older_o, recent_o = outcomes[:-split], outcomes[-split:]
+    older_p, recent_p = probs[:-split], probs[-split:]
+    if len(older_o) < 20 or len(recent_o) < 20:
+        return 0.88, {"status": "insufficient-support"}
+
+    older_brier = statistics.fmean((p - y) ** 2 for p, y in zip(older_p, older_o))
+    recent_brier = statistics.fmean((p - y) ** 2 for p, y in zip(recent_p, recent_o))
+    delta = recent_brier - older_brier
+
+    # If recent reliability worsens materially, taper calibration influence.
+    factor = clamp(1.0 - (delta / 0.14), 0.5, 1.0)
+    return factor, {
+        "status": "ok",
+        "olderBrier": round(older_brier, 4),
+        "recentBrier": round(recent_brier, 4),
+        "delta": round(delta, 4),
+        "split": split,
+    }
+
+
 def confidence_window_agreement_factor(rows, raw_conf):
     if len(rows) < 80:
         return 0.85, {"status": "insufficient-history"}
@@ -1760,6 +1803,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     recent_support_factor, recent_support_meta = confidence_recent_support_factor(rows or [], raw_conf)
     fit_factor *= recent_support_factor
 
+    brier_trend_factor, brier_trend_meta = confidence_brier_trend_factor(rows or [])
+    fit_factor *= brier_trend_factor
+
     tail_reliability_factor, tail_reliability_meta = confidence_tail_reliability_factor(rows or [])
     fit_factor *= tail_reliability_factor
 
@@ -1790,6 +1836,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
         or recent_support_factor < 0.58
+        or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
     ):
@@ -1874,6 +1921,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "windowAgreementMeta": window_agreement_meta,
         "recentSupportFactor": round(recent_support_factor, 3),
         "recentSupportMeta": recent_support_meta,
+        "brierTrendFactor": round(brier_trend_factor, 3),
+        "brierTrendMeta": brier_trend_meta,
         "tailReliabilityFactor": round(tail_reliability_factor, 3),
         "tailReliabilityMeta": tail_reliability_meta,
         "outcomeBalanceFactor": round(outcome_balance_factor, 3),

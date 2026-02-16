@@ -733,6 +733,43 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("recentSupportFactor", 1.0), 0.8)
         self.assertLessEqual(adjusted, 68)
 
+    def test_brier_trend_factor_damps_when_recent_calibration_worsens(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.08,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+        }
+        rows = []
+        # Older window behaves as expected for high confidence.
+        for i in range(90):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Recent window degrades sharply.
+        for i in range(70):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if i % 8 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("brierTrendFactor", meta)
+        self.assertIn("brierTrendMeta", meta)
+        self.assertLess(meta.get("brierTrendFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 68)
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -799,6 +836,24 @@ class RuntimeTuningTests(unittest.TestCase):
             counts[bucket] += 1
         self.assertLessEqual(counts["NDX"], 5)
         self.assertEqual(sum(counts.values()), 11)
+
+    def test_runtime_min_attempt_floor_preserves_breadth_when_stable(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -2, "NDX": 2, "R3K": 0},
+            "universeMinAttemptsPerBucket": 2,
+            "universeTimeoutStreak": 0,
+            "universeBudgetPressure": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreaterEqual(counts["SPX"], 2)
+        self.assertGreaterEqual(counts["NDX"], 2)
+        self.assertGreaterEqual(counts["R3K"], 2)
 
 
 class CalibrationRegimeTests(unittest.TestCase):
