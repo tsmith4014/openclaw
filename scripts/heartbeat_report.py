@@ -1624,6 +1624,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif recent_symbol_diversity_ratio <= 0.78:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.3) if avg_attempted > 0 else target - 1))
 
+    # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
+    # before timeout rates spike so breadth can recover without hard budget failures.
+    symbol_rotation_soft_stress = False
+    if isinstance(recent_symbol_coverage_rate, (int, float)):
+        if recent_symbol_coverage_rate <= 0.70 or (isinstance(symbol_coverage_trend, (int, float)) and symbol_coverage_trend <= -0.08):
+            symbol_rotation_soft_stress = True
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.81)
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+            # Keep per-bucket floors lighter so each run can rotate more names.
+            min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+
     if timeout_trend_stressed:
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
         trend_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1)
@@ -1659,6 +1672,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if symbol_coverage_rate > 0 and symbol_coverage_rate < 0.82:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
     if isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio < 0.80:
+        min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+    if symbol_rotation_soft_stress:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
 
     total_attempts = sum(attempts.values())
@@ -1726,6 +1741,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "symbolCoverageRate": round(symbol_coverage_rate, 3),
         "recentSymbolCoverageRate": round(recent_symbol_coverage_rate, 3) if isinstance(recent_symbol_coverage_rate, (int, float)) else None,
         "symbolCoverageTrend": round(symbol_coverage_trend, 3) if isinstance(symbol_coverage_trend, (int, float)) else None,
+        "symbolRotationSoftStress": symbol_rotation_soft_stress,
         "avgSymbolDiversityRatio": round(avg_symbol_diversity_ratio, 3) if isinstance(avg_symbol_diversity_ratio, (int, float)) else None,
         "recentSymbolDiversityRatio": round(recent_symbol_diversity_ratio, 3) if isinstance(recent_symbol_diversity_ratio, (int, float)) else None,
         "symbolDiversityTrend": round(symbol_diversity_trend, 3) if isinstance(symbol_diversity_trend, (int, float)) else None,
@@ -2488,6 +2504,81 @@ def confidence_strict_quality_factor(rows, raw_conf, window=150, band=6.0):
     }
 
 
+def confidence_recent_regime_quality_factor(rows, raw_conf, recent_window=56, baseline_window=220, band=6.0):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 90:
+        return 0.9, {"status": "insufficient-history"}
+
+    baseline = vals[-baseline_window:] if len(vals) > baseline_window else vals
+    recent = vals[-recent_window:] if len(vals) > recent_window else vals
+
+    def weighted_strict_quality(xs):
+        weighted = []
+        n = len(xs)
+        for i, row in enumerate(xs):
+            conf = row.get("confidence")
+            if conf is None:
+                continue
+            conf_f = float(conf)
+            dist = abs(conf_f - float(raw_conf))
+            if dist > (band + 3.0):
+                continue
+            out = strict_calibration_outcome_horizon(xs, i)
+            if out is None:
+                continue
+            proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.20, 1.0)
+            recency = 0.993 ** (n - 1 - i)
+            w = proximity * recency
+            weighted.append((float(out), confidence_to_prob(conf_f), w))
+
+        support = sum(w for _, _, w in weighted)
+        if support < 7.0:
+            return None
+
+        observed = sum(o * w for o, _, w in weighted) / support
+        expected = sum(e * w for _, e, w in weighted) / support
+        return {
+            "support": support,
+            "observed": observed,
+            "expected": expected,
+            "gap": observed - expected,
+        }
+
+    baseline_q = weighted_strict_quality(baseline)
+    recent_q = weighted_strict_quality(recent)
+    if not baseline_q or not recent_q:
+        return 0.9, {
+            "status": "insufficient-support",
+            "baselineSupport": round(baseline_q.get("support", 0.0), 2) if baseline_q else 0.0,
+            "recentSupport": round(recent_q.get("support", 0.0), 2) if recent_q else 0.0,
+        }
+
+    recent_gap = recent_q["gap"]
+    baseline_gap = baseline_q["gap"]
+    gap_delta = recent_gap - baseline_gap
+
+    factor = 1.0
+    if recent_gap <= -0.14 and gap_delta <= -0.08 and raw_conf >= 64:
+        factor = 0.56
+    elif recent_gap <= -0.10 and gap_delta <= -0.06 and raw_conf >= 60:
+        factor = 0.68
+    elif recent_gap <= -0.06 and gap_delta <= -0.04:
+        factor = 0.82
+
+    support_factor = clamp(min(baseline_q["support"], recent_q["support"]) / 16.0, 0.55, 1.0)
+    factor = min(factor, support_factor) if factor < 1.0 else factor
+    return factor, {
+        "status": "ok",
+        "baselineGap": round(baseline_gap, 3),
+        "recentGap": round(recent_gap, 3),
+        "gapDelta": round(gap_delta, 3),
+        "baselineSupport": round(baseline_q["support"], 2),
+        "recentSupport": round(recent_q["support"], 2),
+        "recentWindow": len(recent),
+        "baselineWindow": len(baseline),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -2598,6 +2689,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     strict_quality_factor, strict_quality_meta = confidence_strict_quality_factor(rows or [], raw_conf)
     fit_factor *= strict_quality_factor
 
+    recent_regime_quality_factor, recent_regime_quality_meta = confidence_recent_regime_quality_factor(rows or [], raw_conf)
+    fit_factor *= recent_regime_quality_factor
+
     empirical_support_factor = 0.88
     if empirical:
         support = float(empirical.get("support") or 0.0)
@@ -2636,6 +2730,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
         or strict_quality_factor < 0.58
+        or recent_regime_quality_factor < 0.58
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -2744,6 +2839,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "recentBucketAlignmentMeta": recent_bucket_alignment_meta,
         "strictQualityFactor": round(strict_quality_factor, 3),
         "strictQualityMeta": strict_quality_meta,
+        "recentRegimeQualityFactor": round(recent_regime_quality_factor, 3),
+        "recentRegimeQualityMeta": recent_regime_quality_meta,
         "empiricalSupportFactor": round(empirical_support_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
