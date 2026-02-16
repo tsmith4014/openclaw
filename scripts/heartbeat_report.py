@@ -1117,6 +1117,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     broad_coverage_hits = 0
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
+    starvation_hits = {k: 0 for k in UNIVERSE_BUCKETS.keys()}
     run_count = 0
     for payload in selected_payloads:
         try:
@@ -1150,8 +1151,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 broad_coverage_hits += 1
 
             for b in UNIVERSE_BUCKETS.keys():
-                attempts[b] += float(bucket_attempts.get(b, 0) or 0)
+                b_attempts = float(bucket_attempts.get(b, 0) or 0)
+                attempts[b] += b_attempts
                 hits[b] += float(bucket_hits.get(b, 0) or 0)
+                if b_attempts <= 0:
+                    starvation_hits[b] += 1
         except Exception:
             continue
 
@@ -1180,6 +1184,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
     avg_elapsed_ratio = statistics.fmean(elapsed_ratios) if elapsed_ratios else None
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
+    starvation_rates = {
+        b: ((starvation_hits.get(b, 0) / run_count) if run_count > 0 else 0.0)
+        for b in UNIVERSE_BUCKETS.keys()
+    }
+    avg_starvation_rate = statistics.fmean(starvation_rates.values()) if starvation_rates else 0.0
 
     bucket_shares = []
     for payload in selected_payloads:
@@ -1206,12 +1215,25 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recommended_bucket_max_share = 0.49
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.80:
         recommended_bucket_max_share = 0.52
+
+    # If buckets are frequently skipped despite low timeout rate, tighten share caps
+    # and stop slightly earlier once minimum breadth is achieved.
+    if avg_starvation_rate >= 0.28:
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+    elif avg_starvation_rate >= 0.18:
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+
     if timeout_rate >= 0.30:
         soft_budget_util = 0.76
     elif timeout_rate >= 0.18:
         soft_budget_util = 0.82
     elif timeout_rate <= 0.08 and broad_coverage_rate >= 0.70:
         soft_budget_util = 0.90
+
+    if avg_starvation_rate >= 0.28:
+        soft_budget_util = min(soft_budget_util, 0.80)
+    elif avg_starvation_rate >= 0.18:
+        soft_budget_util = min(soft_budget_util, 0.84)
 
     target = avg_batch if avg_batch > 0 else UNIVERSE_BATCH_MIN_NORMAL
     if timeout_rate >= 0.30:
@@ -1230,6 +1252,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     # If one bucket dominates attempts too often, keep batch modest to preserve interleaved breadth.
     if max_bucket_share_avg >= 0.54 and timeout_rate >= 0.16:
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    # Even without hard timeouts, repeated bucket starvation means breadth is not landing in time.
+    if avg_starvation_rate >= 0.25:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
 
     # Elapsed-budget ratio is a direct timeout precursor; trim before hard timeouts rise.
@@ -1295,6 +1321,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgElapsedBudgetRatio": round(avg_elapsed_ratio, 3) if isinstance(avg_elapsed_ratio, (int, float)) else None,
         "processedRatio": round(processed_ratio, 3),
         "broadCoverageRate": round(broad_coverage_rate, 3),
+        "avgStarvationRate": round(avg_starvation_rate, 3),
+        "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
         "recommendedBatchSize": recommended_batch_size,
@@ -1815,6 +1843,15 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     model_empirical_agreement_factor, model_empirical_agreement_meta = confidence_model_empirical_agreement_factor(model_q_before_blend, empirical)
     fit_factor *= model_empirical_agreement_factor
 
+    empirical_support_factor = 0.88
+    if empirical:
+        support = float(empirical.get("support") or 0.0)
+        confidence = float(empirical.get("confidence") or 0.0)
+        support_gate = clamp(support / 16.0, 0.45, 1.0)
+        confidence_gate = clamp(0.55 + (0.45 * confidence), 0.55, 1.0)
+        empirical_support_factor = min(support_gate, confidence_gate)
+    fit_factor *= empirical_support_factor
+
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
@@ -1839,6 +1876,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
+        or empirical_support_factor < 0.52
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -1929,6 +1967,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "outcomeBalanceMeta": outcome_balance_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
         "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
+        "empiricalSupportFactor": round(empirical_support_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,

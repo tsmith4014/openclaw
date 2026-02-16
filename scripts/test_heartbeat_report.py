@@ -697,6 +697,38 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("modelEmpiricalAgreementFactor", 1.0), 1.0)
         self.assertLessEqual(adjusted, 67)
 
+    def test_empirical_support_factor_damps_with_thin_local_history(self):
+        cal = {
+            "slope": 0.11,
+            "intercept": 0.04,
+            "samples": 150,
+            "effectiveSamples": 120.0,
+            "observedRate": 0.52,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(150):
+            conf = 54 + (i % 6)
+            if 136 <= i < 146:
+                conf = 65
+            elif i >= 146:
+                conf = 68
+            rows.append({
+                "confidence": conf,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("empiricalSupportFactor", meta)
+        self.assertLess(meta.get("empiricalSupportFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 68)
+
     def test_recent_support_factor_damps_sparse_high_confidence_history(self):
         cal = {
             "slope": 0.12,
@@ -1133,6 +1165,32 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         conn.close()
 
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.47)
+
+    def test_runtime_tuning_detects_bucket_starvation_and_tightens_share_cap(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 6,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 4, "NDX": 2, "R3K": 0},
+                    "bucketHits": {"SPX": 3, "NDX": 1, "R3K": 0},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("avgStarvationRate", 0.0), 0.30)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.46)
 
     def test_runtime_tuning_prefers_budget_matched_history(self):
         conn = hr.sqlite3.connect(":memory:")
