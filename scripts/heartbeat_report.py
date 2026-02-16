@@ -513,8 +513,8 @@ def build_rotating_batch(state):
             if i < len(rows):
                 batch.append(rows[i])
 
-    state["universeOffsets"] = offsets
-    state["universeBucketCursor"] = (cursor + 1) % len(bucket_names)
+    # Do not advance offsets here. We advance only by attempted symbols after the scan
+    # so early soft-stops/timeouts do not silently skip unattempted tickers.
     state["universeLastAlloc"] = alloc
     return batch
 
@@ -610,6 +610,19 @@ def analyze_universe_batch(state):
             continue
 
     timed_out_hard = timed_out and attempted < max(4, len(batch) // 2)
+
+    # Advance rotation by what we actually attempted (not what we planned).
+    # This preserves broad coverage under soft-budget exits by retrying unattempted symbols
+    # on the next run instead of skipping over them.
+    bucket_names = list(UNIVERSE_BUCKETS.keys())
+    offsets = state.get("universeOffsets", {}) or {}
+    for b in bucket_names:
+        members_n = max(1, len(UNIVERSE_BUCKETS.get(b, {})))
+        cur_off = int(offsets.get(b, 0)) % members_n
+        offsets[b] = (cur_off + int(bucket_attempts.get(b, 0))) % members_n
+    state["universeOffsets"] = offsets
+    if bucket_names:
+        state["universeBucketCursor"] = (int(state.get("universeBucketCursor", 0)) + 1) % len(bucket_names)
 
     if not coarse:
         fail_streak = state.get("universeBucketFailStreak", {})
@@ -1037,8 +1050,13 @@ def blend_calibrations(base_cal, recent_cal):
     base_reliability = clamp((0.30 - float(base_brier)) / 0.16, 0.35, 1.0) if isinstance(base_brier, (int, float)) else 0.8
     recent_reliability = clamp((0.30 - float(recent_brier)) / 0.16, 0.35, 1.0) if isinstance(recent_brier, (int, float)) else 0.8
 
-    base_w = max(0.05, base_eff * (0.25 + base_r2) * base_reliability)
-    recent_w = max(0.05, recent_eff * (0.35 + recent_r2) * recent_reliability)
+    base_lift = float(base_cal.get("recentLift", base_cal.get("lift", 0.0)) or 0.0)
+    recent_lift = float(recent_cal.get("recentLift", recent_cal.get("lift", 0.0)) or 0.0)
+    base_lift_reliability = clamp((base_lift + 0.04) / 0.16, 0.35, 1.0)
+    recent_lift_reliability = clamp((recent_lift + 0.04) / 0.16, 0.35, 1.0)
+
+    base_w = max(0.05, base_eff * (0.25 + base_r2) * base_reliability * base_lift_reliability)
+    recent_w = max(0.05, recent_eff * (0.35 + recent_r2) * recent_reliability * recent_lift_reliability)
     total_w = base_w + recent_w
 
     w_base = base_w / total_w
@@ -1068,6 +1086,8 @@ def blend_calibrations(base_cal, recent_cal):
             "liftDelta": round(abs(float(recent_cal.get("lift", 0.0)) - float(base_cal.get("lift", 0.0))), 4),
             "baseReliability": round(base_reliability, 3),
             "recentReliability": round(recent_reliability, 3),
+            "baseLiftReliability": round(base_lift_reliability, 3),
+            "recentLiftReliability": round(recent_lift_reliability, 3),
         },
     }
     return out
