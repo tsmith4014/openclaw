@@ -840,6 +840,16 @@ def build_empirical_quality_pairs(rows, window=90):
     return pairs
 
 
+def horizon_outcomes(rows, window=None):
+    recent = rows[-window:] if (window and len(rows) > window) else rows
+    out = []
+    for i in range(len(recent) - 1):
+        h = calibration_outcome_horizon(recent, i)
+        if h is not None:
+            out.append(h)
+    return out
+
+
 def empirical_quality_from_rows(rows, raw_conf, window=90):
     pairs = build_empirical_quality_pairs(rows, window=window)
     if len(pairs) < 20:
@@ -1221,6 +1231,26 @@ def load_universe_runtime_tuning(conn, lookback=36):
     }
     avg_starvation_rate = statistics.fmean(starvation_rates.values()) if starvation_rates else 0.0
 
+    # Recent starvation trend: if breadth dropped in the most recent slice,
+    # pre-emptively trim batch/share before hard timeout pressure appears.
+    recent_starvation_rate = None
+    starvation_trend = None
+    if recent_window >= 6:
+        recent_payloads = selected_payloads[:recent_window]
+        recent_starv_sum = 0.0
+        recent_starv_n = 0
+        for payload in recent_payloads:
+            scan = payload.get("universeScan", {})
+            ba = scan.get("bucketAttempts", {}) or {}
+            if not ba:
+                continue
+            starv = sum(1 for b in UNIVERSE_BUCKETS.keys() if float(ba.get(b, 0) or 0) <= 0)
+            recent_starv_sum += (starv / max(1, len(UNIVERSE_BUCKETS)))
+            recent_starv_n += 1
+        if recent_starv_n > 0:
+            recent_starvation_rate = recent_starv_sum / recent_starv_n
+            starvation_trend = recent_starvation_rate - avg_starvation_rate
+
     bucket_shares = []
     for payload in selected_payloads:
         try:
@@ -1253,6 +1283,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
     elif avg_starvation_rate >= 0.18:
         recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+
+    if isinstance(recent_starvation_rate, (int, float)):
+        if recent_starvation_rate >= 0.30 or (isinstance(starvation_trend, (int, float)) and starvation_trend >= 0.10):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+        elif recent_starvation_rate >= 0.22:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
 
     if timeout_rate >= 0.30:
         soft_budget_util = 0.76
@@ -1291,6 +1327,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # Even without hard timeouts, repeated bucket starvation means breadth is not landing in time.
     if avg_starvation_rate >= 0.25:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    if isinstance(recent_starvation_rate, (int, float)):
+        if recent_starvation_rate >= 0.30 or (isinstance(starvation_trend, (int, float)) and starvation_trend >= 0.10):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
+        elif recent_starvation_rate >= 0.22:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
 
     if timeout_trend_stressed:
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
@@ -1363,6 +1405,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "processedRatio": round(processed_ratio, 3),
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "avgStarvationRate": round(avg_starvation_rate, 3),
+        "recentStarvationRate": round(recent_starvation_rate, 3) if isinstance(recent_starvation_rate, (int, float)) else None,
+        "starvationTrend": round(starvation_trend, 3) if isinstance(starvation_trend, (int, float)) else None,
         "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
@@ -1382,7 +1426,7 @@ def confidence_regime_adjustment(rows, raw_conf, window=36):
     long = rows[-180:] if len(rows) > 180 else rows
 
     def mean_outcome(xs):
-        vals = [calibration_outcome(x) for x in xs]
+        vals = horizon_outcomes(xs)
         return statistics.fmean(vals) if vals else 0.0
 
     def mean_residual(xs):
@@ -1433,8 +1477,19 @@ def confidence_overconfidence_penalty(rows, raw_conf):
     def bucket_gap(xs):
         if len(xs) < 12:
             return None, None, None
-        obs = statistics.fmean(calibration_outcome(x) for x in xs)
-        exp = statistics.fmean(confidence_to_prob(float(x.get("confidence"))) for x in xs)
+        pairs = []
+        for i in range(len(xs) - 1):
+            o = calibration_outcome_horizon(xs, i)
+            if o is None:
+                continue
+            conf = xs[i].get("confidence")
+            if conf is None:
+                continue
+            pairs.append((o, confidence_to_prob(float(conf))))
+        if len(pairs) < 8:
+            return None, None, None
+        obs = statistics.fmean(x[0] for x in pairs)
+        exp = statistics.fmean(x[1] for x in pairs)
         return obs - exp, obs, exp
 
     hi_gap, hi_obs, hi_exp = bucket_gap(hi)
@@ -1642,9 +1697,16 @@ def confidence_brier_trend_factor(rows, split_window=60):
     if len(vals) < max(50, split_window + 20):
         return 0.88, {"status": "insufficient-history"}
 
-    outcomes = [calibration_outcome(x) for x in vals]
-    probs = [confidence_to_prob(float(x.get("confidence"))) for x in vals]
-    if len(outcomes) != len(probs) or not outcomes:
+    outcomes = []
+    probs = []
+    for i in range(len(vals) - 1):
+        o = calibration_outcome_horizon(vals, i)
+        if o is None:
+            continue
+        outcomes.append(o)
+        probs.append(confidence_to_prob(float(vals[i].get("confidence"))))
+
+    if len(outcomes) < max(30, split_window // 2):
         return 0.88, {"status": "insufficient-support"}
 
     split = min(split_window, len(outcomes) // 2)
@@ -1693,8 +1755,20 @@ def confidence_tail_reliability_factor(rows):
         return 0.85, {"status": "insufficient-history"}
 
     recent = rows[-140:] if len(rows) > 140 else rows
-    hi = [calibration_outcome(r) for r in recent if r.get("confidence") is not None and float(r.get("confidence")) >= 68.0]
-    lo = [calibration_outcome(r) for r in recent if r.get("confidence") is not None and float(r.get("confidence")) <= 52.0]
+    hi = []
+    lo = []
+    for i in range(len(recent) - 1):
+        conf = recent[i].get("confidence")
+        if conf is None:
+            continue
+        out = calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+        c = float(conf)
+        if c >= 68.0:
+            hi.append(out)
+        elif c <= 52.0:
+            lo.append(out)
     if len(hi) < 10 or len(lo) < 10:
         return 0.85, {"status": "insufficient-tail-support", "hiN": len(hi), "loN": len(lo)}
 
@@ -1725,10 +1799,18 @@ def confidence_monotonicity_factor(rows, bins=6):
     agg = []
     for i in range(0, len(ordered), chunk):
         block = ordered[i:i + chunk]
-        if len(block) < 4:
+        if len(block) < 5:
             continue
-        conf = statistics.fmean(float(x.get("confidence", 0.0)) for x in block)
-        outcome = statistics.fmean(calibration_outcome(x) for x in block)
+        pairs = []
+        for j in range(len(block) - 1):
+            out = calibration_outcome_horizon(block, j)
+            if out is None:
+                continue
+            pairs.append((float(block[j].get("confidence", 0.0)), out))
+        if len(pairs) < 4:
+            continue
+        conf = statistics.fmean(x[0] for x in pairs)
+        outcome = statistics.fmean(x[1] for x in pairs)
         agg.append((conf, outcome))
 
     if len(agg) < 4:
@@ -1748,7 +1830,7 @@ def confidence_monotonicity_factor(rows, bins=6):
         return 0.75, {"status": "flat"}
 
     ratio = slope_pos / slope_total
-    factor = clamp(0.45 + 0.75 * ratio, 0.45, 1.0)
+    factor = clamp(0.42 + 0.68 * ratio, 0.42, 1.0)
     return factor, {
         "status": "ok",
         "positiveStepRatio": round(ratio, 3),
