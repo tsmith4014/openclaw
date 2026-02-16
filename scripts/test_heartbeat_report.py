@@ -2160,6 +2160,50 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertGreaterEqual(tuning.get("recentSymbolConcentration", 0.0), 0.18)
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
 
+    def test_runtime_tuning_bucket_symbol_coverage_biases_under_rotated_bucket(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Keep attempts balanced by bucket, but intentionally under-rotate SPX symbols.
+        for i in range(18):
+            ts = f"2026-02-16T10:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # SPX repeats same two names; NDX/R3K rotate across wider symbol sets.
+            spx = ("JPM", "XOM")
+            ndx_pool = ("AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META")
+            r3k_pool = ("URI", "PWR", "GDX", "GDXJ", "SIL", "NEM")
+            ndx = (ndx_pool[i % len(ndx_pool)], ndx_pool[(i + 1) % len(ndx_pool)], ndx_pool[(i + 2) % len(ndx_pool)])
+            r3k = (r3k_pool[i % len(r3k_pool)], r3k_pool[(i + 1) % len(r3k_pool)])
+            for t in spx + ndx + r3k:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:SPX"),
+                )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
+        conn.close()
+
+        self.assertIn("bucketSymbolCoverage", tuning)
+        self.assertIn("recentBucketSymbolCoverage", tuning)
+        self.assertGreater(tuning["recentBucketSymbolCoverage"]["NDX"], tuning["recentBucketSymbolCoverage"]["SPX"])
+        self.assertEqual(tuning["coverageBias"].get("SPX"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

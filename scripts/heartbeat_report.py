@@ -1790,6 +1790,69 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if symbol_rotation_soft_stress:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
 
+    # Bucket-level symbol rotation health from SQLite sample history.
+    # This complements attempt-share bias so under-rotated buckets can recover coverage
+    # without waiting for timeout pressure.
+    bucket_symbol_universe = {b: set(members.keys()) for b, members in UNIVERSE_BUCKETS.items()}
+    bucket_symbol_coverage = {b: 0.0 for b in UNIVERSE_BUCKETS.keys()}
+    recent_bucket_symbol_coverage = {b: 0.0 for b in UNIVERSE_BUCKETS.keys()}
+    if selected_ts:
+        try:
+            ph_cov = ",".join("?" for _ in selected_ts)
+            cur.execute(
+                f"""
+                SELECT ticker, COUNT(DISTINCT run_ts_utc)
+                FROM universe_signals
+                WHERE run_ts_utc IN ({ph_cov})
+                  AND bucket LIKE 'sample:%'
+                GROUP BY ticker
+                """,
+                selected_ts,
+            )
+            all_seen = {b: set() for b in UNIVERSE_BUCKETS.keys()}
+            for ticker, _ in cur.fetchall():
+                for b, members in UNIVERSE_BUCKETS.items():
+                    if ticker in members:
+                        all_seen[b].add(ticker)
+                        break
+            for b in UNIVERSE_BUCKETS.keys():
+                denom = max(1, len(bucket_symbol_universe[b]))
+                bucket_symbol_coverage[b] = len(all_seen[b]) / float(denom)
+
+            recent_ts_cov = selected_ts[: min(12, len(selected_ts))]
+            if recent_ts_cov:
+                ph_recent_cov = ",".join("?" for _ in recent_ts_cov)
+                cur.execute(
+                    f"""
+                    SELECT ticker, COUNT(DISTINCT run_ts_utc)
+                    FROM universe_signals
+                    WHERE run_ts_utc IN ({ph_recent_cov})
+                      AND bucket LIKE 'sample:%'
+                    GROUP BY ticker
+                    """,
+                    recent_ts_cov,
+                )
+                recent_seen = {b: set() for b in UNIVERSE_BUCKETS.keys()}
+                for ticker, _ in cur.fetchall():
+                    for b, members in UNIVERSE_BUCKETS.items():
+                        if ticker in members:
+                            recent_seen[b].add(ticker)
+                            break
+                for b in UNIVERSE_BUCKETS.keys():
+                    denom = max(1, len(bucket_symbol_universe[b]))
+                    recent_bucket_symbol_coverage[b] = len(recent_seen[b]) / float(denom)
+        except Exception:
+            pass
+
+    # If recent bucket symbol rotation slips, keep scans broad and nudge rebalance.
+    if timeout_rate <= 0.18:
+        weak_recent_buckets = [b for b, v in recent_bucket_symbol_coverage.items() if v > 0 and v < 0.34]
+        if weak_recent_buckets:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+            soft_budget_util = min(soft_budget_util, 0.82)
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
+            min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -1817,6 +1880,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 coverage_bias[b] = -1
             else:
                 coverage_bias[b] = 0
+
+            # Symbol-coverage under-rotation should gently bias allocation back to this bucket
+            # when quote reliability is adequate.
+            b_cov = bucket_symbol_coverage.get(b, 0.0)
+            b_recent_cov = recent_bucket_symbol_coverage.get(b, 0.0)
+            if hit_rate >= 0.22:
+                if b_recent_cov > 0 and b_recent_cov < 0.34:
+                    coverage_bias[b] = max(coverage_bias[b], 1)
+                elif b_cov > 0 and b_cov < 0.46:
+                    coverage_bias[b] = max(coverage_bias[b], 1)
 
     return {
         "batchCeiling": ceiling,
@@ -1862,6 +1935,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "symbolConcentration": round(symbol_concentration, 3) if isinstance(symbol_concentration, (int, float)) else None,
         "recentSymbolConcentration": round(recent_symbol_concentration, 3) if isinstance(recent_symbol_concentration, (int, float)) else None,
         "symbolConcentrationTrend": round(symbol_concentration_trend, 3) if isinstance(symbol_concentration_trend, (int, float)) else None,
+        "bucketSymbolCoverage": {k: round(v, 3) for k, v in bucket_symbol_coverage.items()},
+        "recentBucketSymbolCoverage": {k: round(v, 3) for k, v in recent_bucket_symbol_coverage.items()},
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
@@ -2453,27 +2528,32 @@ def confidence_monotonicity_factor(rows, bins=6):
     if len(vals) < 36:
         return 0.8, {"status": "insufficient-history"}
 
-    ordered = sorted(vals, key=lambda x: float(x.get("confidence", 0.0)))
+    # Build confidence/outcome pairs in chronological order first; then bucket by confidence.
+    # This avoids mixing horizon outcomes on confidence-sorted rows (non-temporal leakage).
+    pairs = []
+    for i in range(len(vals) - 1):
+        out = calibration_outcome_horizon(vals, i)
+        conf = vals[i].get("confidence")
+        if out is None or conf is None:
+            continue
+        pairs.append((float(conf), float(out)))
+
+    if len(pairs) < 24:
+        return 0.8, {"status": "insufficient-support", "n": len(pairs)}
+
+    ordered = sorted(pairs, key=lambda x: x[0])
     chunk = max(6, len(ordered) // bins)
     agg = []
     for i in range(0, len(ordered), chunk):
         block = ordered[i:i + chunk]
         if len(block) < 5:
             continue
-        pairs = []
-        for j in range(len(block) - 1):
-            out = calibration_outcome_horizon(block, j)
-            if out is None:
-                continue
-            pairs.append((float(block[j].get("confidence", 0.0)), out))
-        if len(pairs) < 4:
-            continue
-        conf = statistics.fmean(x[0] for x in pairs)
-        outcome = statistics.fmean(x[1] for x in pairs)
+        conf = statistics.fmean(x[0] for x in block)
+        outcome = statistics.fmean(x[1] for x in block)
         agg.append((conf, outcome))
 
     if len(agg) < 4:
-        return 0.8, {"status": "insufficient-bins"}
+        return 0.8, {"status": "insufficient-bins", "pairBins": len(agg)}
 
     slope_pos = 0
     slope_total = 0
@@ -2486,7 +2566,7 @@ def confidence_monotonicity_factor(rows, bins=6):
             slope_pos += 1
 
     if slope_total <= 0:
-        return 0.75, {"status": "flat"}
+        return 0.75, {"status": "flat", "pairBins": len(agg)}
 
     ratio = slope_pos / slope_total
     factor = clamp(0.42 + 0.68 * ratio, 0.42, 1.0)
@@ -2494,6 +2574,7 @@ def confidence_monotonicity_factor(rows, bins=6):
         "status": "ok",
         "positiveStepRatio": round(ratio, 3),
         "bins": len(agg),
+        "pairCount": len(pairs),
     }
 
 
