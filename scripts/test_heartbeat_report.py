@@ -651,6 +651,32 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(f, 0.65)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_model_empirical_disagreement_damps_fit_influence(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 200,
+            "effectiveSamples": 150.0,
+            "observedRate": 0.55,
+            "r2": 0.75,
+            "lift": 0.16,
+            "recentLift": 0.12,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+        }
+        rows = []
+        for i in range(170):
+            rows.append({
+                "confidence": 67 if i >= 60 else 56,
+                "trigger_count": 0 if i >= 60 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("modelEmpiricalAgreementFactor", meta)
+        self.assertIn("modelEmpiricalAgreementMeta", meta)
+        self.assertLess(meta.get("modelEmpiricalAgreementFactor", 1.0), 1.0)
+        self.assertLessEqual(adjusted, 67)
 
 
 class RuntimeTuningTests(unittest.TestCase):
@@ -703,6 +729,21 @@ class RuntimeTuningTests(unittest.TestCase):
         for bucket, _, _ in b:
             counts[bucket] += 1
         self.assertLessEqual(counts["NDX"], 6)
+
+    def test_runtime_bucket_max_share_can_tighten_dominant_bucket(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 11,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -2, "NDX": 2, "R3K": 0},
+            "universeBucketMaxShare": 0.45,
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertLessEqual(counts["NDX"], 5)
+        self.assertEqual(sum(counts.values()), 11)
 
 
 class CalibrationRegimeTests(unittest.TestCase):
@@ -955,7 +996,33 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertIn("softBudgetUtilization", tuning)
         self.assertIn("maxBucketShareAvg", tuning)
+        self.assertIn("recommendedBucketMaxShare", tuning)
         self.assertLessEqual(tuning["softBudgetUtilization"], 0.82)
+
+    def test_runtime_tuning_tightens_bucket_share_when_dominance_runs_hot(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 5, "NDX": 2, "R3K": 1},
+                    "bucketHits": {"SPX": 4, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.47)
 
     def test_runtime_tuning_prefers_budget_matched_history(self):
         conn = hr.sqlite3.connect(":memory:")

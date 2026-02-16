@@ -417,6 +417,9 @@ def build_rotating_batch(state):
 
     # Keep normal-regime batches broad: avoid one bucket consuming most of the scan.
     max_share = UNIVERSE_BUCKET_MAX_SHARE_STRESSED if (timeout_streak >= 2 or budget_pressure >= 3) else UNIVERSE_BUCKET_MAX_SHARE_NORMAL
+    runtime_max_share = state.get("universeBucketMaxShare")
+    if isinstance(runtime_max_share, (int, float)):
+        max_share = min(max_share, clamp(float(runtime_max_share), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
     max_per_bucket = max(2, int(math.ceil(target_batch * max_share)))
     overflow_share = 0
     for b in bucket_names:
@@ -1066,7 +1069,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     )
     rows = [r[0] for r in cur.fetchall()]
     if not rows:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, "recommendedBucketMaxShare": UNIVERSE_BUCKET_MAX_SHARE_NORMAL}
 
     # Budget-aware tuning: prioritize runs from a similar scan-budget regime.
     # This prevents old strict-budget history from over-throttling after budget increases.
@@ -1134,7 +1137,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
 
     if run_count <= 0:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, "recommendedBucketMaxShare": UNIVERSE_BUCKET_MAX_SHARE_NORMAL}
 
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
@@ -1175,6 +1178,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # Lower soft-stop threshold during timeout-heavy periods to preserve broader rotation
     # while avoiding hard budget breaches.
     soft_budget_util = UNIVERSE_SOFT_BUDGET_UTILIZATION
+    recommended_bucket_max_share = UNIVERSE_BUCKET_MAX_SHARE_NORMAL
+    if max_bucket_share_avg >= 0.54:
+        recommended_bucket_max_share = 0.45
+    elif max_bucket_share_avg >= 0.50:
+        recommended_bucket_max_share = 0.47
+    elif max_bucket_share_avg >= 0.46:
+        recommended_bucket_max_share = 0.49
+    elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.80:
+        recommended_bucket_max_share = 0.52
     if timeout_rate >= 0.30:
         soft_budget_util = 0.76
     elif timeout_rate >= 0.18:
@@ -1265,6 +1277,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "processedRatio": round(processed_ratio, 3),
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
+        "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
         "recommendedBatchSize": recommended_batch_size,
         "minAttemptsPerBucket": min_attempts_per_bucket,
         "sampleRuns": run_count,
@@ -1619,6 +1632,30 @@ def confidence_outcome_balance_factor(rows, window=140):
     }
 
 
+def confidence_model_empirical_agreement_factor(model_q, empirical):
+    if not empirical:
+        return 0.9, {"status": "insufficient-empirical"}
+
+    anchor = empirical.get("conservativeQuality")
+    if anchor is None:
+        anchor = empirical.get("quality")
+    if anchor is None:
+        return 0.9, {"status": "missing-anchor"}
+
+    support = float(empirical.get("support") or 0.0)
+    delta = abs(float(model_q) - float(anchor))
+    support_factor = clamp(support / 22.0, 0.45, 1.0)
+    disagreement_factor = clamp(1.0 - (delta / 0.22), 0.45, 1.0)
+    factor = min(support_factor, disagreement_factor)
+    return factor, {
+        "status": "ok",
+        "modelQ": round(float(model_q), 3),
+        "empiricalAnchor": round(float(anchor), 3),
+        "delta": round(delta, 3),
+        "support": round(support, 1),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -1628,6 +1665,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     empirical = empirical_quality_details_from_rows(rows or [], raw_conf)
     empirical_q = empirical["quality"] if empirical else None
     empirical_q_cons = empirical.get("conservativeQuality") if empirical else None
+    model_q_before_blend = q
     if empirical_q is not None:
         # Blend model fit with nearby empirical hit-rate; use conservative estimate when support is thin.
         empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
@@ -1687,6 +1725,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
 
     outcome_balance_factor, outcome_balance_meta = confidence_outcome_balance_factor(rows or [])
     fit_factor *= outcome_balance_factor
+
+    model_empirical_agreement_factor, model_empirical_agreement_meta = confidence_model_empirical_agreement_factor(model_q_before_blend, empirical)
+    fit_factor *= model_empirical_agreement_factor
 
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
@@ -1794,6 +1835,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "tailReliabilityMeta": tail_reliability_meta,
         "outcomeBalanceFactor": round(outcome_balance_factor, 3),
         "outcomeBalanceMeta": outcome_balance_meta,
+        "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
+        "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
@@ -1914,7 +1957,7 @@ def main():
 
     # SQLite-backed confidence calibration + runtime tuning from recent history
     cal_meta = {"status": "db-unavailable"}
-    runtime_tuning = {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+    runtime_tuning = {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "recommendedBucketMaxShare": UNIVERSE_BUCKET_MAX_SHARE_NORMAL}
     try:
         conn = init_db()
         cal, cal_rows = load_confidence_calibration(conn)
@@ -1950,6 +1993,7 @@ def main():
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
     state["universeSoftBudgetUtilization"] = runtime_tuning.get("softBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)
     state["universeMinAttemptsPerBucket"] = int(clamp(runtime_tuning.get("minAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
+    state["universeBucketMaxShare"] = float(clamp(runtime_tuning.get("recommendedBucketMaxShare", UNIVERSE_BUCKET_MAX_SHARE_NORMAL), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
 
     rec_batch = runtime_tuning.get("recommendedBatchSize")
     if isinstance(rec_batch, (int, float)):
