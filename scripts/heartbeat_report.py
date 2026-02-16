@@ -1190,16 +1190,26 @@ def load_universe_runtime_tuning(conn, lookback=36):
     recent_timeout_rate = 0.0
     timeout_trend = 0.0
     timeout_trend_stressed = False
+    recent_processed_ratio = None
+    processed_ratio_trend = None
+    processed_trend_stressed = False
     if recent_window >= 6:
         recent_payloads = selected_payloads[:recent_window]
         recent_timeout_hits = 0
+        recent_processed_rows = []
         for payload in recent_payloads:
             scan = payload.get("universeScan", {})
             if scan.get("timedOut") or scan.get("budgetHit"):
                 recent_timeout_hits += 1
+            bs = scan.get("batchSize")
+            pr = scan.get("processed")
+            if isinstance(bs, (int, float)) and bs > 0 and isinstance(pr, (int, float)) and pr >= 0:
+                recent_processed_rows.append(float(pr) / float(bs))
         recent_timeout_rate = recent_timeout_hits / recent_window
         timeout_trend = recent_timeout_rate - timeout_rate
         timeout_trend_stressed = (recent_timeout_rate >= 0.28 and timeout_trend >= 0.08)
+        if recent_processed_rows:
+            recent_processed_ratio = statistics.fmean(recent_processed_rows)
 
     if timeout_rate >= 0.35:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
@@ -1224,6 +1234,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
     avg_processed = statistics.fmean(processed_counts) if processed_counts else 0.0
     avg_elapsed_ratio = statistics.fmean(elapsed_ratios) if elapsed_ratios else None
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
+    if isinstance(recent_processed_ratio, (int, float)):
+        processed_ratio_trend = recent_processed_ratio - processed_ratio
+        processed_trend_stressed = (recent_processed_ratio <= 0.62 and processed_ratio_trend <= -0.10)
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
     starvation_rates = {
         b: ((starvation_hits.get(b, 0) / run_count) if run_count > 0 else 0.0)
@@ -1300,6 +1313,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if timeout_trend_stressed:
         soft_budget_util = min(soft_budget_util, 0.80)
 
+    if processed_trend_stressed:
+        # If recent processed coverage thins out even before timeout spikes,
+        # stop earlier to preserve breadth and avoid hard-budget drift.
+        soft_budget_util = min(soft_budget_util, 0.82)
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+
     if avg_starvation_rate >= 0.28:
         soft_budget_util = min(soft_budget_util, 0.80)
     elif avg_starvation_rate >= 0.18:
@@ -1319,6 +1338,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # to preserve broad rotation without hitting hard budget edges.
     if soft_stop_rate >= 0.60 and processed_ratio < 0.68:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    if processed_trend_stressed:
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
 
     # If one bucket dominates attempts too often, keep batch modest to preserve interleaved breadth.
     if max_bucket_share_avg >= 0.54 and timeout_rate >= 0.16:
@@ -1403,6 +1425,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgProcessed": round(avg_processed, 2),
         "avgElapsedBudgetRatio": round(avg_elapsed_ratio, 3) if isinstance(avg_elapsed_ratio, (int, float)) else None,
         "processedRatio": round(processed_ratio, 3),
+        "recentProcessedRatio": round(recent_processed_ratio, 3) if isinstance(recent_processed_ratio, (int, float)) else None,
+        "processedRatioTrend": round(processed_ratio_trend, 3) if isinstance(processed_ratio_trend, (int, float)) else None,
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "avgStarvationRate": round(avg_starvation_rate, 3),
         "recentStarvationRate": round(recent_starvation_rate, 3) if isinstance(recent_starvation_rate, (int, float)) else None,
@@ -1750,6 +1774,30 @@ def confidence_window_agreement_factor(rows, raw_conf):
     }
 
 
+def confidence_recent_quality_factor(rows, raw_conf):
+    if len(rows) < 70:
+        return 0.88, {"status": "insufficient-history"}
+
+    short = empirical_quality_from_rows(rows, raw_conf, window=45)
+    long = empirical_quality_from_rows(rows, raw_conf, window=150)
+    if short is None or long is None:
+        return 0.88, {"status": "insufficient-support"}
+
+    delta = short - long
+    # If recent realized quality at this confidence degrades vs longer baseline,
+    # damp calibration influence to avoid stale overconfidence.
+    if delta >= 0:
+        factor = 1.0
+    else:
+        factor = clamp(1.0 + (delta / 0.20), 0.5, 1.0)
+    return factor, {
+        "status": "ok",
+        "recentQuality": round(short, 3),
+        "longQuality": round(long, 3),
+        "delta": round(delta, 3),
+    }
+
+
 def confidence_tail_reliability_factor(rows):
     if len(rows) < 80:
         return 0.85, {"status": "insufficient-history"}
@@ -1970,6 +2018,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     window_agreement_factor, window_agreement_meta = confidence_window_agreement_factor(rows or [], raw_conf)
     fit_factor *= window_agreement_factor
 
+    recent_quality_factor, recent_quality_meta = confidence_recent_quality_factor(rows or [], raw_conf)
+    fit_factor *= recent_quality_factor
+
     recent_support_factor, recent_support_meta = confidence_recent_support_factor(rows or [], raw_conf)
     fit_factor *= recent_support_factor
 
@@ -2014,6 +2065,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
+        or recent_quality_factor < 0.58
         or recent_support_factor < 0.58
         or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
@@ -2100,6 +2152,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "binCoverageMeta": bin_coverage_meta,
         "windowAgreementFactor": round(window_agreement_factor, 3),
         "windowAgreementMeta": window_agreement_meta,
+        "recentQualityFactor": round(recent_quality_factor, 3),
+        "recentQualityMeta": recent_quality_meta,
         "recentSupportFactor": round(recent_support_factor, 3),
         "recentSupportMeta": recent_support_meta,
         "brierTrendFactor": round(brier_trend_factor, 3),

@@ -878,6 +878,41 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("brierTrendFactor", 1.0), 0.8)
         self.assertLessEqual(adjusted, 68)
 
+    def test_recent_quality_factor_damps_when_local_window_degrades(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.06,
+            "samples": 190,
+            "effectiveSamples": 145.0,
+            "observedRate": 0.52,
+            "r2": 0.73,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+        }
+        rows = []
+        for i in range(110):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        for i in range(55):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 7 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("recentQualityFactor", meta)
+        self.assertIn("recentQualityMeta", meta)
+        self.assertLess(meta.get("recentQualityFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 67)
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -1498,6 +1533,51 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         conn.close()
 
         self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 8)
+
+    def test_runtime_tuning_trims_when_recent_processed_ratio_degrades(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Older stable throughput.
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Recent runs lose processed breadth before hard timeout pressure spikes.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "batchSize": 8,
+                    "attempted": 7,
+                    "processed": 4,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 1, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertIsNotNone(tuning.get("recentProcessedRatio"))
+        self.assertLess(tuning.get("processedRatioTrend", 0.0), -0.10)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 7)
 
 
 if __name__ == "__main__":
