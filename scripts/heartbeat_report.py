@@ -964,6 +964,53 @@ def empirical_quality_details_from_rows(rows, raw_conf, window=90):
     }
 
 
+def strict_empirical_quality_details(rows, raw_conf, window=170, band=5.0):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 55:
+        return None
+
+    recent = vals[-window:] if len(vals) > window else vals
+    weighted = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        dist = abs(conf_f - float(raw_conf))
+        if dist > (band + 3.0):
+            continue
+
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+
+        proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.20, 1.0)
+        recency = 0.992 ** (n - 1 - i)
+        w = proximity * recency
+        weighted.append((float(out), confidence_to_prob(conf_f), w))
+
+    w_sum = sum(w for _, _, w in weighted)
+    if w_sum < 7.0:
+        return None
+
+    observed = sum(o * w for o, _, w in weighted) / w_sum
+    expected = sum(e * w for _, e, w in weighted) / w_sum
+    gap = observed - expected
+    err = math.sqrt((observed * (1.0 - observed)) / max(1.0, w_sum))
+    conservative_observed = clamp(observed - min(0.14, 1.28 * err), 0.0, 1.0)
+
+    return {
+        "observed": observed,
+        "conservativeObserved": conservative_observed,
+        "expected": expected,
+        "gap": gap,
+        "stderr": err,
+        "support": w_sum,
+        "window": len(recent),
+    }
+
+
 def compute_calibration_from_rows(rows, min_samples=30):
     if len(rows) < max(3, min_samples):
         return None
@@ -1321,6 +1368,53 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recent_symbol_diversity_ratio = None
             symbol_diversity_trend = None
 
+    # Symbol concentration check: if a few names dominate sampled rows,
+    # tighten allocation before timeout pressure appears.
+    symbol_concentration = None
+    recent_symbol_concentration = None
+    symbol_concentration_trend = None
+    if selected_ts:
+        try:
+            ph_all = ",".join("?" for _ in selected_ts)
+            cur.execute(
+                f"""
+                SELECT ticker, COUNT(*)
+                FROM universe_signals
+                WHERE run_ts_utc IN ({ph_all})
+                  AND bucket LIKE 'sample:%'
+                GROUP BY ticker
+                """,
+                selected_ts,
+            )
+            all_counts = [int(r[1] or 0) for r in cur.fetchall() if r and r[1] is not None]
+            all_total = sum(all_counts)
+            if all_total > 0 and all_counts:
+                symbol_concentration = max(all_counts) / float(all_total)
+
+            recent_ts = selected_ts[: min(12, len(selected_ts))]
+            if recent_ts:
+                ph_recent = ",".join("?" for _ in recent_ts)
+                cur.execute(
+                    f"""
+                    SELECT ticker, COUNT(*)
+                    FROM universe_signals
+                    WHERE run_ts_utc IN ({ph_recent})
+                      AND bucket LIKE 'sample:%'
+                    GROUP BY ticker
+                    """,
+                    recent_ts,
+                )
+                recent_counts = [int(r[1] or 0) for r in cur.fetchall() if r and r[1] is not None]
+                recent_total = sum(recent_counts)
+                if recent_total > 0 and recent_counts:
+                    recent_symbol_concentration = max(recent_counts) / float(recent_total)
+                    if isinstance(symbol_concentration, (int, float)):
+                        symbol_concentration_trend = recent_symbol_concentration - symbol_concentration
+        except Exception:
+            symbol_concentration = None
+            recent_symbol_concentration = None
+            symbol_concentration_trend = None
+
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
 
@@ -1550,6 +1644,17 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
             soft_budget_util = min(soft_budget_util, 0.83)
 
+    if isinstance(recent_symbol_concentration, (int, float)):
+        # If recent rotation is overly concentrated in a few symbols, bias toward broader scans.
+        if recent_symbol_concentration >= 0.20 or (
+            isinstance(symbol_concentration_trend, (int, float)) and symbol_concentration_trend >= 0.05
+        ):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.43)
+            soft_budget_util = min(soft_budget_util, 0.79)
+        elif recent_symbol_concentration >= 0.16:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+            soft_budget_util = min(soft_budget_util, 0.82)
+
     if coverage_timeout_stress:
         # Combined timeout + breadth stress: shrink moderately and preserve rotation quality.
         ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
@@ -1623,6 +1728,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
             ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
         elif recent_symbol_diversity_ratio <= 0.78:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.3) if avg_attempted > 0 else target - 1))
+
+    if isinstance(recent_symbol_concentration, (int, float)):
+        if recent_symbol_concentration >= 0.20 or (
+            isinstance(symbol_concentration_trend, (int, float)) and symbol_concentration_trend >= 0.05
+        ):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.8) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        elif recent_symbol_concentration >= 0.16:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
 
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
     # before timeout rates spike so breadth can recover without hard budget failures.
@@ -1745,6 +1859,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgSymbolDiversityRatio": round(avg_symbol_diversity_ratio, 3) if isinstance(avg_symbol_diversity_ratio, (int, float)) else None,
         "recentSymbolDiversityRatio": round(recent_symbol_diversity_ratio, 3) if isinstance(recent_symbol_diversity_ratio, (int, float)) else None,
         "symbolDiversityTrend": round(symbol_diversity_trend, 3) if isinstance(symbol_diversity_trend, (int, float)) else None,
+        "symbolConcentration": round(symbol_concentration, 3) if isinstance(symbol_concentration, (int, float)) else None,
+        "recentSymbolConcentration": round(recent_symbol_concentration, 3) if isinstance(recent_symbol_concentration, (int, float)) else None,
+        "symbolConcentrationTrend": round(symbol_concentration_trend, 3) if isinstance(symbol_concentration_trend, (int, float)) else None,
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
@@ -2040,6 +2157,44 @@ def confidence_alert_precision_adjustment(rows, raw_conf, window=160):
         "localGap": round(local_gap, 3) if local_gap is not None else None,
         "blendedGap": round(blend_gap, 3),
     }
+
+
+def confidence_strict_empirical_penalty(rows, raw_conf):
+    # SQLite strict-outcome backstop: when nearby confidence bands have recently
+    # over-predicted strict follow-through, add a small penalty for signal quality.
+    if raw_conf < 62 or len(rows) < 70:
+        return 0, {"status": "insufficient-history"}
+
+    strict_emp = strict_empirical_quality_details(rows, raw_conf)
+    if not strict_emp:
+        return 0, {"status": "insufficient-support"}
+
+    gap = float(strict_emp.get("gap", 0.0))
+    support = float(strict_emp.get("support", 0.0))
+    conservative_obs = float(strict_emp.get("conservativeObserved", strict_emp.get("observed", 0.0)))
+    expected = float(strict_emp.get("expected", confidence_to_prob(raw_conf)))
+    conservative_gap = conservative_obs - expected
+
+    penalty = 0
+    if raw_conf >= 68 and conservative_gap <= -0.14:
+        penalty = -2
+    elif raw_conf >= 64 and conservative_gap <= -0.09:
+        penalty = -1
+
+    if support < 9.0:
+        penalty = int(clamp(penalty, -1, 0))
+
+    meta = {
+        "status": "ok",
+        "support": round(support, 2),
+        "gap": round(gap, 3),
+        "conservativeGap": round(conservative_gap, 3),
+        "observed": round(strict_emp.get("observed", 0.0), 3),
+        "conservativeObserved": round(conservative_obs, 3),
+        "expected": round(expected, 3),
+        "stderr": round(strict_emp.get("stderr", 0.0), 4),
+    }
+    return penalty, meta
 
 
 def confidence_distribution_stats(rows):
@@ -2782,6 +2937,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    strict_emp_penalty, strict_emp_meta = confidence_strict_empirical_penalty(rows or [], raw_conf)
+    if isinstance(strict_emp_penalty, int) and strict_emp_penalty < 0:
+        # Nearby strict empirical underperformance in SQLite history should directly damp confidence.
+        adj = int(clamp(adj + strict_emp_penalty, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -2805,6 +2967,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "alertPrecisionMeta": alert_precision_meta,
         "highBucketPrecisionAdjustment": high_bucket_adj,
         "highBucketPrecisionMeta": high_bucket_meta,
+        "strictEmpiricalPenalty": strict_emp_penalty,
+        "strictEmpiricalMeta": strict_emp_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),

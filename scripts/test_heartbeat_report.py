@@ -1036,6 +1036,34 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(factor, 0.85)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_strict_empirical_penalty_damps_when_nearby_strict_history_underperforms(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.51,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(170):
+            rows.append({
+                "confidence": 68 if i >= 70 else 56,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 70 else 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("strictEmpiricalPenalty", meta)
+        self.assertIn("strictEmpiricalMeta", meta)
+        self.assertLessEqual(meta.get("strictEmpiricalPenalty", 0), -1)
+        self.assertLessEqual(adjusted, 68)
+
     def test_strict_quality_factor_damps_fit_when_strict_outcomes_underperform(self):
         cal = {
             "slope": 0.10,
@@ -2072,6 +2100,65 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertTrue(tuning.get("symbolRotationSoftStress"))
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
+
+    def test_runtime_tuning_tracks_symbol_concentration_and_tightens_when_recently_concentrated(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Older runs are broad enough that single-name concentration stays low.
+        for i in range(10):
+            ts = f"2026-02-16T09:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for t in ("JPM", "XOM", "AAPL", "MSFT", "URI", "PWR", "NVDA", "WMT"):
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:SPX"),
+                )
+
+        # Recent runs heavily repeat one ticker.
+        for i in range(8):
+            ts = f"2026-02-16T13:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "batchSize": 10,
+                    "attempted": 9,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 4, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for t in ("JPM", "JPM", "JPM", "AAPL", "MSFT", "URI"):
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:SPX"),
+                )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=28)
+        conn.close()
+
+        self.assertIn("recentSymbolConcentration", tuning)
+        self.assertIsNotNone(tuning.get("recentSymbolConcentration"))
+        self.assertGreaterEqual(tuning.get("recentSymbolConcentration", 0.0), 0.18)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
 
 
 if __name__ == "__main__":
