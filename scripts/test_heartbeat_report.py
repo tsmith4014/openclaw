@@ -299,6 +299,25 @@ class RotatingBatchTests(unittest.TestCase):
         finally:
             hr.parse_quote = original_parse_quote
 
+    def test_runtime_bucket_share_guardrail_caps_bucket_attempts(self):
+        original_parse_quote = hr.parse_quote
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+            }
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 11,
+                "universeBucketCursor": 0,
+                "universeBucketMaxShare": 0.45,
+                "universeLastAlloc": {"SPX": 6, "NDX": 3, "R3K": 2},
+                "universeSoftBudgetUtilization": 0.7,
+            }
+            _, _, _, meta = hr.analyze_universe_batch(state)
+            self.assertLessEqual(meta["bucketCap"]["SPX"], 5)
+        finally:
+            hr.parse_quote = original_parse_quote
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
@@ -677,6 +696,42 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIn("modelEmpiricalAgreementMeta", meta)
         self.assertLess(meta.get("modelEmpiricalAgreementFactor", 1.0), 1.0)
         self.assertLessEqual(adjusted, 67)
+
+    def test_recent_support_factor_damps_sparse_high_confidence_history(self):
+        cal = {
+            "slope": 0.12,
+            "intercept": 0.02,
+            "samples": 170,
+            "effectiveSamples": 135.0,
+            "observedRate": 0.53,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+        }
+        rows = []
+        # Many mid-confidence points, but very sparse >=65 support.
+        for i in range(140):
+            rows.append({
+                "confidence": 56 + (i % 5),
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        for i in range(6):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("recentSupportFactor", meta)
+        self.assertIn("recentSupportMeta", meta)
+        self.assertLess(meta.get("recentSupportFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 68)
 
 
 class RuntimeTuningTests(unittest.TestCase):

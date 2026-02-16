@@ -528,6 +528,13 @@ def analyze_universe_batch(state):
         for b in UNIVERSE_BUCKETS.keys()
     }
 
+    # Keep runtime caps aligned with current batch share guardrails so one bucket
+    # cannot consume excessive attempts when pressure builds.
+    runtime_max_share = state.get("universeBucketMaxShare")
+    if isinstance(runtime_max_share, (int, float)):
+        share_cap = max(2, int(math.ceil(len(batch) * clamp(float(runtime_max_share), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))))
+        bucket_caps = {b: min(v, share_cap) for b, v in bucket_caps.items()}
+
     pressure = int(state.get("universeBudgetPressure", 0))
     timeout_streak = int(state.get("universeTimeoutStreak", 0))
     stable_runs = int(state.get("universeStableRuns", 0))
@@ -1519,6 +1526,36 @@ def confidence_bin_coverage_factor(rows, bin_w=5.0):
     }
 
 
+def confidence_recent_support_factor(rows, raw_conf, window=90, band=6.0):
+    if len(rows) < 30:
+        return 0.8, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    vals = [float(r.get("confidence")) for r in recent if r.get("confidence") is not None]
+    if len(vals) < 20:
+        return 0.8, {"status": "insufficient-support", "n": len(vals)}
+
+    local_n = sum(1 for v in vals if abs(v - float(raw_conf)) <= band)
+    local_factor = clamp(local_n / 18.0, 0.55, 1.0)
+
+    tail_factor = 1.0
+    if raw_conf >= 65:
+        hi_n = sum(1 for v in vals if v >= 65.0)
+        tail_factor = clamp(hi_n / 14.0, 0.5, 1.0)
+    elif raw_conf <= 55:
+        lo_n = sum(1 for v in vals if v <= 55.0)
+        tail_factor = clamp(lo_n / 14.0, 0.5, 1.0)
+
+    factor = min(local_factor, tail_factor)
+    return factor, {
+        "status": "ok",
+        "window": len(vals),
+        "localSupport": local_n,
+        "band": band,
+        "tailFactor": round(tail_factor, 3),
+    }
+
+
 def confidence_window_agreement_factor(rows, raw_conf):
     if len(rows) < 80:
         return 0.85, {"status": "insufficient-history"}
@@ -1720,6 +1757,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     window_agreement_factor, window_agreement_meta = confidence_window_agreement_factor(rows or [], raw_conf)
     fit_factor *= window_agreement_factor
 
+    recent_support_factor, recent_support_meta = confidence_recent_support_factor(rows or [], raw_conf)
+    fit_factor *= recent_support_factor
+
     tail_reliability_factor, tail_reliability_meta = confidence_tail_reliability_factor(rows or [])
     fit_factor *= tail_reliability_factor
 
@@ -1749,6 +1789,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (dist and (dist["span"] < 10.0 or min(dist["hiCount"], dist["loCount"]) < 4))
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
+        or recent_support_factor < 0.58
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
     ):
@@ -1831,6 +1872,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "binCoverageMeta": bin_coverage_meta,
         "windowAgreementFactor": round(window_agreement_factor, 3),
         "windowAgreementMeta": window_agreement_meta,
+        "recentSupportFactor": round(recent_support_factor, 3),
+        "recentSupportMeta": recent_support_meta,
         "tailReliabilityFactor": round(tail_reliability_factor, 3),
         "tailReliabilityMeta": tail_reliability_meta,
         "outcomeBalanceFactor": round(outcome_balance_factor, 3),
