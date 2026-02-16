@@ -778,6 +778,33 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("empiricalSupportFactor", 1.0), 0.8)
         self.assertLessEqual(adjusted, 68)
 
+    def test_prior_shrink_weight_engages_for_narrow_confidence_history(self):
+        cal = {
+            "slope": 0.14,
+            "intercept": 0.01,
+            "samples": 120,
+            "effectiveSamples": 95.0,
+            "observedRate": 0.44,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(110):
+            rows.append({
+                "confidence": 59 + (i % 2),
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(60, cal, rows)
+        self.assertIn("priorShrinkWeight", meta)
+        self.assertGreater(meta.get("priorShrinkWeight", 0.0), 0.20)
+        self.assertLessEqual(adjusted, 60)
+
     def test_recent_support_factor_damps_sparse_high_confidence_history(self):
         cal = {
             "slope": 0.12,
@@ -1289,6 +1316,51 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertGreaterEqual(tuning.get("budgetMatchedRuns", 0), 10)
         self.assertLessEqual(tuning.get("timeoutRate", 1.0), 0.20)
+
+    def test_runtime_tuning_trend_stress_tightens_recent_timeout_control(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Insert older stable runs first.
+        for _ in range(14):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "batchSize": 8,
+                    "attempted": 7,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Most recent runs degraded into timeout pressure.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": 3.6,
+                    "batchSize": 8,
+                    "attempted": 6,
+                    "processed": 4,
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                    "timedOut": True,
+                    "budgetHit": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("recentTimeoutRate", 0.0), 0.70)
+        self.assertGreater(tuning.get("timeoutTrend", 0.0), 0.08)
+        self.assertLessEqual(tuning.get("softBudgetUtilization", 1.0), 0.80)
 
     def test_runtime_tuning_raises_min_attempts_when_stable(self):
         conn = hr.sqlite3.connect(":memory:")

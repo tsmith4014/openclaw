@@ -1174,6 +1174,23 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
+
+    # React faster when timeout pressure rises in the most recent slice of history.
+    recent_window = min(10, run_count)
+    recent_timeout_rate = 0.0
+    timeout_trend = 0.0
+    timeout_trend_stressed = False
+    if recent_window >= 6:
+        recent_payloads = selected_payloads[:recent_window]
+        recent_timeout_hits = 0
+        for payload in recent_payloads:
+            scan = payload.get("universeScan", {})
+            if scan.get("timedOut") or scan.get("budgetHit"):
+                recent_timeout_hits += 1
+        recent_timeout_rate = recent_timeout_hits / recent_window
+        timeout_trend = recent_timeout_rate - timeout_rate
+        timeout_trend_stressed = (recent_timeout_rate >= 0.28 and timeout_trend >= 0.08)
+
     if timeout_rate >= 0.35:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
     elif timeout_rate >= 0.20:
@@ -1187,6 +1204,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
         deepen_cap = max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
     else:
         deepen_cap = UNIVERSE_DAILY_DEEPEN_LIMIT
+
+    if timeout_trend_stressed:
+        ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        deepen_cap = max(1, deepen_cap - 1)
 
     avg_batch = statistics.fmean(batch_sizes) if batch_sizes else 0.0
     avg_attempted = statistics.fmean(attempted_counts) if attempted_counts else 0.0
@@ -1240,6 +1261,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
     elif timeout_rate <= 0.08 and broad_coverage_rate >= 0.70:
         soft_budget_util = 0.90
 
+    if timeout_trend_stressed:
+        soft_budget_util = min(soft_budget_util, 0.80)
+
     if avg_starvation_rate >= 0.28:
         soft_budget_util = min(soft_budget_util, 0.80)
     elif avg_starvation_rate >= 0.18:
@@ -1267,6 +1291,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # Even without hard timeouts, repeated bucket starvation means breadth is not landing in time.
     if avg_starvation_rate >= 0.25:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    if timeout_trend_stressed:
+        # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
+        trend_safe = max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1)
+        target = min(target, trend_safe)
 
     # Elapsed-budget ratio is a direct timeout precursor; trim before hard timeouts rise.
     if isinstance(avg_elapsed_ratio, (int, float)):
@@ -1324,6 +1353,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "coverageHealth": coverage_health,
         "softBudgetUtilization": round(clamp(soft_budget_util, UNIVERSE_SOFT_BUDGET_UTILIZATION_MIN, UNIVERSE_SOFT_BUDGET_UTILIZATION_MAX), 3),
         "timeoutRate": round(timeout_rate, 3),
+        "recentTimeoutRate": round(recent_timeout_rate, 3) if recent_window >= 6 else None,
+        "timeoutTrend": round(timeout_trend, 3) if recent_window >= 6 else None,
         "softBudgetStopRate": round(soft_stop_rate, 3),
         "avgBatchSize": round(avg_batch, 2),
         "avgAttempted": round(avg_attempted, 2),
@@ -1790,6 +1821,25 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         empirical_anchor = empirical_q_cons if empirical_q_cons is not None else empirical_q
         q = (q * (1.0 - empirical_weight)) + (empirical_anchor * empirical_weight)
 
+    # Additional shrink toward long-run observed outcome rate when support is narrow.
+    # This stabilizes confidence mapping in sparse/tail-light SQLite histories.
+    prior_rate = clamp(float(cal.get("observedRate", 0.5)), 0.10, 0.90)
+    prior_weight = 0.0
+    if rows:
+        dist_tmp = confidence_distribution_stats(rows)
+        if dist_tmp:
+            span = float(dist_tmp.get("span", 0.0))
+            tail = min(float(dist_tmp.get("hiCount", 0.0)), float(dist_tmp.get("loCount", 0.0)))
+            span_gate = clamp((12.0 - span) / 12.0, 0.0, 0.45)
+            tail_gate = clamp((8.0 - tail) / 8.0, 0.0, 0.45)
+            prior_weight = max(prior_weight, span_gate, tail_gate)
+    eff_tmp = float(cal.get("effectiveSamples", cal.get("samples", 0)) or 0.0)
+    if eff_tmp < 55:
+        prior_weight = max(prior_weight, clamp((55.0 - eff_tmp) / 80.0, 0.0, 0.35))
+
+    if prior_weight > 0:
+        q = (q * (1.0 - prior_weight)) + (prior_rate * prior_weight)
+
     # Conservative mapping: calibration nudges confidence, never dominates.
     target = round(42 + q * 42)  # 46..81 typical
     base_adj = target - raw_conf
@@ -1943,6 +1993,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "empiricalConservativeQuality": round(empirical_q_cons, 3) if empirical_q_cons is not None else None,
         "empiricalSupport": empirical.get("support") if empirical else None,
         "empiricalStderr": empirical.get("stderr") if empirical else None,
+        "priorShrinkWeight": round(prior_weight, 3),
         "regimeAdjustment": regime_adj,
         "regimeMeta": regime_meta,
         "overconfidencePenalty": overconf_penalty,
