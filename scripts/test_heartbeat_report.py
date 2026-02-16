@@ -769,6 +769,42 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(f, 0.65)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_recent_bucket_alignment_factor_damps_overconfident_local_history(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.06,
+            "samples": 180,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.13,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(140):
+            rows.append({
+                "confidence": 56 + (i % 5),
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Local high-confidence pocket underperforms expectation.
+        for i in range(40):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if i % 9 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("recentBucketAlignmentFactor", meta)
+        self.assertIn("recentBucketAlignmentMeta", meta)
+        self.assertLess(meta.get("recentBucketAlignmentFactor", 1.0), 0.9)
+        self.assertLessEqual(adjusted, 68)
+
     def test_model_empirical_disagreement_damps_fit_influence(self):
         cal = {
             "slope": 0.09,
@@ -1048,6 +1084,51 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(counts["NDX"], 2)
         self.assertGreaterEqual(counts["R3K"], 2)
 
+
+    def test_runtime_tuning_tracks_breadth_ratio_and_trend(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Older runs touch all buckets.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Most recent runs (inserted last, read first) are breadth-thin.
+        for _ in range(6):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 6,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 6, "NDX": 0, "R3K": 0},
+                    "bucketHits": {"SPX": 4, "NDX": 0, "R3K": 0},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertIn("avgBreadthRatio", tuning)
+        self.assertIn("recentBreadthRatio", tuning)
+        self.assertIn("breadthTrend", tuning)
+        self.assertLess(tuning.get("recentBreadthRatio", 1.0), 0.8)
+        self.assertLess(tuning.get("breadthTrend", 0.0), 0.0)
 
 class CalibrationRegimeTests(unittest.TestCase):
     def test_regime_adjustment_dampens_when_recent_rate_falls(self):

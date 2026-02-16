@@ -1264,10 +1264,25 @@ def load_universe_runtime_tuning(conn, lookback=36):
     }
     avg_starvation_rate = statistics.fmean(starvation_rates.values()) if starvation_rates else 0.0
 
+    breadth_ratios = []
+    for payload in selected_payloads:
+        try:
+            scan = payload.get("universeScan", {})
+            ba = scan.get("bucketAttempts", {}) or {}
+            if not ba:
+                continue
+            active = sum(1 for b in UNIVERSE_BUCKETS.keys() if float(ba.get(b, 0) or 0) > 0)
+            breadth_ratios.append(active / max(1, len(UNIVERSE_BUCKETS)))
+        except Exception:
+            continue
+    avg_breadth_ratio = statistics.fmean(breadth_ratios) if breadth_ratios else 0.0
+
     # Recent starvation trend: if breadth dropped in the most recent slice,
     # pre-emptively trim batch/share before hard timeout pressure appears.
     recent_starvation_rate = None
     starvation_trend = None
+    recent_breadth_ratio = None
+    breadth_trend = None
     if recent_window >= 6:
         recent_payloads = selected_payloads[:recent_window]
         recent_starv_sum = 0.0
@@ -1283,6 +1298,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
         if recent_starv_n > 0:
             recent_starvation_rate = recent_starv_sum / recent_starv_n
             starvation_trend = recent_starvation_rate - avg_starvation_rate
+        if breadth_ratios:
+            recent_breadth = breadth_ratios[:recent_window]
+            recent_breadth_ratio = statistics.fmean(recent_breadth) if recent_breadth else None
+            if isinstance(recent_breadth_ratio, (int, float)):
+                breadth_trend = recent_breadth_ratio - avg_breadth_ratio
 
     bucket_shares = []
     for payload in selected_payloads:
@@ -1339,6 +1359,17 @@ def load_universe_runtime_tuning(conn, lookback=36):
         soft_budget_util = min(soft_budget_util, 0.82)
         recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
 
+    if isinstance(recent_breadth_ratio, (int, float)):
+        # If recent runs are touching fewer buckets, tighten share and stop earlier
+        # before hard timeout rates spike.
+        if recent_breadth_ratio <= 0.72 or (isinstance(breadth_trend, (int, float)) and breadth_trend <= -0.12):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.80)
+        elif recent_breadth_ratio <= 0.80:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+            soft_budget_util = min(soft_budget_util, 0.83)
+
+
     if avg_starvation_rate >= 0.28:
         soft_budget_util = min(soft_budget_util, 0.80)
     elif avg_starvation_rate >= 0.18:
@@ -1375,6 +1406,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
         elif recent_starvation_rate >= 0.22:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    if isinstance(recent_breadth_ratio, (int, float)):
+        if recent_breadth_ratio <= 0.72 or (isinstance(breadth_trend, (int, float)) and breadth_trend <= -0.12):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.8) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+            deepen_cap = max(1, min(deepen_cap, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+        elif recent_breadth_ratio <= 0.80:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
+
 
     if timeout_trend_stressed:
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
@@ -1451,6 +1491,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgStarvationRate": round(avg_starvation_rate, 3),
         "recentStarvationRate": round(recent_starvation_rate, 3) if isinstance(recent_starvation_rate, (int, float)) else None,
         "starvationTrend": round(starvation_trend, 3) if isinstance(starvation_trend, (int, float)) else None,
+        "avgBreadthRatio": round(avg_breadth_ratio, 3),
+        "recentBreadthRatio": round(recent_breadth_ratio, 3) if isinstance(recent_breadth_ratio, (int, float)) else None,
+        "breadthTrend": round(breadth_trend, 3) if isinstance(breadth_trend, (int, float)) else None,
         "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
@@ -1955,6 +1998,64 @@ def confidence_model_empirical_agreement_factor(model_q, empirical):
     }
 
 
+def confidence_recent_bucket_alignment_factor(rows, raw_conf, window=120, band=5.0):
+    if len(rows) < 45:
+        return 0.9, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    vals = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        dist = abs(conf_f - float(raw_conf))
+        if dist > (band + 2.5):
+            continue
+
+        out = calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+
+        proximity = clamp(1.0 - (dist / max(1e-9, (band + 2.5))), 0.20, 1.0)
+        recency = 0.994 ** (n - 1 - i)
+        w = proximity * recency
+        vals.append((float(out), confidence_to_prob(conf_f), w))
+
+    w_sum = sum(w for _, _, w in vals)
+    if w_sum < 7.5:
+        return 0.9, {"status": "insufficient-support", "weightedSupport": round(w_sum, 2)}
+
+    obs = sum(o * w for o, _, w in vals) / w_sum
+    exp = sum(e * w for _, e, w in vals) / w_sum
+    gap = obs - exp
+
+    # Positive gap means mapping is underconfident; negative means overconfident.
+    # Keep this conservative: primarily damp aggressive calibration when recent local history disagrees.
+    if gap <= -0.16:
+        factor = 0.52
+    elif gap <= -0.10:
+        factor = 0.66
+    elif gap <= -0.06:
+        factor = 0.78
+    elif gap >= 0.14:
+        factor = 0.92
+    else:
+        factor = 1.0
+
+    support_factor = clamp(w_sum / 20.0, 0.55, 1.0)
+    factor = min(factor, support_factor) if factor < 1.0 else factor
+    return factor, {
+        "status": "ok",
+        "weightedSupport": round(w_sum, 2),
+        "observed": round(obs, 3),
+        "expected": round(exp, 3),
+        "gap": round(gap, 3),
+        "window": len(recent),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -2056,6 +2157,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     model_empirical_agreement_factor, model_empirical_agreement_meta = confidence_model_empirical_agreement_factor(model_q_before_blend, empirical)
     fit_factor *= model_empirical_agreement_factor
 
+    recent_bucket_alignment_factor, recent_bucket_alignment_meta = confidence_recent_bucket_alignment_factor(rows or [], raw_conf)
+    fit_factor *= recent_bucket_alignment_factor
+
     empirical_support_factor = 0.88
     if empirical:
         support = float(empirical.get("support") or 0.0)
@@ -2091,6 +2195,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
         or empirical_support_factor < 0.52
+        or recent_bucket_alignment_factor < 0.56
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -2184,6 +2289,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "outcomeBalanceMeta": outcome_balance_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
         "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
+        "recentBucketAlignmentFactor": round(recent_bucket_alignment_factor, 3),
+        "recentBucketAlignmentMeta": recent_bucket_alignment_meta,
         "empiricalSupportFactor": round(empirical_support_factor, 3),
         "effectiveSamples": eff_samples,
         "brier": brier,
