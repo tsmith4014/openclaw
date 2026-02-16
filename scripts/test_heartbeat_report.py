@@ -753,6 +753,87 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertIn("softBudgetUtilization", tuning)
         self.assertLessEqual(tuning["softBudgetUtilization"], 0.82)
 
+    def test_runtime_tuning_prefers_budget_matched_history(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        original_budget = hr.UNIVERSE_SCAN_TIME_BUDGET_SEC
+        try:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = 3.6
+            # Old tight-budget regime with repeated timeouts.
+            for _ in range(12):
+                payload = {
+                    "universeScan": {
+                        "scanBudgetSec": 2.4,
+                        "batchSize": 8,
+                        "attempted": 5,
+                        "processed": 3,
+                        "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 1},
+                        "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                        "timedOut": True,
+                        "budgetHit": True,
+                    }
+                }
+                cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+            # New matched-budget regime with stable runs.
+            for _ in range(12):
+                payload = {
+                    "universeScan": {
+                        "scanBudgetSec": 3.6,
+                        "batchSize": 7,
+                        "attempted": 6,
+                        "processed": 6,
+                        "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                        "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                        "timedOut": False,
+                        "budgetHit": False,
+                    }
+                }
+                cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+            conn.commit()
+
+            tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        finally:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = original_budget
+            conn.close()
+
+        self.assertGreaterEqual(tuning.get("budgetMatchedRuns", 0), 10)
+        self.assertLessEqual(tuning.get("timeoutRate", 1.0), 0.20)
+
+    def test_runtime_tuning_recovers_batch_and_deepen_after_budget_upgrade(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        original_budget = hr.UNIVERSE_SCAN_TIME_BUDGET_SEC
+        try:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = 3.6
+            for _ in range(14):
+                payload = {
+                    "universeScan": {
+                        "scanBudgetSec": 3.6,
+                        "batchSize": 7,
+                        "attempted": 6,
+                        "processed": 4,
+                        "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                        "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                        "timedOut": False,
+                        "budgetHit": False,
+                    }
+                }
+                cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+            conn.commit()
+
+            tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
+        finally:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = original_budget
+            conn.close()
+
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
+        self.assertGreaterEqual(tuning.get("deepenCap", 0), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

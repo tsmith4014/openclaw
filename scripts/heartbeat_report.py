@@ -537,6 +537,7 @@ def analyze_universe_batch(state):
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
             "budgetPressure": state.get("universeBudgetPressure", 0),
             "softBudgetUtilization": round(soft_budget_util, 3),
+            "scanBudgetSec": round(UNIVERSE_SCAN_TIME_BUDGET_SEC, 3),
             "bucketFailStreak": state.get("universeBucketFailStreak", {}),
         }
         return [], [], meta
@@ -648,6 +649,7 @@ def analyze_universe_batch(state):
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
         "budgetPressure": state.get("universeBudgetPressure", 0),
         "softBudgetUtilization": round(soft_budget_util, 3),
+        "scanBudgetSec": round(UNIVERSE_SCAN_TIME_BUDGET_SEC, 3),
         "bucketFailStreak": state.get("universeBucketFailStreak", {}),
     }
     return leaders[:3], laggards[:3], meta
@@ -993,6 +995,24 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if not rows:
         return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
 
+    # Budget-aware tuning: prioritize runs from a similar scan-budget regime.
+    # This prevents old strict-budget history from over-throttling after budget increases.
+    current_budget = float(UNIVERSE_SCAN_TIME_BUDGET_SEC)
+    parsed = []
+    for raw in rows:
+        try:
+            payload = json.loads(raw)
+            scan = payload.get("universeScan", {})
+            row_budget = scan.get("scanBudgetSec")
+            if not isinstance(row_budget, (int, float)):
+                row_budget = current_budget
+            parsed.append((payload, float(row_budget)))
+        except Exception:
+            continue
+
+    budget_matched = [p for (p, b) in parsed if abs(b - current_budget) / max(1e-9, current_budget) <= 0.20]
+    selected_payloads = budget_matched if len(budget_matched) >= 10 else [p for (p, _) in parsed]
+
     timeout_hits = 0
     soft_stop_hits = 0
     batch_sizes = []
@@ -1002,9 +1022,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     attempts = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     hits = {k: 0.0 for k in UNIVERSE_BUCKETS.keys()}
     run_count = 0
-    for raw in rows:
+    for payload in selected_payloads:
         try:
-            payload = json.loads(raw)
             scan = payload.get("universeScan", {})
             bucket_attempts = scan.get("bucketAttempts", {})
             bucket_hits = scan.get("bucketHits", {})
@@ -1083,6 +1102,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
 
+    # After budget increases (e.g. 3.6s+), allow moderate throughput recovery
+    # when matched-budget history shows broad and reliable coverage.
+    if current_budget >= 3.6 and broad_coverage_rate >= 0.80 and avg_attempted >= 5.5 and processed_ratio >= 0.55:
+        recommended_batch_size = max(recommended_batch_size, min(ceiling, 7))
+        deepen_cap = max(deepen_cap, 3)
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -1126,6 +1151,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "recommendedBatchSize": recommended_batch_size,
         "sampleRuns": run_count,
+        "budgetMatchedRuns": len(budget_matched),
+        "scanBudgetSec": round(current_budget, 3),
     }
 
 
