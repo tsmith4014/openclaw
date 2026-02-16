@@ -228,6 +228,59 @@ class RotatingBatchTests(unittest.TestCase):
             hr.time.monotonic = original_monotonic
             hr.build_rotating_batch = original_build_rotating_batch
 
+    def test_soft_stop_uses_active_batch_buckets_only(self):
+        original_parse_quote = hr.parse_quote
+        original_monotonic = hr.time.monotonic
+        original_build_rotating_batch = hr.build_rotating_batch
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.4, "volume": 1000.0
+            }
+            hr.build_rotating_batch = lambda state: [("SPX", "JPM", "jpm.us"), ("SPX", "XOM", "xom.us")]
+            ticks = {"n": 0}
+            def fake_monotonic():
+                ticks["n"] += 1
+                return float(ticks["n"])
+            hr.time.monotonic = fake_monotonic
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 6,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeSoftBudgetUtilization": 0.40,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertTrue(meta.get("softBudgetStop"))
+            self.assertEqual(meta.get("requiredBuckets"), ["SPX"])
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.time.monotonic = original_monotonic
+            hr.build_rotating_batch = original_build_rotating_batch
+
+    def test_stressed_low_reliability_bucket_cap_is_tighter(self):
+        original_parse_quote = hr.parse_quote
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+            }
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 12,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 3,
+                "universeTimeoutStreak": 2,
+                "universeBucketReliability": {"SPX": 0.08, "NDX": 0.6, "R3K": 0.6},
+                "universeLastAlloc": {"SPX": 6, "NDX": 3, "R3K": 3},
+                "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeStableRuns": 0,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertLessEqual(meta["bucketCap"]["SPX"], 2)
+        finally:
+            hr.parse_quote = original_parse_quote
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
@@ -674,6 +727,19 @@ class CalibrationRegimeTests(unittest.TestCase):
         self.assertIn("overconfidencePenalty", meta)
         self.assertIn("overconfidenceMeta", meta)
         self.assertLessEqual(adjusted, 69)
+
+    def test_local_residual_adjustment_penalizes_local_overprediction(self):
+        rows = []
+        for i in range(120):
+            rows.append({
+                "confidence": 66 if i >= 40 else 56,
+                "trigger_count": 0 if i >= 40 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        adj, meta = hr.confidence_local_residual_adjustment(rows, raw_conf=66)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
 
 
 class RuntimeTuningHistoryTests(unittest.TestCase):

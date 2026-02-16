@@ -515,14 +515,25 @@ def analyze_universe_batch(state):
     elif pressure >= 1:
         bucket_caps = {b: min(v, UNIVERSE_BUCKET_CAP_NORMAL) for b, v in bucket_caps.items()}
 
+    reliability_map = state.get("universeBucketReliability", {}) or {}
+    if pressure >= 2 or timeout_streak >= 2:
+        # Under timeout stress, cap chronic low-reliability buckets more aggressively
+        # so broad rotation can continue without over-spending budget on repeated misses.
+        for b, rel in reliability_map.items():
+            if float(rel or 0.0) < 0.12:
+                bucket_caps[b] = min(bucket_caps.get(b, UNIVERSE_BUCKET_CAP_STRESSED), 2)
+
+    required_buckets = {b for (b, _, _) in batch}
+
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
         elapsed_now = time.monotonic() - start
         if elapsed_now >= UNIVERSE_SCAN_TIME_BUDGET_SEC:
             timed_out = True
             break
 
-        # Soft-stop before hard timeout once every bucket has at least one look.
-        bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= 1 for b in UNIVERSE_BUCKETS.keys())
+        # Soft-stop before hard timeout once each active bucket has at least one look.
+        # Use active-batch buckets rather than full universe so stress pre-caps don't block stops.
+        bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= 1 for b in required_buckets)
         if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
@@ -567,6 +578,7 @@ def analyze_universe_batch(state):
             "bucketAttempts": bucket_attempts,
             "bucketHits": bucket_hits,
             "bucketCap": bucket_caps,
+            "requiredBuckets": sorted(required_buckets),
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
             "budgetPressure": state.get("universeBudgetPressure", 0),
             "softBudgetUtilization": round(soft_budget_util, 3),
@@ -679,6 +691,7 @@ def analyze_universe_batch(state):
         "bucketAttempts": bucket_attempts,
         "bucketHits": bucket_hits,
         "bucketCap": bucket_caps,
+        "requiredBuckets": sorted(required_buckets),
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
         "budgetPressure": state.get("universeBudgetPressure", 0),
         "softBudgetUtilization": round(soft_budget_util, 3),
@@ -1302,6 +1315,60 @@ def confidence_overconfidence_penalty(rows, raw_conf):
     }
 
 
+def confidence_local_residual_adjustment(rows, raw_conf, window=160, band=4.0):
+    if len(rows) < 60:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    weighted = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        dist = abs(float(conf) - float(raw_conf))
+        if dist > (band + 3.0):
+            continue
+
+        outcome = calibration_outcome_horizon(recent, i)
+        if outcome is None:
+            continue
+
+        proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.15, 1.0)
+        recency = 0.992 ** (n - 1 - i)
+        w = proximity * recency
+        expected = confidence_to_prob(float(conf))
+        weighted.append((outcome - expected, w))
+
+    w_sum = sum(w for _, w in weighted)
+    if w_sum < 8.0:
+        return 0, {"status": "insufficient-support", "weightedSupport": round(w_sum, 3)}
+
+    resid = sum(x * w for x, w in weighted) / w_sum
+    variance = sum(w * ((x - resid) ** 2) for x, w in weighted) / max(1e-9, w_sum)
+    stderr = math.sqrt(max(0.0, variance) / max(6.0, w_sum))
+
+    adj = 0
+    if resid <= -0.12 and raw_conf >= 66:
+        adj = -2
+    elif resid <= -0.07 and raw_conf >= 60:
+        adj = -1
+    elif resid >= 0.14 and raw_conf <= 54:
+        adj = 1
+
+    if stderr > 0.08:
+        adj = int(clamp(adj, -1, 1))
+
+    return int(adj), {
+        "status": "ok",
+        "residual": round(resid, 3),
+        "stderr": round(stderr, 4),
+        "weightedSupport": round(w_sum, 2),
+        "band": band,
+        "window": len(recent),
+    }
+
+
 def confidence_distribution_stats(rows):
     if not rows:
         return None
@@ -1557,6 +1624,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    local_adj, local_meta = confidence_local_residual_adjustment(rows or [], raw_conf)
+    if isinstance(local_adj, int) and local_adj != 0:
+        # Local neighborhood residual catches confidence drift around current score.
+        adj = int(clamp(adj + local_adj, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -1573,6 +1647,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "regimeMeta": regime_meta,
         "overconfidencePenalty": overconf_penalty,
         "overconfidenceMeta": overconf_meta,
+        "localResidualAdjustment": local_adj,
+        "localResidualMeta": local_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),
