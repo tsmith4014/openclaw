@@ -178,6 +178,7 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeLastAlloc": {"SPX": 4, "NDX": 4, "R3K": 4},
                 "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeStableRuns": 0,
+                "universeSoftBudgetUtilization": 0.70,
             }
             _, _, meta = hr.analyze_universe_batch(state)
             self.assertTrue(meta.get("softBudgetStop"))
