@@ -391,6 +391,34 @@ def build_rotating_batch(state):
         if not moved:
             break
 
+    # Under sustained budget stress, cap per-bucket allocation before fetching.
+    # This avoids building oversized batches that immediately hit per-bucket attempt skips,
+    # preserving broad coverage while reducing timeout risk.
+    pre_cap = None
+    if timeout_streak >= 2 or budget_pressure >= 3:
+        pre_cap = UNIVERSE_BUCKET_CAP_STRESSED
+    elif budget_pressure >= 1:
+        pre_cap = UNIVERSE_BUCKET_CAP_NORMAL
+
+    if pre_cap is not None:
+        overflow = 0
+        for b in bucket_names:
+            if alloc.get(b, 0) > pre_cap:
+                overflow += alloc[b] - pre_cap
+                alloc[b] = pre_cap
+
+        # Redistribute extra slots to healthier buckets that still have room.
+        healthy_bias = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6), reverse=True)
+        i = 0
+        while overflow > 0 and healthy_bias:
+            b = healthy_bias[(cursor + i) % len(healthy_bias)]
+            if alloc.get(b, 0) < pre_cap:
+                alloc[b] += 1
+                overflow -= 1
+            i += 1
+            if i > len(healthy_bias) * 4:
+                break
+
     bucket_rows = {}
     for bucket_name in bucket_names:
         bucket = UNIVERSE_BUCKETS[bucket_name]
@@ -1138,6 +1166,47 @@ def confidence_regime_adjustment(rows, raw_conf, window=36):
     }
 
 
+def confidence_overconfidence_penalty(rows, raw_conf):
+    if raw_conf < 62 or len(rows) < 45:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-140:] if len(rows) > 140 else rows
+    hi = [r for r in recent if r.get("confidence") is not None and float(r.get("confidence")) >= 68.0]
+    mid = [r for r in recent if r.get("confidence") is not None and 62.0 <= float(r.get("confidence")) < 68.0]
+
+    def bucket_gap(xs):
+        if len(xs) < 12:
+            return None, None, None
+        obs = statistics.fmean(calibration_outcome(x) for x in xs)
+        exp = statistics.fmean(confidence_to_prob(float(x.get("confidence"))) for x in xs)
+        return obs - exp, obs, exp
+
+    hi_gap, hi_obs, hi_exp = bucket_gap(hi)
+    mid_gap, mid_obs, mid_exp = bucket_gap(mid)
+
+    penalty = 0
+    if raw_conf >= 68 and hi_gap is not None:
+        if hi_gap <= -0.14:
+            penalty = -2
+        elif hi_gap <= -0.08:
+            penalty = -1
+    elif raw_conf >= 64 and mid_gap is not None:
+        if mid_gap <= -0.11:
+            penalty = -1
+
+    return penalty, {
+        "status": "ok",
+        "hiGap": round(hi_gap, 3) if hi_gap is not None else None,
+        "hiObserved": round(hi_obs, 3) if hi_obs is not None else None,
+        "hiExpected": round(hi_exp, 3) if hi_exp is not None else None,
+        "hiN": len(hi),
+        "midGap": round(mid_gap, 3) if mid_gap is not None else None,
+        "midObserved": round(mid_obs, 3) if mid_obs is not None else None,
+        "midExpected": round(mid_exp, 3) if mid_exp is not None else None,
+        "midN": len(mid),
+    }
+
+
 def confidence_distribution_stats(rows):
     if not rows:
         return None
@@ -1332,6 +1401,13 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    overconf_penalty, overconf_meta = confidence_overconfidence_penalty(rows or [], raw_conf)
+    if isinstance(overconf_penalty, int) and overconf_penalty < 0:
+        # If recent high-confidence buckets are over-predicting outcomes, damp confidence further.
+        adj = int(clamp(adj + overconf_penalty, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     out = int(clamp(raw_conf + adj, 40, 85))
     return out, {
         "status": status,
@@ -1346,6 +1422,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "empiricalStderr": empirical.get("stderr") if empirical else None,
         "regimeAdjustment": regime_adj,
         "regimeMeta": regime_meta,
+        "overconfidencePenalty": overconf_penalty,
+        "overconfidenceMeta": overconf_meta,
         "adjustment": int(adj),
         "sampleFactor": round(sample_factor, 3),
         "fitR2": round(cal.get("r2", 0.0), 3),

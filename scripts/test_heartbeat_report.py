@@ -141,6 +141,18 @@ class RotatingBatchTests(unittest.TestCase):
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 5)
 
+    def test_stressed_pre_cap_limits_total_batch_to_reduce_timeout_risk(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeTimeoutStreak": 3,
+            "universeBudgetPressure": 4,
+            "universeBucketCursor": 0,
+            "universeLastAlloc": {"SPX": 8, "NDX": 2, "R3K": 2},
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertLessEqual(len(b), hr.UNIVERSE_BUCKET_CAP_STRESSED * 3)
+
     def test_soft_budget_stop_preserves_broad_coverage_without_hard_timeout(self):
         original_parse_quote = hr.parse_quote
         original_parse_daily = hr.parse_daily
@@ -544,6 +556,34 @@ class CalibrationRegimeTests(unittest.TestCase):
         adj, meta = hr.confidence_regime_adjustment(rows, raw_conf=70, window=30)
         self.assertLessEqual(adj, -1)
         self.assertLess(meta.get("deltaResidual", 0), 0)
+
+    def test_overconfidence_penalty_applies_for_weak_high_conf_bucket(self):
+        rows = []
+        for i in range(120):
+            rows.append({
+                "confidence": 70 if i >= 60 else 58,
+                "trigger_count": 0 if i >= 60 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        pen, meta = hr.confidence_overconfidence_penalty(rows, raw_conf=70)
+        self.assertLessEqual(pen, -1)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_apply_calibration_exposes_overconfidence_penalty_meta(self):
+        rows = []
+        for i in range(140):
+            rows.append({
+                "confidence": 69 if i >= 70 else 57,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, meta = hr.apply_confidence_calibration(69, cal, rows)
+        self.assertIn("overconfidencePenalty", meta)
+        self.assertIn("overconfidenceMeta", meta)
+        self.assertLessEqual(adjusted, 69)
 
 
 class RuntimeTuningHistoryTests(unittest.TestCase):
