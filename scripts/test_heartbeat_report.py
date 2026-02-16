@@ -281,6 +281,24 @@ class RotatingBatchTests(unittest.TestCase):
         finally:
             hr.parse_quote = original_parse_quote
 
+    def test_runtime_min_attempts_per_bucket_reflected_in_scan_meta(self):
+        original_parse_quote = hr.parse_quote
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+            }
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 9,
+                "universeBucketCursor": 0,
+                "universeMinAttemptsPerBucket": 2,
+                "universeSoftBudgetUtilization": 0.7,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertEqual(meta.get("requiredAttemptsPerBucket"), {"SPX": 2, "NDX": 2, "R3K": 2})
+        finally:
+            hr.parse_quote = original_parse_quote
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
@@ -620,6 +638,20 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
 
 
+    def test_outcome_balance_factor_damps_extreme_one_sided_history(self):
+        rows = []
+        for i in range(130):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        f, meta = hr.confidence_outcome_balance_factor(rows)
+        self.assertLess(f, 0.65)
+        self.assertEqual(meta.get("status"), "ok")
+
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -944,6 +976,56 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertGreaterEqual(tuning.get("budgetMatchedRuns", 0), 10)
         self.assertLessEqual(tuning.get("timeoutRate", 1.0), 0.20)
+
+    def test_runtime_tuning_raises_min_attempts_when_stable(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertEqual(tuning.get("minAttemptsPerBucket"), 2)
+
+    def test_runtime_tuning_keeps_min_attempts_low_under_timeout_pressure(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 12,
+                    "attempted": 6,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                    "timedOut": True,
+                    "budgetHit": True,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertEqual(tuning.get("minAttemptsPerBucket"), 1)
 
     def test_runtime_tuning_recovers_batch_and_deepen_after_budget_upgrade(self):
         conn = hr.sqlite3.connect(":memory:")

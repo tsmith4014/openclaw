@@ -56,6 +56,8 @@ UNIVERSE_BATCH_MIN_NORMAL = 6
 UNIVERSE_BATCH_MIN_STRESSED = 5
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
+UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL = 2
+UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED = 1
 UNIVERSE_BUCKET_CAP_NORMAL = 5
 UNIVERSE_BUCKET_CAP_STRESSED = 3
 UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN = 2
@@ -524,6 +526,11 @@ def analyze_universe_batch(state):
                 bucket_caps[b] = min(bucket_caps.get(b, UNIVERSE_BUCKET_CAP_STRESSED), 2)
 
     required_buckets = {b for (b, _, _) in batch}
+    min_attempts_per_bucket = int(clamp(state.get("universeMinAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
+    required_attempts_by_bucket = {
+        b: min(min_attempts_per_bucket, int(bucket_caps.get(b, default_cap)))
+        for b in required_buckets
+    }
 
     for idx, (bucket_name, ticker, sym) in enumerate(batch):
         elapsed_now = time.monotonic() - start
@@ -533,7 +540,7 @@ def analyze_universe_batch(state):
 
         # Soft-stop before hard timeout once each active bucket has at least one look.
         # Use active-batch buckets rather than full universe so stress pre-caps don't block stops.
-        bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= 1 for b in required_buckets)
+        bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= required_attempts_by_bucket.get(b, 1) for b in required_buckets)
         if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
@@ -579,6 +586,7 @@ def analyze_universe_batch(state):
             "bucketHits": bucket_hits,
             "bucketCap": bucket_caps,
             "requiredBuckets": sorted(required_buckets),
+            "requiredAttemptsPerBucket": required_attempts_by_bucket,
             "nextBatchSize": state.get("universeBatchSize", len(batch)),
             "budgetPressure": state.get("universeBudgetPressure", 0),
             "softBudgetUtilization": round(soft_budget_util, 3),
@@ -692,6 +700,7 @@ def analyze_universe_batch(state):
         "bucketHits": bucket_hits,
         "bucketCap": bucket_caps,
         "requiredBuckets": sorted(required_buckets),
+        "requiredAttemptsPerBucket": required_attempts_by_bucket,
         "nextBatchSize": state.get("universeBatchSize", len(batch)),
         "budgetPressure": state.get("universeBudgetPressure", 0),
         "softBudgetUtilization": round(soft_budget_util, 3),
@@ -1039,7 +1048,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     )
     rows = [r[0] for r in cur.fetchall()]
     if not rows:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED}
 
     # Budget-aware tuning: prioritize runs from a similar scan-budget regime.
     # This prevents old strict-budget history from over-throttling after budget increases.
@@ -1101,7 +1110,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
 
     if run_count <= 0:
-        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0}
+        return {"batchCeiling": UNIVERSE_BATCH_CEILING_DEFAULT, "deepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT, "coverageBias": {}, "timeoutRate": 0.0, "sampleRuns": 0, "minAttemptsPerBucket": UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED}
 
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
@@ -1177,6 +1186,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recommended_batch_size = max(recommended_batch_size, min(ceiling, 7))
         deepen_cap = max(deepen_cap, 3)
 
+    min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+    if timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.72:
+        min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -1220,6 +1233,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recommendedBatchSize": recommended_batch_size,
+        "minAttemptsPerBucket": min_attempts_per_bucket,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
         "scanBudgetSec": round(current_budget, 3),
@@ -1507,6 +1521,31 @@ def confidence_monotonicity_factor(rows, bins=6):
     }
 
 
+def confidence_outcome_balance_factor(rows, window=140):
+    if len(rows) < 50:
+        return 0.85, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    outcomes = []
+    for i in range(len(recent) - 1):
+        o = calibration_outcome_horizon(recent, i)
+        if o is not None:
+            outcomes.append(o)
+
+    if len(outcomes) < 24:
+        return 0.85, {"status": "insufficient-support", "n": len(outcomes)}
+
+    rate = statistics.fmean(outcomes)
+    distance = abs(rate - 0.5)
+    factor = clamp(1.0 - (distance / 0.42), 0.5, 1.0)
+    return factor, {
+        "status": "ok",
+        "outcomeRate": round(rate, 3),
+        "distanceFromBalanced": round(distance, 3),
+        "n": len(outcomes),
+    }
+
+
 def apply_confidence_calibration(raw_conf, cal, rows=None):
     if not cal:
         return raw_conf, {"status": "insufficient-history"}
@@ -1573,6 +1612,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     tail_reliability_factor, tail_reliability_meta = confidence_tail_reliability_factor(rows or [])
     fit_factor *= tail_reliability_factor
 
+    outcome_balance_factor, outcome_balance_meta = confidence_outcome_balance_factor(rows or [])
+    fit_factor *= outcome_balance_factor
+
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
@@ -1594,6 +1636,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
         or tail_reliability_factor < 0.52
+        or outcome_balance_factor < 0.58
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -1667,6 +1710,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "windowAgreementMeta": window_agreement_meta,
         "tailReliabilityFactor": round(tail_reliability_factor, 3),
         "tailReliabilityMeta": tail_reliability_meta,
+        "outcomeBalanceFactor": round(outcome_balance_factor, 3),
+        "outcomeBalanceMeta": outcome_balance_meta,
         "effectiveSamples": eff_samples,
         "brier": brier,
         "recentBrier": recent_brier,
@@ -1808,6 +1853,7 @@ def main():
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
     state["universeSoftBudgetUtilization"] = runtime_tuning.get("softBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)
+    state["universeMinAttemptsPerBucket"] = int(clamp(runtime_tuning.get("minAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
 
     rec_batch = runtime_tuning.get("recommendedBatchSize")
     if isinstance(rec_batch, (int, float)):
