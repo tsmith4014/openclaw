@@ -47,6 +47,9 @@ UNIVERSE_SOFT_BUDGET_UTILIZATION_MIN = 0.70
 UNIVERSE_SOFT_BUDGET_UTILIZATION_MAX = 0.92
 UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC = 0.25
 UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC = 0.75
+UNIVERSE_DEEPEN_TIMEOUT_FLOOR_FORCE_SEC = 0.16
+UNIVERSE_DEEPEN_MIN_ATTEMPTS = 1
+UNIVERSE_BATCH_ANTI_SHRINK_FLOOR = 6
 UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_BUDGET_PRESSURE_MAX = 5
 UNIVERSE_BATCH_MIN_NORMAL = 6
@@ -547,6 +550,9 @@ def analyze_universe_batch(state):
         deepen_ceiling = min(UNIVERSE_DAILY_DEEPEN_LIMIT + 1, deepen_ceiling + 1)
     deepen_limit = min(deepen_ceiling, max(1, len(coarse) // 3 + 1))
     deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:deepen_limit]
+    # Ensure at least one deepen attempt when we have any coarse movers.
+    if not deepen and coarse:
+        deepen = sorted(coarse, key=lambda x: abs(x["r1"]), reverse=True)[:UNIVERSE_DEEPEN_MIN_ATTEMPTS]
     deepen_map = {(x["ticker"], x["sym"]): x for x in deepen}
 
     deepened = 0
@@ -558,13 +564,14 @@ def analyze_universe_batch(state):
         # Leave headroom so deepening cannot blow the scan budget.
         if key in deepen_map:
             remaining_budget = UNIVERSE_SCAN_TIME_BUDGET_SEC - (time.monotonic() - start)
-            if remaining_budget <= UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC:
+            min_deepen_budget = UNIVERSE_DEEPEN_TIMEOUT_FLOOR_FORCE_SEC if deepened < UNIVERSE_DEEPEN_MIN_ATTEMPTS else UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC
+            if remaining_budget <= min_deepen_budget:
                 deepen_budget_skips += 1
                 deepen_targets_left = max(0, deepen_targets_left - 1)
             else:
                 per_daily_timeout = clamp(
                     remaining_budget / max(1, deepen_targets_left + 1),
-                    UNIVERSE_DEEPEN_TIMEOUT_MIN_SEC,
+                    min_deepen_budget,
                     UNIVERSE_DEEPEN_TIMEOUT_MAX_SEC,
                 )
                 deepen_targets_left = max(0, deepen_targets_left - 1)
@@ -597,7 +604,9 @@ def analyze_universe_batch(state):
         state["universeTimeoutStreak"] = new_streak
         state["universeStableRuns"] = 0
         if new_streak >= 2:
-            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, UNIVERSE_BATCH_MIN_STRESSED, 12))
+            pressure_now = int(state.get("universeBudgetPressure", 0))
+            shrink_floor = UNIVERSE_BATCH_MIN_STRESSED if (new_streak >= 3 or pressure_now >= 4) else UNIVERSE_BATCH_ANTI_SHRINK_FLOOR
+            state["universeBatchSize"] = int(clamp(state.get("universeBatchSize", len(batch)) - 1, shrink_floor, 12))
     else:
         state["universeTimeoutStreak"] = 0
         stable_runs = int(state.get("universeStableRuns", 0)) + 1
@@ -1071,6 +1080,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
         target = target + 1
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
+    if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
+        recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
 
     total_attempts = sum(attempts.values())
     coverage_bias = {}

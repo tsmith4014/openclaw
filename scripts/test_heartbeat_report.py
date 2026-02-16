@@ -188,6 +188,45 @@ class RotatingBatchTests(unittest.TestCase):
             hr.parse_daily = original_parse_daily
             hr.time.monotonic = original_monotonic
 
+    def test_deepen_floor_allows_one_attempt_with_tight_budget(self):
+        original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
+        original_monotonic = hr.time.monotonic
+        original_build_rotating_batch = hr.build_rotating_batch
+        try:
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.7, "volume": 1000.0
+            }
+            hr.parse_daily = lambda sym, timeout=3.0: [{"close": 100.0 + i, "volume": 1000.0} for i in range(65)]
+            hr.build_rotating_batch = lambda state: [("SPX", "JPM", "jpm.us")]
+
+            seq = [0.00, 2.00, 2.05, 2.23, 2.24, 2.25, 2.26]
+            idx = {"i": 0}
+            def fake_monotonic():
+                i = idx["i"]
+                idx["i"] += 1
+                return seq[i] if i < len(seq) else seq[-1]
+            hr.time.monotonic = fake_monotonic
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 6,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeLastAlloc": {"SPX": 1, "NDX": 0, "R3K": 0},
+                "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeStableRuns": 0,
+            }
+            _, _, meta = hr.analyze_universe_batch(state)
+            self.assertEqual(meta.get("attempted"), 1)
+            self.assertGreaterEqual(meta.get("deepened", 0), 1)
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
+            hr.time.monotonic = original_monotonic
+            hr.build_rotating_batch = original_build_rotating_batch
+
 
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
@@ -660,6 +699,32 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
 
         self.assertLess(tuning["deepenCap"], hr.UNIVERSE_DAILY_DEEPEN_LIMIT)
         self.assertGreaterEqual(tuning["softBudgetStopRate"], 0.9)
+
+    def test_runtime_tuning_applies_anti_shrink_floor_when_stable(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        for _ in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 5,
+                    "attempted": 5,
+                    "processed": 4,
+                    "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertGreaterEqual(tuning["recommendedBatchSize"], hr.UNIVERSE_BATCH_ANTI_SHRINK_FLOOR)
 
     def test_runtime_tuning_lowers_soft_budget_utilization_when_timeouts_high(self):
         conn = hr.sqlite3.connect(":memory:")
