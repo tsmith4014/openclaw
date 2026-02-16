@@ -1173,6 +1173,84 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(tuning.get("stressScore", 0), 2)
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
 
+class RuntimeConcentrationTests(unittest.TestCase):
+    def test_runtime_tuning_reports_effective_breadth_metrics(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Older runs are balanced across buckets.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Recent runs are concentrated in one bucket.
+        for _ in range(6):
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 7,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 7, "NDX": 0, "R3K": 0},
+                    "bucketHits": {"SPX": 4, "NDX": 0, "R3K": 0},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertIn("avgEffectiveBreadth", tuning)
+        self.assertIn("recentEffectiveBreadth", tuning)
+        self.assertIn("effectiveBreadthTrend", tuning)
+        self.assertLess(tuning.get("recentEffectiveBreadth", 1.0), 0.62)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
+
+
+class ConfidenceResidualDriftTests(unittest.TestCase):
+    def test_residual_drift_factor_damps_when_recent_band_underperforms(self):
+        rows = []
+        # Baseline regime around confidence 66 has decent outcomes.
+        for i in range(120):
+            rows.append({
+                "confidence": 66 if i % 2 == 0 else 58,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Recent regime at same band degrades.
+        for i in range(70):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 7 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        factor, meta = hr.confidence_residual_drift_factor(rows, raw_conf=66)
+        self.assertIn("deltaResidual", meta)
+        self.assertLess(factor, 0.9)
+
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, apply_meta = hr.apply_confidence_calibration(66, cal, rows)
+        self.assertIn("residualDriftFactor", apply_meta)
+        self.assertLess(apply_meta.get("residualDriftFactor", 1.0), 0.9)
+        self.assertLessEqual(adjusted, 66)
+
+
 class CalibrationRegimeTests(unittest.TestCase):
     def test_regime_adjustment_dampens_when_recent_rate_falls(self):
         rows = []

@@ -1289,12 +1289,34 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
     avg_breadth_ratio = statistics.fmean(breadth_ratios) if breadth_ratios else 0.0
 
+    # Effective breadth (normalized inverse-HHI on attempt shares) catches concentration
+    # even when nominal bucket coverage looks acceptable.
+    effective_breadth_ratios = []
+    for payload in selected_payloads:
+        try:
+            scan = payload.get("universeScan", {})
+            ba = scan.get("bucketAttempts", {}) or {}
+            total_ba = sum(float(ba.get(b, 0) or 0) for b in UNIVERSE_BUCKETS.keys())
+            if total_ba <= 0:
+                continue
+            shares = [(float(ba.get(b, 0) or 0) / total_ba) for b in UNIVERSE_BUCKETS.keys()]
+            hhi = sum(s * s for s in shares)
+            if hhi <= 0:
+                continue
+            eff = (1.0 / hhi) / max(1, len(UNIVERSE_BUCKETS))
+            effective_breadth_ratios.append(eff)
+        except Exception:
+            continue
+    avg_effective_breadth = statistics.fmean(effective_breadth_ratios) if effective_breadth_ratios else None
+
     # Recent starvation trend: if breadth dropped in the most recent slice,
     # pre-emptively trim batch/share before hard timeout pressure appears.
     recent_starvation_rate = None
     starvation_trend = None
     recent_breadth_ratio = None
     breadth_trend = None
+    recent_effective_breadth = None
+    effective_breadth_trend = None
     if recent_window >= 6:
         recent_payloads = selected_payloads[:recent_window]
         recent_starv_sum = 0.0
@@ -1315,6 +1337,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recent_breadth_ratio = statistics.fmean(recent_breadth) if recent_breadth else None
             if isinstance(recent_breadth_ratio, (int, float)):
                 breadth_trend = recent_breadth_ratio - avg_breadth_ratio
+        if effective_breadth_ratios:
+            recent_eff = effective_breadth_ratios[:recent_window]
+            recent_effective_breadth = statistics.fmean(recent_eff) if recent_eff else None
+            if isinstance(recent_effective_breadth, (int, float)) and isinstance(avg_effective_breadth, (int, float)):
+                effective_breadth_trend = recent_effective_breadth - avg_effective_breadth
 
     coverage_timeout_stress = False
     stress_score = 0
@@ -1324,6 +1351,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         if isinstance(recent_starvation_rate, (int, float)) and recent_starvation_rate >= 0.22:
             stress_score += 1
         if isinstance(recent_breadth_ratio, (int, float)) and recent_breadth_ratio <= 0.80:
+            stress_score += 1
+        if isinstance(recent_effective_breadth, (int, float)) and recent_effective_breadth <= 0.64:
             stress_score += 1
         if processed_trend_stressed:
             stress_score += 1
@@ -1394,6 +1423,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
             soft_budget_util = min(soft_budget_util, 0.83)
 
+    if isinstance(recent_effective_breadth, (int, float)):
+        # Concentration-aware guardrail: if attempts cluster in one bucket,
+        # tighten share and finish a bit earlier to keep rotation broad.
+        if recent_effective_breadth <= 0.58 or (isinstance(effective_breadth_trend, (int, float)) and effective_breadth_trend <= -0.12):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.43)
+            soft_budget_util = min(soft_budget_util, 0.79)
+        elif recent_effective_breadth <= 0.66:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+            soft_budget_util = min(soft_budget_util, 0.82)
+
     if coverage_timeout_stress:
         # Combined timeout + breadth stress: shrink moderately and preserve rotation quality.
         ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
@@ -1446,6 +1485,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif recent_breadth_ratio <= 0.80:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
 
+    if isinstance(recent_effective_breadth, (int, float)):
+        if recent_effective_breadth <= 0.58 or (isinstance(effective_breadth_trend, (int, float)) and effective_breadth_trend <= -0.12):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 1.0) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+            deepen_cap = max(1, min(deepen_cap, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+        elif recent_effective_breadth <= 0.66:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.5) if avg_attempted > 0 else target - 1))
 
     if timeout_trend_stressed:
         # Trend-aware trim keeps rotation stable when recent timeout pressure accelerates.
@@ -1529,6 +1575,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgBreadthRatio": round(avg_breadth_ratio, 3),
         "recentBreadthRatio": round(recent_breadth_ratio, 3) if isinstance(recent_breadth_ratio, (int, float)) else None,
         "breadthTrend": round(breadth_trend, 3) if isinstance(breadth_trend, (int, float)) else None,
+        "avgEffectiveBreadth": round(avg_effective_breadth, 3) if isinstance(avg_effective_breadth, (int, float)) else None,
+        "recentEffectiveBreadth": round(recent_effective_breadth, 3) if isinstance(recent_effective_breadth, (int, float)) else None,
+        "effectiveBreadthTrend": round(effective_breadth_trend, 3) if isinstance(effective_breadth_trend, (int, float)) else None,
         "coverageTimeoutStress": coverage_timeout_stress,
         "stressScore": stress_score,
         "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
@@ -1948,6 +1997,56 @@ def confidence_recent_quality_factor(rows, raw_conf):
     }
 
 
+def confidence_residual_drift_factor(rows, raw_conf, window=120, band=6.0):
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 90:
+        return 0.9, {"status": "insufficient-history"}
+
+    recent = vals[-window:] if len(vals) > window else vals
+    baseline = vals[-260:] if len(vals) > 260 else vals
+
+    def residual_stats(xs):
+        residuals = []
+        for i in range(len(xs) - 1):
+            conf = xs[i].get("confidence")
+            out = calibration_outcome_horizon(xs, i)
+            if conf is None or out is None:
+                continue
+            if abs(float(conf) - float(raw_conf)) <= band:
+                residuals.append(float(out) - confidence_to_prob(float(conf)))
+        if len(residuals) < 10:
+            return None
+        return statistics.fmean(residuals), len(residuals)
+
+    base_stats = residual_stats(baseline)
+    recent_stats = residual_stats(recent)
+    if not base_stats or not recent_stats:
+        return 0.9, {"status": "insufficient-support"}
+
+    base_resid, base_n = base_stats
+    recent_resid, recent_n = recent_stats
+    delta = recent_resid - base_resid
+
+    # Negative drift => recent outcomes are weaker than model expectation in this band.
+    if delta >= 0:
+        factor = 1.0
+    else:
+        severity = clamp((-delta - 0.015) / 0.16, 0.0, 1.0)
+        support = clamp(min(base_n, recent_n) / 26.0, 0.45, 1.0)
+        factor = clamp(1.0 - (severity * support), 0.5, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(recent),
+        "band": band,
+        "baseResidual": round(base_resid, 4),
+        "recentResidual": round(recent_resid, 4),
+        "deltaResidual": round(delta, 4),
+        "baseSupport": base_n,
+        "recentSupport": recent_n,
+    }
+
+
 def confidence_tail_reliability_factor(rows):
     if len(rows) < 80:
         return 0.85, {"status": "insufficient-history"}
@@ -2229,6 +2328,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     recent_quality_factor, recent_quality_meta = confidence_recent_quality_factor(rows or [], raw_conf)
     fit_factor *= recent_quality_factor
 
+    residual_drift_factor, residual_drift_meta = confidence_residual_drift_factor(rows or [], raw_conf)
+    fit_factor *= residual_drift_factor
+
     recent_support_factor, recent_support_meta = confidence_recent_support_factor(rows or [], raw_conf)
     fit_factor *= recent_support_factor
 
@@ -2277,6 +2379,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or monotonicity_factor < 0.62
         or bin_coverage_factor < 0.56
         or recent_quality_factor < 0.58
+        or residual_drift_factor < 0.58
         or recent_support_factor < 0.58
         or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
@@ -2366,6 +2469,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "windowAgreementMeta": window_agreement_meta,
         "recentQualityFactor": round(recent_quality_factor, 3),
         "recentQualityMeta": recent_quality_meta,
+        "residualDriftFactor": round(residual_drift_factor, 3),
+        "residualDriftMeta": residual_drift_meta,
         "recentSupportFactor": round(recent_support_factor, 3),
         "recentSupportMeta": recent_support_meta,
         "brierTrendFactor": round(brier_trend_factor, 3),
