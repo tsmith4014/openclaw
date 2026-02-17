@@ -28,6 +28,21 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertGreaterEqual(adjusted, 58)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_strict_local_support_factor_damps_when_nearby_strict_history_is_thin(self):
+        rows = []
+        for i in range(100):
+            conf = 58 + (i % 12)
+            rows.append({
+                "confidence": conf,
+                "trigger_count": 1 if (i % 13 == 0 and conf <= 62) else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        factor, meta = hr.confidence_strict_local_support_factor(rows, raw_conf=68)
+        self.assertLess(factor, 0.8)
+        self.assertLess(meta.get("strictLocalSupport", 99), 3)
+
 
 class RotatingBatchTests(unittest.TestCase):
     def test_stressed_pressure_caps_bucket_attempts(self):
@@ -1535,6 +1550,40 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(tuning.get("sampleRuns", 0), 12)
         self.assertGreater(tuning.get("timeoutRate", 0.0), 0.45)
         self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+
+    def test_runtime_tuning_caps_coverage_expansion_when_budget_match_falls_back(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Sparse recent-fallback sample with decent but not perfect timeout headroom.
+        for i in range(12):
+            ts = f"2026-02-17T00:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 7,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 1, "R3K": 1},
+                    "timedOut": True if i % 5 == 0 else False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.95,
+                    # Force budget mismatch so loader uses recent-fallback.
+                    "scanBudgetSec": 1.0,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # Low symbol rotation to trigger expansion logic path.
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.2, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.2, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.2, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
 
     def test_runtime_tuning_uses_widened_budget_window_before_recent_fallback(self):
         conn = hr.sqlite3.connect(":memory:")

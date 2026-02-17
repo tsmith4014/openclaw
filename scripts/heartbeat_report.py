@@ -41,6 +41,7 @@ ALERT_CAP_PER_DAY = 6
 STATE_PATH = "memory/heartbeat-state.json"
 DB_PATH = "data/market_heartbeat.sqlite"
 BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
+LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
 
 # Wider rotating coverage with strict timing controls
 UNIVERSE_SCAN_BATCH_SIZE = 12
@@ -293,6 +294,22 @@ def init_db():
         )
     """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS options_flow_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            source TEXT NOT NULL,
+            call_vol INTEGER,
+            put_vol INTEGER,
+            call_oi INTEGER,
+            put_oi INTEGER,
+            put_call_vol REAL,
+            summary_json TEXT
+        )
+    """
+    )
     conn.commit()
     return conn
 
@@ -349,6 +366,16 @@ def backup_db():
         return False
 
 
+def write_latest_snapshot(out):
+    try:
+        os.makedirs(os.path.dirname(LATEST_SNAPSHOT_PATH), exist_ok=True)
+        with open(LATEST_SNAPSHOT_PATH, "w", encoding="utf-8") as f:
+            json.dump(out, f)
+        return True
+    except Exception:
+        return False
+
+
 def fetch_yahoo_options_summary(symbol="SLV"):
     try:
         url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
@@ -374,6 +401,67 @@ def fetch_yahoo_options_summary(symbol="SLV"):
         }
     except Exception:
         return None
+
+
+def latest_options_flow_snapshot(symbol="SLV"):
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT ts_utc, call_vol, put_vol, call_oi, put_oi, put_call_vol
+            FROM options_flow_runs
+            WHERE symbol = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (symbol,),
+        )
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return {
+            "ts": row[0],
+            "callVol": row[1] or 0,
+            "putVol": row[2] or 0,
+            "callOI": row[3] or 0,
+            "putOI": row[4] or 0,
+            "putCallVol": row[5],
+        }
+    except Exception:
+        return None
+
+
+def store_options_flow_snapshot(symbol, source, summary):
+    if not summary:
+        return False
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO options_flow_runs
+            (ts_utc, symbol, source, call_vol, put_vol, call_oi, put_oi, put_call_vol, summary_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.now(timezone.utc).isoformat(),
+                symbol,
+                source,
+                int(summary.get("callVol") or 0),
+                int(summary.get("putVol") or 0),
+                int(summary.get("callOI") or 0),
+                int(summary.get("putOI") or 0),
+                float(summary.get("putCallVol")) if isinstance(summary.get("putCallVol"), (int, float)) else None,
+                json.dumps(summary),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception:
+        return False
 
 
 def build_rotating_batch(state):
@@ -1968,6 +2056,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
         ):
             expansion_cap = 0
 
+        # When budget matching falls back to sparse/recent history, keep expansion
+        # conservative so broader coverage improvements do not reintroduce timeouts.
+        if budget_match_mode != "strict" and run_count < 14:
+            expansion_cap = min(expansion_cap, 1)
+        if budget_match_mode == "recent-fallback" and (
+            (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.12)
+            or (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.80)
+        ):
+            expansion_cap = 0
+
         target = target + min(expansion_steps, expansion_cap)
 
     # If soft-budget exits are frequent and processing ratio is weak, trim target modestly
@@ -2749,6 +2847,51 @@ def confidence_recent_support_factor(rows, raw_conf, window=90, band=6.0):
     }
 
 
+def confidence_strict_local_support_factor(rows, raw_conf, window=100, band=7.0):
+    # SQLite confidence calibration should be conservative when nearby strict
+    # evidence (trigger/critical) is thin, especially in higher-confidence zones.
+    if len(rows) < 36:
+        return 0.84, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    conf_vals = []
+    strict_vals = []
+    for row in recent:
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        c = float(conf)
+        conf_vals.append(c)
+        if strict_calibration_outcome(row) >= 1.0:
+            strict_vals.append(c)
+
+    if len(conf_vals) < 24:
+        return 0.84, {"status": "insufficient-support", "window": len(conf_vals)}
+
+    strict_share = len(strict_vals) / float(max(1, len(conf_vals)))
+    local_n = sum(1 for v in conf_vals if abs(v - float(raw_conf)) <= band)
+    strict_local_n = sum(1 for v in strict_vals if abs(v - float(raw_conf)) <= band)
+
+    local_factor = clamp(strict_local_n / 6.0, 0.5, 1.0)
+    share_factor = clamp((strict_share - 0.12) / 0.34, 0.55, 1.0)
+
+    high_tail_factor = 1.0
+    if raw_conf >= 66:
+        strict_hi_n = sum(1 for v in strict_vals if v >= 66.0)
+        high_tail_factor = clamp(strict_hi_n / 5.0, 0.45, 1.0)
+
+    factor = min(local_factor, share_factor, high_tail_factor)
+    return factor, {
+        "status": "ok",
+        "window": len(conf_vals),
+        "strictShare": round(strict_share, 3),
+        "localSupport": local_n,
+        "strictLocalSupport": strict_local_n,
+        "band": band,
+        "highTailFactor": round(high_tail_factor, 3),
+    }
+
+
 def confidence_brier_trend_factor(rows, split_window=60):
     vals = [r for r in rows if r.get("confidence") is not None]
     if len(vals) < max(50, split_window + 20):
@@ -3464,6 +3607,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     recent_support_factor, recent_support_meta = confidence_recent_support_factor(rows or [], raw_conf)
     fit_factor *= recent_support_factor
 
+    strict_local_support_factor, strict_local_support_meta = confidence_strict_local_support_factor(rows or [], raw_conf)
+    fit_factor *= strict_local_support_factor
+
     brier_trend_factor, brier_trend_meta = confidence_brier_trend_factor(rows or [])
     fit_factor *= brier_trend_factor
 
@@ -3545,6 +3691,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or recent_quality_factor < 0.58
         or residual_drift_factor < 0.58
         or recent_support_factor < 0.58
+        or strict_local_support_factor < 0.56
         or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
@@ -3661,6 +3808,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "residualDriftMeta": residual_drift_meta,
         "recentSupportFactor": round(recent_support_factor, 3),
         "recentSupportMeta": recent_support_meta,
+        "strictLocalSupportFactor": round(strict_local_support_factor, 3),
+        "strictLocalSupportMeta": strict_local_support_meta,
         "brierTrendFactor": round(brier_trend_factor, 3),
         "brierTrendMeta": brier_trend_meta,
         "tailReliabilityFactor": round(tail_reliability_factor, 3),
@@ -3776,21 +3925,64 @@ def main():
         drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
     options_mode = "fallback-proxy"
+    options_summary = None
+    prev_opt = latest_options_flow_snapshot("SLV")
     opt = fetch_yahoo_options_summary("SLV")
     if opt:
         options_mode = "yahoo-chain"
         pcv = opt.get("putCallVol")
         tot_vol = (opt.get("callVol") or 0) + (opt.get("putVol") or 0)
-        if tot_vol >= 50000:
-            if pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
-                triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
-            drivers.append(f"SLV options vol C/P: {opt.get('callVol',0)}/{opt.get('putVol',0)}")
+
+        put_vol_chg = None
+        call_vol_chg = None
+        put_call_skew_chg = None
+        if prev_opt:
+            put_vol_chg = (opt.get("putVol") or 0) - (prev_opt.get("putVol") or 0)
+            call_vol_chg = (opt.get("callVol") or 0) - (prev_opt.get("callVol") or 0)
+            if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
+                put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
+
+        options_summary = {
+            "source": "yahoo-chain",
+            "callVol": opt.get("callVol"),
+            "putVol": opt.get("putVol"),
+            "callOI": opt.get("callOI"),
+            "putOI": opt.get("putOI"),
+            "putCallVol": pcv,
+            "totalVol": tot_vol,
+            "deltaVsPrev": {
+                "callVol": call_vol_chg,
+                "putVol": put_vol_chg,
+                "putCallVol": put_call_skew_chg,
+                "prevTs": prev_opt.get("ts") if prev_opt else None,
+            },
+        }
+
+        if tot_vol >= 50000 and pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
+            triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
+
+        if tot_vol >= 50000 and put_vol_chg is not None and call_vol_chg is not None:
+            if put_vol_chg >= 25000 and put_vol_chg > max(1, call_vol_chg) * 1.5:
+                triggers.append(f"SLV unusual options activity: put volume jump +{int(put_vol_chg)} vs prior scan")
+            if call_vol_chg >= 25000 and call_vol_chg > max(1, put_vol_chg) * 1.5:
+                triggers.append(f"SLV unusual options activity: call volume jump +{int(call_vol_chg)} vs prior scan")
+
+        drivers.append(f"SLV options vol C/P: {opt.get('callVol',0)}/{opt.get('putVol',0)}")
+        store_options_flow_snapshot("SLV", "yahoo-chain", opt)
+
     elif slv and len(slv_hist) >= 6 and slv["volume"]:
         recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
         if recent:
             avg5 = statistics.fmean(recent)
             if avg5 and (slv["volume"] / avg5) >= 2.2:
                 triggers.append("SLV unusual options ACTIVITY PROXY: outsized underlying volume shock")
+
+    if options_summary is None:
+        options_summary = {
+            "source": "fallback-proxy",
+            "note": "No live options chain available on this run",
+            "deltaVsPrev": {"prevTs": prev_opt.get("ts") if prev_opt else None},
+        }
 
     paid_data_gaps = []
     raw_conf = 50 + min(30, len(triggers) * 7)
@@ -3893,6 +4085,7 @@ def main():
         "alertsSentToday": state["alertsSent"],
         "alertCap": ALERT_CAP_PER_DAY,
         "optionsMode": options_mode,
+        "optionsSummary": options_summary,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
         "universeSampled": sampled,
@@ -3916,6 +4109,10 @@ def main():
             out.setdefault("notes", []).append("DB backup warning: OneDrive mirror copy failed")
     except Exception as e:
         out.setdefault("notes", []).append(f"DB write warning: {e}")
+
+    if not write_latest_snapshot(out):
+        out.setdefault("notes", []).append("Latest snapshot write warning: data/latest_heartbeat.json")
+
     print(json.dumps(out))
 
 
