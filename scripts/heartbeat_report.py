@@ -1904,6 +1904,22 @@ def load_universe_runtime_tuning(conn, lookback=36):
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
             min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
 
+    bucket_cov_vals = [v for v in bucket_symbol_coverage.values() if isinstance(v, (int, float))]
+    recent_bucket_cov_vals = [v for v in recent_bucket_symbol_coverage.values() if isinstance(v, (int, float))]
+    bucket_coverage_imbalance = (max(bucket_cov_vals) - min(bucket_cov_vals)) if len(bucket_cov_vals) >= 2 else 0.0
+    recent_bucket_coverage_imbalance = (max(recent_bucket_cov_vals) - min(recent_bucket_cov_vals)) if len(recent_bucket_cov_vals) >= 2 else None
+
+    # Keep bucket-level symbol rotation balanced before timeout pressure rises.
+    if timeout_rate <= 0.20 and isinstance(recent_bucket_coverage_imbalance, (int, float)):
+        if recent_bucket_coverage_imbalance >= 0.32:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.80)
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.6) if avg_attempted > 0 else target - 1))
+            min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+        elif recent_bucket_coverage_imbalance >= 0.24:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
+            soft_budget_util = min(soft_budget_util, 0.83)
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -1993,6 +2009,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "symbolConcentrationTrend": round(symbol_concentration_trend, 3) if isinstance(symbol_concentration_trend, (int, float)) else None,
         "bucketSymbolCoverage": {k: round(v, 3) for k, v in bucket_symbol_coverage.items()},
         "recentBucketSymbolCoverage": {k: round(v, 3) for k, v in recent_bucket_symbol_coverage.items()},
+        "bucketCoverageImbalance": round(bucket_coverage_imbalance, 3),
+        "recentBucketCoverageImbalance": round(recent_bucket_coverage_imbalance, 3) if isinstance(recent_bucket_coverage_imbalance, (int, float)) else None,
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
@@ -2759,6 +2777,90 @@ def confidence_strict_signal_mix_factor(rows, raw_conf, window=150, band=7.0):
         "window": len(recent),
     }
 
+def confidence_strict_recent_trend_factor(rows, raw_conf, recent_window=70, baseline_window=220, band=7.0):
+    # Drift check: if nearby confidence buckets recently rely more on alert-only evidence
+    # and strict follow-through weakens vs baseline, taper calibration influence.
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < 90:
+        return 0.9, {"status": "insufficient-history"}
+
+    baseline = vals[-baseline_window:] if len(vals) > baseline_window else vals
+    recent = vals[-recent_window:] if len(vals) > recent_window else vals
+
+    def strict_mix(xs):
+        weighted = []
+        n = len(xs)
+        for i, row in enumerate(xs):
+            conf = row.get("confidence")
+            if conf is None:
+                continue
+            conf_f = float(conf)
+            dist = abs(conf_f - float(raw_conf))
+            if dist > (band + 3.0):
+                continue
+
+            strict_out = strict_calibration_outcome_horizon(xs, i)
+            full_out = calibration_outcome_horizon(xs, i)
+            if strict_out is None or full_out is None:
+                continue
+
+            recency = 0.992 ** (n - 2 - i)
+            proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.25, 1.0)
+            w = recency * proximity
+            weighted.append((strict_out, full_out, w))
+
+        support = sum(w for _, _, w in weighted)
+        if support < 7.0:
+            return None
+
+        strict_rate = sum(s * w for s, _, w in weighted) / support
+        full_rate = sum(f * w for _, f, w in weighted) / support
+        strict_share = clamp((strict_rate / full_rate), 0.0, 1.25) if full_rate > 1e-9 else 1.0
+        return {
+            "strictRate": strict_rate,
+            "fullRate": full_rate,
+            "strictShare": strict_share,
+            "support": support,
+        }
+
+    base = strict_mix(baseline)
+    rec = strict_mix(recent)
+    if not base or not rec:
+        return 0.9, {
+            "status": "insufficient-support",
+            "baselineSupport": round(base.get("support", 0.0), 2) if base else 0.0,
+            "recentSupport": round(rec.get("support", 0.0), 2) if rec else 0.0,
+        }
+
+    share_delta = rec["strictShare"] - base["strictShare"]
+    strict_rate_delta = rec["strictRate"] - base["strictRate"]
+
+    factor = 1.0
+    if rec["strictShare"] <= 0.54 and share_delta <= -0.10:
+        factor = 0.66
+    elif rec["strictShare"] <= 0.62 and share_delta <= -0.07:
+        factor = 0.78
+    elif strict_rate_delta <= -0.10:
+        factor = 0.84
+
+    support_factor = clamp(min(base["support"], rec["support"]) / 18.0, 0.55, 1.0)
+    factor = min(factor, support_factor) if factor < 1.0 else factor
+
+    return factor, {
+        "status": "ok",
+        "baselineStrictShare": round(base["strictShare"], 3),
+        "recentStrictShare": round(rec["strictShare"], 3),
+        "strictShareDelta": round(share_delta, 3),
+        "baselineStrictRate": round(base["strictRate"], 3),
+        "recentStrictRate": round(rec["strictRate"], 3),
+        "strictRateDelta": round(strict_rate_delta, 3),
+        "baselineSupport": round(base["support"], 2),
+        "recentSupport": round(rec["support"], 2),
+        "recentWindow": len(recent),
+        "baselineWindow": len(baseline),
+    }
+
+
 def confidence_model_empirical_agreement_factor(model_q, empirical):
     if not empirical:
         return 0.9, {"status": "insufficient-empirical"}
@@ -3075,6 +3177,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     strict_signal_mix_factor, strict_signal_mix_meta = confidence_strict_signal_mix_factor(rows or [], raw_conf)
     fit_factor *= strict_signal_mix_factor
 
+    strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
+    fit_factor *= strict_recent_trend_factor
+
     model_empirical_agreement_factor, model_empirical_agreement_meta = confidence_model_empirical_agreement_factor(model_q_before_blend, empirical)
     fit_factor *= model_empirical_agreement_factor
 
@@ -3128,6 +3233,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
         or strict_signal_mix_factor < 0.58
+        or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
         or strict_quality_factor < 0.58
@@ -3246,6 +3352,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "outcomeBalanceMeta": outcome_balance_meta,
         "strictSignalMixFactor": round(strict_signal_mix_factor, 3),
         "strictSignalMixMeta": strict_signal_mix_meta,
+        "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
+        "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
         "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
         "recentBucketAlignmentFactor": round(recent_bucket_alignment_factor, 3),

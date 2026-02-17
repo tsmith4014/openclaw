@@ -2433,6 +2433,67 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertLess(tuning["recentBucketSymbolCoverage"].get("NDX", 1.0), 0.25)
         self.assertEqual(tuning["coverageBias"].get("NDX"), 2)
 
+    def test_bucket_coverage_imbalance_tightens_share_guardrail(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-15T12:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # SPX/NDX rotate broadly; R3K remains narrow to force imbalance.
+            for t in ("JPM", "XOM", "UNH"):
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:SPX"))
+            for t in ("AAPL", "MSFT", "NVDA"):
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:NDX"))
+            for t in ("GDX", "GDX"):
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        conn.close()
+
+        self.assertIn("recentBucketCoverageImbalance", tuning)
+        self.assertGreaterEqual(tuning.get("recentBucketCoverageImbalance") or 0, 0.12)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.46)
+
+
+class CalibrationDriftTests(unittest.TestCase):
+    def test_strict_recent_trend_factor_damps_when_strict_share_drops(self):
+        rows = []
+        for i in range(220):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        for i in range(80):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 10 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        factor, meta = hr.confidence_strict_recent_trend_factor(rows, raw_conf=67)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
