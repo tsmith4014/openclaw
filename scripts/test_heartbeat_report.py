@@ -1311,6 +1311,39 @@ class RuntimeTuningTests(unittest.TestCase):
         # Widened window should include older strict rows and raise share above pure-recent level.
         self.assertGreater(cal.get("recentStrictSignalShare", 0.0), 0.20)
 
+    def test_confidence_loader_can_expand_recent_window_twice_when_strict_share_remains_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Oldest strict rows are outside the first widened 180-run window.
+        for i in range(40):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (55 + (i % 8), 1, 0, 0),
+            )
+        for i in range(220):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (58 + (i % 8), 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=260)
+        self.assertIsNotNone(cal)
+        self.assertGreaterEqual(cal.get("recentWindow", 0), 220)
+        self.assertLess(cal.get("recentStrictSignalShare", 1.0), 0.18)
+
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
@@ -2671,6 +2704,47 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertIn("recentBucketSymbolCoverage", tuning)
         self.assertLess(tuning["recentBucketSymbolCoverage"].get("NDX", 1.0), 0.25)
         self.assertEqual(tuning["coverageBias"].get("NDX"), 2)
+
+    def test_runtime_tuning_avoids_strong_underrotation_bias_when_recent_timeouts_hot(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-16T12:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "batchSize": 9,
+                    "attempted": 7,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 1, "R3K": 1},
+                    "timedOut": True if i < 8 else False,
+                    "budgetHit": True if i < 8 else False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            ndx = ("AAPL", "MSFT") if i < 8 else ("AAPL", "MSFT", "NVDA")
+            spx_pool = ("JPM", "XOM", "UNH", "JNJ", "LLY", "HD", "PG")
+            r3k_pool = ("URI", "PWR", "GDX", "GDXJ", "SIL", "NEM")
+            spx = (spx_pool[i % len(spx_pool)], spx_pool[(i + 1) % len(spx_pool)], spx_pool[(i + 2) % len(spx_pool)])
+            r3k = (r3k_pool[i % len(r3k_pool)], r3k_pool[(i + 1) % len(r3k_pool)])
+            for t in spx:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.2, 0, "sample:SPX"))
+            for t in ndx:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.2, 0, "sample:NDX"))
+            for t in r3k:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.2, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        conn.close()
+
+        self.assertGreater(tuning.get("recentTimeoutRate", 0.0), 0.5)
+        self.assertLessEqual(tuning.get("coverageBias", {}).get("NDX", 0), 1)
 
     def test_bucket_coverage_imbalance_tightens_share_guardrail(self):
         conn = hr.sqlite3.connect(":memory:")

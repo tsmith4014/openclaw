@@ -1255,6 +1255,15 @@ def load_confidence_calibration(conn, lookback=260):
         widened = min(len(norm), 180)
         recent_rows = norm[-widened:]
         recent_strict_share = strict_signal_share(recent_rows)
+
+        # If strict evidence is still very thin after the first widen, take one
+        # additional expansion step so SQLite calibration is less driven by
+        # alert-only streaks in fast regime changes.
+        if recent_strict_share < 0.18 and len(norm) > widened:
+            widened2 = min(len(norm), max(220, widened + 24))
+            if widened2 > widened:
+                recent_rows = norm[-widened2:]
+                recent_strict_share = strict_signal_share(recent_rows)
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
 
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
@@ -2080,8 +2089,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
             b_cov = bucket_symbol_coverage.get(b, 0.0)
             b_recent_cov = recent_bucket_symbol_coverage.get(b, 0.0)
             if hit_rate >= 0.22:
-                if b_recent_cov > 0 and b_recent_cov < 0.22 and hit_rate >= 0.28:
-                    # Severe recent under-rotation with healthy quotes: push stronger rebalance.
+                if (
+                    b_recent_cov > 0
+                    and b_recent_cov < 0.22
+                    and hit_rate >= 0.28
+                    and timeout_rate <= 0.16
+                    and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.20)
+                    and (not isinstance(recent_starvation_rate, (int, float)) or recent_starvation_rate <= 0.26)
+                ):
+                    # Severe recent under-rotation with healthy quotes: push stronger rebalance
+                    # only while timeout/coverage pressure is controlled.
                     coverage_bias[b] = max(coverage_bias[b], 2)
                 elif b_recent_cov > 0 and b_recent_cov < 0.34:
                     coverage_bias[b] = max(coverage_bias[b], 1)
@@ -2095,6 +2112,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
                     symbol_coverage_rate > 0
                     and symbol_coverage_rate < 0.88
                     and timeout_rate <= 0.12
+                    and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.16)
+                    and (not isinstance(recent_starvation_rate, (int, float)) or recent_starvation_rate <= 0.24)
                     and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.84)
                     and b_recent_cov > 0
                     and b_recent_cov < 0.30
