@@ -3328,6 +3328,92 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLess(meta_weak.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_weak, adj_base)
 
+    def test_apply_calibration_uses_loader_global_bin_coverage_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.08,
+            "intercept": 0.06,
+            "samples": 170,
+            "effectiveSamples": 135.0,
+            "observedRate": 0.52,
+            "r2": 0.74,
+            "lift": 0.14,
+            "recentLift": 0.11,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+            "recentStrictEvidenceFactor": 0.95,
+            "globalStrictEvidenceFactor": 0.95,
+            "recentBinCoverageFactor": 0.95,
+        }
+        weak_global_cov = dict(base_cal)
+        weak_global_cov["globalBinCoverageFactor"] = 0.72
+
+        adj_base, meta_base = hr.apply_confidence_calibration(67, base_cal, rows=[])
+        adj_weak, meta_weak = hr.apply_confidence_calibration(67, weak_global_cov, rows=[])
+
+        self.assertIn("calGlobalBinCoverageFactor", meta_weak)
+        self.assertLess(meta_weak.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_weak, adj_base)
+
+    def test_runtime_tuning_healthy_window_allows_one_step_batch_expansion(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT,
+                payload_json TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE universe_signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_ts_utc TEXT,
+                ticker TEXT,
+                r1 REAL,
+                score REAL,
+                bucket TEXT
+            )
+            """
+        )
+
+        for i in range(18):
+            ts = f"2026-02-17T{i:02d}:00:00+00:00"
+            payload = {
+                "universeScan": {
+                    "batchSize": 7,
+                    "attempted": 7,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.3,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "sampled": [
+                        f"SPX{i % 12}",
+                        f"SPX{(i + 1) % 12}",
+                        f"NDX{i % 10}",
+                        f"NDX{(i + 2) % 10}",
+                        f"R3K{i % 14}",
+                        f"R3K{(i + 3) % 14}",
+                    ],
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "RBLX", 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

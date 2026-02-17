@@ -1457,10 +1457,12 @@ def load_confidence_calibration(conn, lookback=260):
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
 
-    # SQLite recent-window confidence-bin coverage: when recent history clusters
-    # in a narrow confidence pocket, damp recent calibration influence to reduce
-    # overfit and improve out-of-window signal quality.
+    # SQLite confidence-bin coverage checks:
+    # - recent window guards against short-regime overfit
+    # - global window guards against narrow long-run confidence distributions
+    #   that can still leak into blended calibration behavior.
     recent_bin_cov_factor, recent_bin_cov_meta = confidence_bin_coverage_factor(recent_rows)
+    global_bin_cov_factor, global_bin_cov_meta = confidence_bin_coverage_factor(norm)
 
     recent_strict_factor = 1.0
     if recent_cal is not None:
@@ -1497,6 +1499,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Global confidence-bin health should also taper fit influence when the
+        # long-run SQLite distribution is too narrow (helps reduce false precision).
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(global_bin_cov_factor), 0.70, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         # Additional strict high-confidence gate from SQLite history: if recent
         # >=66 confidence runs are not delivering strict follow-through, taper
         # calibration influence to improve signal quality.
@@ -1527,6 +1537,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
         cal["recentBinCoverageFactor"] = round(recent_bin_cov_factor, 3)
         cal["recentBinCoverageMeta"] = recent_bin_cov_meta
+        cal["globalBinCoverageFactor"] = round(global_bin_cov_factor, 3)
+        cal["globalBinCoverageMeta"] = global_bin_cov_meta
         cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
         cal["globalStrictEvidenceMeta"] = global_strict_meta
         cal["highConfidenceStrictEvidenceFactor"] = round(hi_conf_strict_factor, 3)
@@ -2216,6 +2228,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
+
+    # Healthy-runtime expansion: widen rotating coverage by one slot only when
+    # timeout pressure, concentration, and bucket imbalance are all controlled.
+    if (
+        timeout_rate <= 0.06
+        and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.08)
+        and broad_coverage_rate >= 0.74
+        and processed_ratio >= 0.74
+        and (not isinstance(recent_symbol_concentration, (int, float)) or recent_symbol_concentration <= 0.16)
+        and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.78)
+    ):
+        recommended_batch_size = min(ceiling, max(recommended_batch_size, int(round(avg_attempted + 1.0)) if avg_attempted > 0 else recommended_batch_size + 1))
 
     # After budget increases (e.g. 3.6s+), allow moderate throughput recovery
     # when matched-budget history shows broad and reliable coverage.
@@ -3694,6 +3718,10 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Loader metadata remains useful even when row history is sparse/unavailable.
         fit_factor *= clamp(float(cal_recent_bin_cov_factor), 0.55, 1.0)
 
+    cal_global_bin_cov_factor = cal.get("globalBinCoverageFactor")
+    if isinstance(cal_global_bin_cov_factor, (int, float)):
+        fit_factor *= clamp(float(cal_global_bin_cov_factor), 0.70, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -3882,6 +3910,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calHighConfidenceStrictEvidenceFactor": round(cal_hi_conf_strict_factor, 3) if isinstance(cal_hi_conf_strict_factor, (int, float)) else None,
         "calHighConfidenceStrictEvidenceMeta": cal.get("highConfidenceStrictEvidenceMeta") if isinstance(cal, dict) else None,
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
+        "calGlobalBinCoverageFactor": round(cal_global_bin_cov_factor, 3) if isinstance(cal_global_bin_cov_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
