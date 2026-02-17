@@ -137,6 +137,24 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertLessEqual(counts["SPX"], 3)
         self.assertGreaterEqual(counts["NDX"], counts["SPX"])
 
+    def test_calm_starvation_rescue_allocates_min_slots_for_under_rotated_bucket(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 0,
+            "universeTimeoutStreak": 0,
+            "universeBucketReliability": {"SPX": 0.34, "NDX": 0.36, "R3K": 0.35},
+            "universeBucketStarvation": {"SPX": 0.10, "NDX": 0.95, "R3K": 0.12},
+            "universeCoverageBias": {"SPX": 2, "NDX": -2, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreaterEqual(counts["NDX"], hr.UNIVERSE_STARVATION_RESCUE_MIN_ALLOC)
+        self.assertEqual(sum(counts.values()), 12)
+
     def test_analyze_advances_offsets_by_attempted_symbols(self):
         original_parse_quote = hr.parse_quote
         try:
@@ -1304,6 +1322,32 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIn("calGlobalStrictEvidenceFactor", meta_low)
         self.assertLess(meta_low.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_low, adj_base)
+
+    def test_recent_strict_signal_share_metadata_damps_high_confidence_fit(self):
+        base_cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 190,
+            "effectiveSamples": 145.0,
+            "observedRate": 0.53,
+            "r2": 0.74,
+            "lift": 0.14,
+            "recentLift": 0.11,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+            "recentStrictSignalShare": 0.34,
+        }
+        thin_strict_cal = dict(base_cal)
+        thin_strict_cal["recentStrictSignalShare"] = 0.13
+
+        adj_base, meta_base = hr.apply_confidence_calibration(67, base_cal, rows=[])
+        adj_thin, meta_thin = hr.apply_confidence_calibration(67, thin_strict_cal, rows=[])
+
+        self.assertIn("calRecentStrictSignalShare", meta_thin)
+        self.assertIn("recentStrictShareFactor", meta_thin)
+        self.assertLess(meta_thin.get("recentStrictShareFactor", 1.0), meta_base.get("recentStrictShareFactor", 1.0))
+        self.assertLess(meta_thin.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_thin, adj_base)
 
     def test_strict_blend_gate_uses_most_conservative_source(self):
         cal = {

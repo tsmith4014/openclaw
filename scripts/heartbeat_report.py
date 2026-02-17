@@ -76,6 +76,8 @@ UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
 UNIVERSE_BUCKET_MAX_SHARE_NORMAL = 0.50
 UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
 UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
+UNIVERSE_STARVATION_RESCUE_THRESHOLD = 0.88
+UNIVERSE_STARVATION_RESCUE_MIN_ALLOC = 2
 
 CALIBRATION_ALERT_ONLY_EVIDENCE = 0.25
 STRICT_RECENT_BLEND_MIN_FACTOR = 0.40
@@ -647,6 +649,36 @@ def build_rotating_batch(state):
             i += 1
             if i > len(refill_order) * 6:
                 break
+
+    # Calm-regime starvation rescue: if one bucket is persistently under-rotated,
+    # reserve a small floor allocation so broader symbol coverage can recover
+    # before timeout pressure appears.
+    if timeout_streak == 0 and budget_pressure == 0 and target_batch >= (len(bucket_names) * UNIVERSE_MIN_ATTEMPTS_PER_BUCKET):
+        rescue_candidates = [
+            b for b in bucket_names
+            if clamp(float(starvation.get(b, 0.0) or 0.0), 0.0, 1.0) >= UNIVERSE_STARVATION_RESCUE_THRESHOLD
+            and effective_reliability(b) >= 0.22
+            and alloc.get(b, 0) < UNIVERSE_STARVATION_RESCUE_MIN_ALLOC
+        ]
+        for rescue_bucket in rescue_candidates:
+            while alloc.get(rescue_bucket, 0) < UNIVERSE_STARVATION_RESCUE_MIN_ALLOC:
+                donors = sorted(
+                    (
+                        b for b in bucket_names
+                        if b != rescue_bucket and alloc.get(b, 0) > UNIVERSE_STARVATION_RESCUE_MIN_ALLOC
+                    ),
+                    key=lambda b: (
+                        alloc.get(b, 0),
+                        -clamp(float(starvation.get(b, 0.0) or 0.0), 0.0, 1.0),
+                        effective_reliability(b),
+                    ),
+                    reverse=True,
+                )
+                if not donors:
+                    break
+                donor = donors[0]
+                alloc[donor] -= 1
+                alloc[rescue_bucket] += 1
 
     # Under sustained budget stress, cap per-bucket allocation before fetching.
     # This avoids building oversized batches that immediately hit per-bucket attempt skips,
@@ -3771,6 +3803,20 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if isinstance(cal_hi_conf_strict_factor, (int, float)):
         fit_factor *= clamp(float(cal_hi_conf_strict_factor), 0.55, 1.0)
 
+    cal_recent_strict_share = cal.get("recentStrictSignalShare")
+    recent_strict_share_factor = 1.0
+    if isinstance(cal_recent_strict_share, (int, float)):
+        share = float(cal_recent_strict_share)
+        # If recent SQLite history is alert-only heavy, taper calibration influence
+        # at higher confidence levels to reduce optimistic drift.
+        if raw_conf >= 64:
+            recent_strict_share_factor = clamp((share - 0.11) / 0.22, 0.52, 1.0)
+        elif raw_conf >= 60:
+            recent_strict_share_factor = clamp((share - 0.10) / 0.24, 0.60, 1.0)
+        else:
+            recent_strict_share_factor = clamp((share - 0.08) / 0.28, 0.68, 1.0)
+        fit_factor *= recent_strict_share_factor
+
     cal_recent_bin_cov_factor = cal.get("recentBinCoverageFactor")
     if isinstance(cal_recent_bin_cov_factor, (int, float)):
         # Loader metadata remains useful even when row history is sparse/unavailable.
@@ -4000,6 +4046,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentStrictEvidenceFactor": round(cal_recent_strict_factor, 3) if isinstance(cal_recent_strict_factor, (int, float)) else None,
         "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
         "calHighConfidenceStrictEvidenceFactor": round(cal_hi_conf_strict_factor, 3) if isinstance(cal_hi_conf_strict_factor, (int, float)) else None,
+        "calRecentStrictSignalShare": round(cal_recent_strict_share, 3) if isinstance(cal_recent_strict_share, (int, float)) else None,
+        "recentStrictShareFactor": round(recent_strict_share_factor, 3),
         "calHighConfidenceStrictEvidenceMeta": cal.get("highConfidenceStrictEvidenceMeta") if isinstance(cal, dict) else None,
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "calGlobalBinCoverageFactor": round(cal_global_bin_cov_factor, 3) if isinstance(cal_global_bin_cov_factor, (int, float)) else None,
