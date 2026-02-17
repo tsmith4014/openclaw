@@ -86,6 +86,8 @@ COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
 COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
 COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
 COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY = 0.74
+COVERAGE_EXPANSION_MAX_RECENT_BUCKET_SHARE = 0.54
+COVERAGE_EXPANSION_MAX_BUCKET_SHARE_TREND = 0.05
 
 CALIBRATION_RECENT_BRIER_DRIFT_FREE = 0.02
 CALIBRATION_RECENT_BRIER_DRIFT_MAX = 0.08
@@ -156,7 +158,7 @@ def recent_brier_drift_factor(base_brier, recent_brier):
     return clamp(1.0 - penalty, 0.78, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None):
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -183,6 +185,11 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if isinstance(recent_symbol_diversity, (int, float)) and recent_symbol_diversity < COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY:
         return False
     if isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08:
+        return False
+    # Expansion should pause if bucket concentration is already elevated.
+    if isinstance(recent_bucket_share, (int, float)) and recent_bucket_share > COVERAGE_EXPANSION_MAX_RECENT_BUCKET_SHARE:
+        return False
+    if isinstance(bucket_share_trend, (int, float)) and bucket_share_trend > COVERAGE_EXPANSION_MAX_BUCKET_SHARE_TREND:
         return False
     return True
 
@@ -1329,6 +1336,8 @@ def blend_calibrations(base_cal, recent_cal):
         "intercept": (base_cal["intercept"] * w_base) + (recent_cal["intercept"] * w_recent),
         "samples": int(round((base_cal.get("samples", 0) * w_base) + (recent_cal.get("samples", 0) * w_recent))),
         "effectiveSamples": round((base_eff * w_base) + (recent_eff * w_recent), 1),
+        "baseEffectiveSamples": round(base_eff, 1),
+        "recentEffectiveSamples": round(recent_eff, 1),
         "observedRate": (base_cal.get("observedRate", 0.5) * w_base) + (recent_cal.get("observedRate", 0.5) * w_recent),
         "r2": (base_r2 * w_base) + (recent_r2 * w_recent),
         "weightedSum": round((float(base_cal.get("weightedSum", base_eff)) * w_base) + (float(recent_cal.get("weightedSum", recent_eff)) * w_recent), 3),
@@ -2121,12 +2130,14 @@ def load_universe_runtime_tuning(conn, lookback=36):
         symbol_concentration_trend=symbol_concentration_trend,
         recent_symbol_diversity=recent_symbol_diversity_ratio,
         symbol_diversity_trend=symbol_diversity_trend,
+        recent_bucket_share=recent_max_bucket_share_avg,
+        bucket_share_trend=max_bucket_share_trend,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         expansion_steps = 0
         if symbol_coverage_rate <= 0.78:
             expansion_steps += 1
-        if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.70:
+        if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.74:
             expansion_steps += 1
 
         # If runtime remains healthy but symbol rotation is still stale, allow one
@@ -3800,6 +3811,31 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         stability_factor = min(slope_stability, lift_stability, brier_stability)
         fit_factor *= stability_factor
 
+    # SQLite history support calibration: if one blend window is thin relative to its weight,
+    # damp fit influence so confidence quality remains stable.
+    window_support_factor = 1.0
+    window_support_meta = {"status": "n/a"}
+    cal_recent_eff = cal.get("recentEffectiveSamples")
+    cal_base_eff = cal.get("baseEffectiveSamples")
+    blend_weights = cal.get("blendWeights") if isinstance(cal.get("blendWeights"), dict) else {}
+    if isinstance(cal_recent_eff, (int, float)) and isinstance(cal_base_eff, (int, float)):
+        recent_w = float(blend_weights.get("recent", 0.5))
+        base_w = float(blend_weights.get("base", 0.5))
+        # Higher blend weights require stronger effective support from that window.
+        recent_support = clamp(float(cal_recent_eff) / (30.0 + (30.0 * recent_w)), 0.55, 1.0)
+        base_support = clamp(float(cal_base_eff) / (50.0 + (35.0 * base_w)), 0.60, 1.0)
+        window_support_factor = min(recent_support, base_support)
+        fit_factor *= window_support_factor
+        window_support_meta = {
+            "status": "ok",
+            "recentSupport": round(recent_support, 3),
+            "baseSupport": round(base_support, 3),
+            "recentEffectiveSamples": round(float(cal_recent_eff), 1),
+            "baseEffectiveSamples": round(float(cal_base_eff), 1),
+            "recentBlendWeight": round(recent_w, 3),
+            "baseBlendWeight": round(base_w, 3),
+        }
+
     status = "ok"
     if (
         cal.get("slope", 0.0) <= 0
@@ -3825,6 +3861,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_quality_factor < 0.58
         or strict_empirical_factor < 0.58
         or recent_regime_quality_factor < 0.58
+        or window_support_factor < 0.58
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -3918,6 +3955,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "distributionFactor": round(distribution_factor, 3),
         "distributionStats": dist,
         "stabilityFactor": round(stability_factor, 3),
+        "windowSupportFactor": round(window_support_factor, 3),
+        "windowSupportMeta": window_support_meta,
         "monotonicityFactor": round(monotonicity_factor, 3),
         "monotonicityMeta": monotonicity_meta,
         "binCoverageFactor": round(bin_coverage_factor, 3),

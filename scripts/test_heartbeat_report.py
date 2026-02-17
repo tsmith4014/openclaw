@@ -575,6 +575,29 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLessEqual(abs(meta.get("adjustment", 0)), abs(stable_meta.get("adjustment", 0)))
         self.assertTrue(40 <= adjusted <= 85)
 
+    def test_window_support_factor_damps_thin_recent_window_in_blended_calibration(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.05,
+            "samples": 150,
+            "effectiveSamples": 95.0,
+            "baseEffectiveSamples": 120.0,
+            "recentEffectiveSamples": 12.0,
+            "observedRate": 0.55,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.17,
+            "mode": "blended-base-recent",
+            "blendWeights": {"base": 0.42, "recent": 0.58},
+            "blendDiagnostics": {"slopeDelta": 0.01, "liftDelta": 0.02, "brierDelta": 0.01},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(66, cal, rows=[])
+        self.assertLess(meta.get("windowSupportFactor", 1.0), 0.8)
+        self.assertEqual(meta.get("windowSupportMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 66)
+
     def test_weak_or_inverted_fit_is_damped(self):
         cal = {
             "slope": -0.01,
@@ -1366,6 +1389,36 @@ class RuntimeTuningTests(unittest.TestCase):
                 recent_timeout_rate=0.10,
                 processed_ratio=0.74,
                 recent_effective_breadth=0.70,
+            )
+        )
+
+    def test_coverage_expansion_gate_blocks_when_bucket_share_is_concentrated(self):
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.06,
+                broad_coverage_rate=0.82,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.30,
+                recent_timeout_rate=0.08,
+                processed_ratio=0.78,
+                recent_effective_breadth=0.72,
+                recent_bucket_share=0.58,
+                bucket_share_trend=0.01,
+            )
+        )
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.06,
+                broad_coverage_rate=0.82,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.30,
+                recent_timeout_rate=0.08,
+                processed_ratio=0.78,
+                recent_effective_breadth=0.72,
+                recent_bucket_share=0.50,
+                bucket_share_trend=0.08,
             )
         )
 
