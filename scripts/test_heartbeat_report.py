@@ -1149,6 +1149,34 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("strictQualityFactor", 1.0), 0.8)
         self.assertLessEqual(adjusted, 68)
 
+    def test_strict_empirical_factor_damps_when_strict_history_underperforms(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.51,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(180):
+            rows.append({
+                "confidence": 68 if i >= 80 else 56,
+                "trigger_count": 0 if i >= 80 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 80 else 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows)
+        self.assertIn("strictEmpiricalFactor", meta)
+        self.assertIn("strictEmpiricalFactorMeta", meta)
+        self.assertLess(meta.get("strictEmpiricalFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 68)
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
@@ -1279,6 +1307,50 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertIn("breadthTrend", tuning)
         self.assertLess(tuning.get("recentBreadthRatio", 1.0), 0.8)
         self.assertLess(tuning.get("breadthTrend", 0.0), 0.0)
+
+    def test_runtime_tuning_tracks_recent_bucket_share_trend(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        # Older runs are balanced.
+        for _ in range(8):
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 9,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 3},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+
+        # Recent runs are more concentrated in SPX.
+        for _ in range(6):
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 6, "NDX": 1, "R3K": 1},
+                    "bucketHits": {"SPX": 4, "NDX": 1, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=30)
+        conn.close()
+
+        self.assertIn("recentMaxBucketShareAvg", tuning)
+        self.assertIn("maxBucketShareTrend", tuning)
+        self.assertGreater(tuning.get("recentMaxBucketShareAvg", 0), tuning.get("maxBucketShareAvg", 0))
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
 
     def test_runtime_tuning_activates_combined_timeout_breadth_stress_guard(self):
         conn = hr.sqlite3.connect(":memory:")

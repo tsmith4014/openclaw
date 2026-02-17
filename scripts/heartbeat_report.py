@@ -1595,6 +1595,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         except Exception:
             continue
     max_bucket_share_avg = statistics.fmean(bucket_shares) if bucket_shares else 0.0
+    recent_max_bucket_share_avg = None
+    max_bucket_share_trend = None
+    if bucket_shares and recent_window >= 6:
+        recent_bucket_shares = bucket_shares[:recent_window]
+        if recent_bucket_shares:
+            recent_max_bucket_share_avg = statistics.fmean(recent_bucket_shares)
+            max_bucket_share_trend = recent_max_bucket_share_avg - max_bucket_share_avg
 
     # Lower soft-stop threshold during timeout-heavy periods to preserve broader rotation
     # while avoiding hard budget breaches.
@@ -1608,6 +1615,17 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recommended_bucket_max_share = 0.49
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.80:
         recommended_bucket_max_share = 0.52
+
+    if isinstance(recent_max_bucket_share_avg, (int, float)):
+        # Recent bucket concentration trend is an early warning before hard timeouts.
+        if recent_max_bucket_share_avg >= 0.58 or (
+            isinstance(max_bucket_share_trend, (int, float)) and max_bucket_share_trend >= 0.06
+        ):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.43)
+            soft_budget_util = min(soft_budget_util, 0.79)
+        elif recent_max_bucket_share_avg >= 0.54:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+            soft_budget_util = min(soft_budget_util, 0.82)
 
     # If buckets are frequently skipped despite low timeout rate, tighten share caps
     # and stop slightly earlier once minimum breadth is achieved.
@@ -1719,6 +1737,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # If one bucket dominates attempts too often, keep batch modest to preserve interleaved breadth.
     if max_bucket_share_avg >= 0.54 and timeout_rate >= 0.16:
         target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, avg_attempted if avg_attempted > 0 else target - 1))
+
+    if isinstance(recent_max_bucket_share_avg, (int, float)):
+        if recent_max_bucket_share_avg >= 0.58 or (
+            isinstance(max_bucket_share_trend, (int, float)) and max_bucket_share_trend >= 0.06
+        ):
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.8) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        elif recent_max_bucket_share_avg >= 0.54:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
 
     # Even without hard timeouts, repeated bucket starvation means breadth is not landing in time.
     if avg_starvation_rate >= 0.25:
@@ -1946,6 +1973,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "stressScore": stress_score,
         "starvationRates": {k: round(v, 3) for k, v in starvation_rates.items()},
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
+        "recentMaxBucketShareAvg": round(recent_max_bucket_share_avg, 3) if isinstance(recent_max_bucket_share_avg, (int, float)) else None,
+        "maxBucketShareTrend": round(max_bucket_share_trend, 3) if isinstance(max_bucket_share_trend, (int, float)) else None,
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
         "recommendedBatchSize": recommended_batch_size,
         "minAttemptsPerBucket": min_attempts_per_bucket,
@@ -2294,6 +2323,40 @@ def confidence_strict_empirical_penalty(rows, raw_conf):
         "stderr": round(strict_emp.get("stderr", 0.0), 4),
     }
     return penalty, meta
+
+
+def confidence_strict_empirical_factor(rows, raw_conf):
+    # Smooth damping factor from strict SQLite outcomes around this confidence band.
+    # This complements stepwise penalties with a gradual fit taper when strict quality drifts.
+    if len(rows) < 70:
+        return 0.9, {"status": "insufficient-history"}
+
+    strict_emp = strict_empirical_quality_details(rows, raw_conf)
+    if not strict_emp:
+        return 0.9, {"status": "insufficient-support"}
+
+    support = float(strict_emp.get("support", 0.0) or 0.0)
+    conservative_obs = float(strict_emp.get("conservativeObserved", strict_emp.get("observed", 0.0)) or 0.0)
+    expected = float(strict_emp.get("expected", confidence_to_prob(raw_conf)) or 0.0)
+    conservative_gap = conservative_obs - expected
+
+    # Negative strict-gap means high-confidence mapping is over-predicting strict follow-through.
+    if conservative_gap >= -0.03:
+        factor = 1.0
+    elif conservative_gap <= -0.16:
+        factor = 0.56
+    else:
+        factor = clamp(1.0 - ((abs(conservative_gap) - 0.03) / 0.22), 0.56, 1.0)
+
+    support_factor = clamp(support / 18.0, 0.55, 1.0)
+    factor = min(factor, support_factor) if factor < 1.0 else factor
+    return factor, {
+        "status": "ok",
+        "support": round(support, 2),
+        "conservativeGap": round(conservative_gap, 3),
+        "conservativeObserved": round(conservative_obs, 3),
+        "expected": round(expected, 3),
+    }
 
 
 def confidence_distribution_stats(rows):
@@ -2949,6 +3012,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     strict_quality_factor, strict_quality_meta = confidence_strict_quality_factor(rows or [], raw_conf)
     fit_factor *= strict_quality_factor
 
+    strict_empirical_factor, strict_empirical_factor_meta = confidence_strict_empirical_factor(rows or [], raw_conf)
+    fit_factor *= strict_empirical_factor
+
     recent_regime_quality_factor, recent_regime_quality_meta = confidence_recent_regime_quality_factor(rows or [], raw_conf)
     fit_factor *= recent_regime_quality_factor
 
@@ -2992,6 +3058,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
         or strict_quality_factor < 0.58
+        or strict_empirical_factor < 0.58
         or recent_regime_quality_factor < 0.58
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
@@ -3110,6 +3177,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "recentBucketAlignmentMeta": recent_bucket_alignment_meta,
         "strictQualityFactor": round(strict_quality_factor, 3),
         "strictQualityMeta": strict_quality_meta,
+        "strictEmpiricalFactor": round(strict_empirical_factor, 3),
+        "strictEmpiricalFactorMeta": strict_empirical_factor_meta,
         "recentRegimeQualityFactor": round(recent_regime_quality_factor, 3),
         "recentRegimeQualityMeta": recent_regime_quality_meta,
         "empiricalSupportFactor": round(empirical_support_factor, 3),
