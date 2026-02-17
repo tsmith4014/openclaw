@@ -1311,6 +1311,30 @@ class RuntimeTuningTests(unittest.TestCase):
                 recent_timeout_rate=0.24,
             )
         )
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.08,
+                broad_coverage_rate=0.80,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.40,
+                recent_timeout_rate=0.10,
+                processed_ratio=0.55,
+                recent_effective_breadth=0.70,
+            )
+        )
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.08,
+                broad_coverage_rate=0.80,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.40,
+                recent_timeout_rate=0.10,
+                processed_ratio=0.74,
+                recent_effective_breadth=0.52,
+            )
+        )
         self.assertTrue(
             hr.coverage_expansion_allowed(
                 timeout_rate=0.08,
@@ -1319,6 +1343,8 @@ class RuntimeTuningTests(unittest.TestCase):
                 timeout_trend_stressed=False,
                 soft_stop_rate=0.40,
                 recent_timeout_rate=0.10,
+                processed_ratio=0.74,
+                recent_effective_breadth=0.70,
             )
         )
 
@@ -1426,6 +1452,40 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertIsNotNone(cal)
         self.assertGreaterEqual(cal.get("recentWindow", 0), 220)
         self.assertLess(cal.get("recentStrictSignalShare", 1.0), 0.18)
+
+    def test_confidence_loader_adapts_base_window_when_recent_strict_quality_slumps(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Older rows carry strict outcomes; recent rows are mostly alert-only.
+        for i in range(110):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (54 + (i % 10), 1 if i % 2 == 0 else 0, 0, 0),
+            )
+        for i in range(150):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (58 + (i % 8), 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, rows = hr.load_confidence_calibration(conn, lookback=260)
+        self.assertEqual(len(rows), 260)
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("baseWindow", 260), 260)
+        self.assertLessEqual(cal.get("baseWindow", 260), 190)
 
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")

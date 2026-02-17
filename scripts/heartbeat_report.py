@@ -82,6 +82,8 @@ STRICT_RECENT_BRIER_PENALTY_THRESHOLD = 0.23
 STRICT_RECENT_BRIER_PENALTY_MAX = 0.22
 COVERAGE_EXPANSION_SOFT_STOP_MAX = 0.58
 COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
+COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
+COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -136,7 +138,7 @@ def strict_recent_brier_penalty_factor(recent_strict_share, recent_brier):
     return clamp(1.0 - penalty, 1.0 - STRICT_RECENT_BRIER_PENALTY_MAX, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate):
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -148,6 +150,11 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if isinstance(soft_stop_rate, (int, float)) and soft_stop_rate > COVERAGE_EXPANSION_SOFT_STOP_MAX:
         return False
     if isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate > COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX:
+        return False
+    # Expansion is safe only when recent throughput and breadth are healthy.
+    if isinstance(processed_ratio, (int, float)) and processed_ratio < COVERAGE_EXPANSION_MIN_PROCESSED_RATIO:
+        return False
+    if isinstance(recent_effective_breadth, (int, float)) and recent_effective_breadth < COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH:
         return False
     return True
 
@@ -1287,7 +1294,20 @@ def load_confidence_calibration(conn, lookback=260):
     rows = cur.fetchall()
     rows = list(reversed(rows))
     norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0} for r in rows if r[0] is not None]
-    base_cal = compute_calibration_from_rows(norm)
+
+    # Adaptive base window: recent regime weakness should not be drowned out by older
+    # SQLite history when confidence quality is deteriorating.
+    base_window = len(norm)
+    if len(norm) >= 200:
+        global_share = strict_signal_share(norm)
+        recent_probe = norm[-90:]
+        recent_share_probe = strict_signal_share(recent_probe)
+        if recent_share_probe <= max(0.17, global_share - 0.11):
+            base_window = min(base_window, 190)
+        if recent_share_probe <= 0.14:
+            base_window = min(base_window, 170)
+    base_rows = norm[-base_window:] if base_window < len(norm) else norm
+    base_cal = compute_calibration_from_rows(base_rows)
 
     default_recent_window = 120
     recent_rows = norm[-default_recent_window:] if len(norm) > default_recent_window else norm
@@ -1353,6 +1373,7 @@ def load_confidence_calibration(conn, lookback=260):
 
     cal = blend_calibrations(base_cal, recent_cal)
     if cal is not None:
+        cal["baseWindow"] = len(base_rows)
         cal["recentWindow"] = len(recent_rows)
         cal["recentStrictSignalShare"] = round(recent_strict_share, 3)
         cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
@@ -1894,6 +1915,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         timeout_trend_stressed=timeout_trend_stressed,
         soft_stop_rate=soft_stop_rate,
         recent_timeout_rate=recent_timeout_rate,
+        processed_ratio=processed_ratio,
+        recent_effective_breadth=recent_effective_breadth,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         if symbol_coverage_rate <= 0.78:
