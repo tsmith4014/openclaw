@@ -1333,13 +1333,22 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
 
     budget_matched = [x for x in parsed if abs(x[2] - current_budget) / max(1e-9, current_budget) <= 0.20]
+    budget_match_mode = "strict"
     if len(budget_matched) >= 10:
         selected = budget_matched
     else:
-        # Fallback should stay recency-biased so stale regimes do not dominate
-        # timeout/coverage tuning when budget-matched history is thin.
+        # If strict budget match is thin (e.g., after budget changes), prefer a
+        # moderately widened budget window before falling back to pure recency.
+        near_budget = [x for x in parsed if abs(x[2] - current_budget) / max(1e-9, current_budget) <= 0.35]
         fallback_recent_limit = int(clamp(max(12, min(lookback, 24)), 10, max(10, lookback)))
-        selected = parsed[:fallback_recent_limit]
+        if len(near_budget) >= 8:
+            selected = near_budget[:fallback_recent_limit]
+            budget_match_mode = "widened"
+        else:
+            # Fallback should stay recency-biased so stale regimes do not dominate
+            # timeout/coverage tuning when budget-matched history is thin.
+            selected = parsed[:fallback_recent_limit]
+            budget_match_mode = "recent-fallback"
     selected_payloads = [x[1] for x in selected]
 
     timeout_hits = 0
@@ -2123,6 +2132,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
+        "budgetMatchMode": budget_match_mode,
         "scanBudgetSec": round(current_budget, 3),
     }
 

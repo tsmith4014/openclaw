@@ -1334,6 +1334,37 @@ class RuntimeTuningTests(unittest.TestCase):
         tuning = hr.load_universe_runtime_tuning(conn, lookback=32)
         self.assertGreaterEqual(tuning.get("sampleRuns", 0), 12)
         self.assertGreater(tuning.get("timeoutRate", 0.0), 0.45)
+        self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+
+    def test_runtime_tuning_uses_widened_budget_window_before_recent_fallback(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+
+        # scanBudgetSec within widened tolerance (~0.35), but outside strict 0.20.
+        near_budget = round(hr.UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.74, 3)
+        for i in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 7,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": near_budget,
+                }
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)",
+                (f"2026-02-16T00:{i:02d}:00Z", json.dumps(payload)),
+            )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
+        self.assertEqual(tuning.get("budgetMatchMode"), "widened")
+        self.assertEqual(tuning.get("budgetMatchedRuns"), 0)
 
     def test_runtime_tuning_boosts_undercovered_bucket_when_budget_is_healthy(self):
         conn = hr.sqlite3.connect(":memory:")
