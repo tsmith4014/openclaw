@@ -1278,6 +1278,13 @@ def load_confidence_calibration(conn, lookback=260):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
             if isinstance(recent_cal.get("weightedSum"), (int, float)):
                 recent_cal["weightedSum"] = round(float(recent_cal["weightedSum"]) * recent_strict_factor, 3)
+            # Reduce fit aggressiveness when strict evidence is thin so calibration stays quality-first.
+            if isinstance(recent_cal.get("r2"), (int, float)):
+                recent_cal["r2"] = round(float(recent_cal["r2"]) * recent_strict_factor, 4)
+            if isinstance(recent_cal.get("lift"), (int, float)):
+                recent_cal["lift"] = round(float(recent_cal["lift"]) * recent_strict_factor, 4)
+            if isinstance(recent_cal.get("recentLift"), (int, float)):
+                recent_cal["recentLift"] = round(float(recent_cal["recentLift"]) * recent_strict_factor, 4)
 
     cal = blend_calibrations(base_cal, recent_cal)
     if cal is not None:
@@ -2094,6 +2101,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
                     and hit_rate >= 0.30
                 ):
                     coverage_bias[b] = max(coverage_bias[b], 2)
+
+            # Under timeout pressure, lightly de-prioritize buckets already over-rotated
+            # by recent symbol coverage so breadth can recover without increasing batch size.
+            if (
+                timeout_rate >= 0.18
+                and b_recent_cov > 0.55
+                and hit_rate >= 0.24
+            ):
+                coverage_bias[b] = min(coverage_bias[b], -1)
 
     return {
         "batchCeiling": ceiling,

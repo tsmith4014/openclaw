@@ -2895,6 +2895,74 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLessEqual(tuning.get("recommendedBatchSize", 0), 8)
         self.assertGreaterEqual(tuning.get("avgElapsedBudgetRatio", 0.0), 0.90)
 
+    def test_runtime_tuning_deprioritizes_overrotated_bucket_when_timeout_pressure_rises(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        spx = list(hr.UNIVERSE_BUCKETS["SPX"].keys())
+        ndx = list(hr.UNIVERSE_BUCKETS["NDX"].keys())
+        r3k = list(hr.UNIVERSE_BUCKETS["R3K"].keys())
+
+        for i in range(12):
+            ts = f"2026-02-16T16:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 6,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 1},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 1},
+                    "timedOut": True,
+                    "budgetHit": True,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # SPX over-rotated by attempts and already broadly covered by symbols.
+            for t in (spx[i % len(spx)], spx[(i + 1) % len(spx)], spx[(i + 2) % len(spx)]):
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, ndx[i % 3], 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, r3k[i % 3], 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        conn.close()
+
+        self.assertEqual(tuning.get("coverageBias", {}).get("SPX"), -1)
+
+    def test_confidence_loader_scales_recent_fit_metrics_when_strict_signal_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Predominantly alert-only history should reduce strict evidence factor.
+        for i in range(160):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (60 + (i % 6), 0, 0, 1 if i >= 20 else 0),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=160)
+        conn.close()
+
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("recentStrictEvidenceFactor", 1.0), 0.8)
+        self.assertLess(cal.get("r2", 1.0), 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()
