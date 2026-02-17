@@ -83,6 +83,22 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertGreaterEqual(counts["NDX"], 1)
         self.assertLess(counts["NDX"], counts["SPX"])
 
+    def test_starvation_penalty_deprioritizes_bucket_under_pressure(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 2,
+            "universeBucketReliability": {"SPX": 0.34, "NDX": 0.30, "R3K": 0.31},
+            "universeBucketStarvation": {"SPX": 0.95, "NDX": 0.10, "R3K": 0.10},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertLessEqual(counts["SPX"], 3)
+        self.assertGreaterEqual(counts["NDX"], counts["SPX"])
+
     def test_analyze_advances_offsets_by_attempted_symbols(self):
         original_parse_quote = hr.parse_quote
         try:
@@ -686,6 +702,11 @@ class CalibrationQualityTests(unittest.TestCase):
             })
         cal = hr.compute_calibration_from_rows(rows, min_samples=20)
         self.assertIsNotNone(cal)
+
+    def test_alert_only_outcome_uses_conservative_evidence_weight(self):
+        row = {"confidence": 58, "trigger_count": 0, "critical": 0, "should_alert": 1}
+        self.assertAlmostEqual(hr.calibration_outcome(row), hr.CALIBRATION_ALERT_ONLY_EVIDENCE, places=6)
+        self.assertLess(hr.CALIBRATION_ALERT_ONLY_EVIDENCE, 0.35)
 
     def test_outcome_horizon_blends_next_two_runs(self):
         rows = [

@@ -74,6 +74,9 @@ UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY = 10
 UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
 UNIVERSE_BUCKET_MAX_SHARE_NORMAL = 0.50
 UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
+UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
+
+CALIBRATION_ALERT_ONLY_EVIDENCE = 0.25
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -205,6 +208,7 @@ def load_state():
         "universeLastAlloc": universe_bucket_defaults(0),
         "universeStableRuns": 0,
         "universeDeepenCap": UNIVERSE_DAILY_DEEPEN_LIMIT,
+        "universeBucketStarvation": universe_bucket_defaults(0.0),
     }
 
 
@@ -407,20 +411,29 @@ def build_rotating_batch(state):
             i += 1
 
     reliability = state.get("universeBucketReliability", {}) or {}
+    starvation = state.get("universeBucketStarvation", {}) or {}
+
+    def effective_reliability(bucket_name):
+        base_rel = float(reliability.get(bucket_name, 0.6))
+        starve = clamp(float(starvation.get(bucket_name, 0.0) or 0.0), 0.0, 1.0)
+        if timeout_streak >= 1 or budget_pressure >= 1:
+            return clamp(base_rel * (1.0 - (UNIVERSE_STARVATION_RELIABILITY_PENALTY * starve)), 0.02, 1.0)
+        return clamp(base_rel, 0.02, 1.0)
+
     # Rebalance one slot at a time away from persistently low quote-reliability buckets.
     for _ in range(len(bucket_names)):
-        weak = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6))
-        strong = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6), reverse=True)
+        weak = sorted(bucket_names, key=effective_reliability)
+        strong = sorted(bucket_names, key=effective_reliability, reverse=True)
         moved = False
         for src in weak:
             if alloc.get(src, 0) <= 1:
                 continue
-            if reliability.get(src, 0.6) >= 0.18:
+            if effective_reliability(src) >= 0.18:
                 continue
             for dst in strong:
                 if dst == src:
                     continue
-                if reliability.get(dst, 0.6) <= (reliability.get(src, 0.6) + 0.12):
+                if effective_reliability(dst) <= (effective_reliability(src) + 0.12):
                     continue
                 alloc[src] -= 1
                 alloc[dst] += 1
@@ -449,7 +462,7 @@ def build_rotating_batch(state):
             bucket_names,
             key=lambda b: (
                 alloc.get(b, 0),
-                -(reliability.get(b, 0.6)),
+                -(effective_reliability(b)),
             ),
         )
         i = 0
@@ -479,7 +492,7 @@ def build_rotating_batch(state):
                 alloc[b] = pre_cap
 
         # Redistribute extra slots to healthier buckets that still have room.
-        healthy_bias = sorted(bucket_names, key=lambda b: reliability.get(b, 0.6), reverse=True)
+        healthy_bias = sorted(bucket_names, key=effective_reliability, reverse=True)
         i = 0
         while overflow > 0 and healthy_bias:
             b = healthy_bias[(cursor + i) % len(healthy_bias)]
@@ -854,7 +867,7 @@ def calibration_outcome(row):
     if strict_calibration_outcome(row) == 1.0:
         return 1.0
     if row.get("should_alert", 0) == 1:
-        return 0.35
+        return CALIBRATION_ALERT_ONLY_EVIDENCE
     return 0.0
 
 
@@ -3248,12 +3261,14 @@ def main():
             "universeLastAlloc": state.get("universeLastAlloc", universe_bucket_defaults(0)),
             "universeStableRuns": state.get("universeStableRuns", 0),
             "universeDeepenCap": state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT),
+            "universeBucketStarvation": state.get("universeBucketStarvation", universe_bucket_defaults(0.0)),
         }
 
     state["universeBatchCeiling"] = runtime_tuning.get("batchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT)
     state["universeDeepenCap"] = runtime_tuning.get("deepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT)
     state["universeCoverageBias"] = runtime_tuning.get("coverageBias", {})
     state["universeBucketReliability"] = runtime_tuning.get("coverageHealth", {})
+    state["universeBucketStarvation"] = runtime_tuning.get("starvationRates", {})
     state["universeSoftBudgetUtilization"] = runtime_tuning.get("softBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)
     state["universeMinAttemptsPerBucket"] = int(clamp(runtime_tuning.get("minAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
     state["universeBucketMaxShare"] = float(clamp(runtime_tuning.get("recommendedBucketMaxShare", UNIVERSE_BUCKET_MAX_SHARE_NORMAL), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
