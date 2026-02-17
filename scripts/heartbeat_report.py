@@ -1937,7 +1937,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
             b_cov = bucket_symbol_coverage.get(b, 0.0)
             b_recent_cov = recent_bucket_symbol_coverage.get(b, 0.0)
             if hit_rate >= 0.22:
-                if b_recent_cov > 0 and b_recent_cov < 0.34:
+                if b_recent_cov > 0 and b_recent_cov < 0.22 and hit_rate >= 0.28:
+                    # Severe recent under-rotation with healthy quotes: push stronger rebalance.
+                    coverage_bias[b] = max(coverage_bias[b], 2)
+                elif b_recent_cov > 0 and b_recent_cov < 0.34:
                     coverage_bias[b] = max(coverage_bias[b], 1)
                 elif b_cov > 0 and b_cov < 0.46:
                     coverage_bias[b] = max(coverage_bias[b], 1)
@@ -2690,6 +2693,72 @@ def confidence_outcome_balance_factor(rows, window=140):
     }
 
 
+
+def confidence_strict_signal_mix_factor(rows, raw_conf, window=150, band=7.0):
+    # SQLite calibration quality is strongest when nearby outcomes are backed by
+    # realized trigger/critical persistence rather than alert-only policy signals.
+    if len(rows) < 50:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    weighted = []
+    n = len(recent)
+    for i, row in enumerate(recent):
+        conf = row.get("confidence")
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        dist = abs(conf_f - float(raw_conf))
+        if dist > (band + 3.0):
+            continue
+
+        strict_out = strict_calibration_outcome_horizon(recent, i)
+        full_out = calibration_outcome_horizon(recent, i)
+        if strict_out is None or full_out is None:
+            continue
+
+        recency = 0.991 ** (n - 2 - i)
+        proximity = clamp(1.0 - (dist / max(1e-9, (band + 3.0))), 0.30, 1.0)
+        w = recency * proximity
+        weighted.append((strict_out, full_out, w))
+
+    support = sum(w for _, _, w in weighted)
+    if support < 8.0:
+        return 1.0, {"status": "insufficient-support", "weightedSupport": round(support, 2), "n": len(weighted)}
+
+    strict_rate = sum(s * w for s, _, w in weighted) / support
+    full_rate = sum(f * w for _, f, w in weighted) / support
+    if full_rate <= 0:
+        return 1.0, {
+            "status": "ok",
+            "strictRate": round(strict_rate, 3),
+            "fullRate": round(full_rate, 3),
+            "strictSignalShare": 1.0,
+            "weightedSupport": round(support, 2),
+        }
+
+    strict_share = clamp(strict_rate / full_rate, 0.0, 1.2)
+    factor = 1.0
+    if raw_conf >= 66 and strict_share < 0.50:
+        factor = 0.72
+    elif raw_conf >= 62 and strict_share < 0.62:
+        factor = 0.82
+    elif strict_share < 0.74:
+        factor = 0.90
+
+    # Lighter damping when support is still developing.
+    if support < 13.0 and factor < 1.0:
+        factor = min(0.94, (factor * 0.65) + 0.35)
+
+    return factor, {
+        "status": "ok",
+        "strictRate": round(strict_rate, 3),
+        "fullRate": round(full_rate, 3),
+        "strictSignalShare": round(strict_share, 3),
+        "weightedSupport": round(support, 2),
+        "window": len(recent),
+    }
+
 def confidence_model_empirical_agreement_factor(model_q, empirical):
     if not empirical:
         return 0.9, {"status": "insufficient-empirical"}
@@ -3003,6 +3072,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     outcome_balance_factor, outcome_balance_meta = confidence_outcome_balance_factor(rows or [])
     fit_factor *= outcome_balance_factor
 
+    strict_signal_mix_factor, strict_signal_mix_meta = confidence_strict_signal_mix_factor(rows or [], raw_conf)
+    fit_factor *= strict_signal_mix_factor
+
     model_empirical_agreement_factor, model_empirical_agreement_meta = confidence_model_empirical_agreement_factor(model_q_before_blend, empirical)
     fit_factor *= model_empirical_agreement_factor
 
@@ -3055,6 +3127,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or brier_trend_factor < 0.62
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
+        or strict_signal_mix_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
         or strict_quality_factor < 0.58
@@ -3171,6 +3244,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "tailReliabilityMeta": tail_reliability_meta,
         "outcomeBalanceFactor": round(outcome_balance_factor, 3),
         "outcomeBalanceMeta": outcome_balance_meta,
+        "strictSignalMixFactor": round(strict_signal_mix_factor, 3),
+        "strictSignalMixMeta": strict_signal_mix_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
         "modelEmpiricalAgreementMeta": model_empirical_agreement_meta,
         "recentBucketAlignmentFactor": round(recent_bucket_alignment_factor, 3),

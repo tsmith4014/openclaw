@@ -1178,6 +1178,49 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLessEqual(adjusted, 68)
 
 
+    def test_strict_signal_mix_factor_damps_alert_only_dominated_history(self):
+        rows = []
+        for i in range(170):
+            rows.append({
+                "confidence": 67 if i >= 70 else 56,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 70 else 0,
+            })
+        factor, meta = hr.confidence_strict_signal_mix_factor(rows, raw_conf=67)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("strictSignalShare", 1.0), 0.7)
+
+    def test_apply_calibration_reports_strict_signal_mix_metadata(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.51,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(170):
+            rows.append({
+                "confidence": 67 if i >= 70 else 56,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 70 else 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("strictSignalMixFactor", meta)
+        self.assertIn("strictSignalMixMeta", meta)
+        self.assertLess(meta.get("strictSignalMixFactor", 1.0), 0.9)
+        self.assertLessEqual(adjusted, 67)
+
+
 class RuntimeTuningTests(unittest.TestCase):
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
         state = {
@@ -2331,7 +2374,64 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertIn("bucketSymbolCoverage", tuning)
         self.assertIn("recentBucketSymbolCoverage", tuning)
         self.assertGreater(tuning["recentBucketSymbolCoverage"]["NDX"], tuning["recentBucketSymbolCoverage"]["SPX"])
-        self.assertEqual(tuning["coverageBias"].get("SPX"), 1)
+        self.assertGreaterEqual(tuning["coverageBias"].get("SPX"), 1)
+
+
+    def test_runtime_tuning_uses_stronger_bias_for_severe_recent_bucket_underrotation(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(20):
+            ts = f"2026-02-16T11:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # Recent NDX history repeats very few names (severe under-rotation).
+            if i >= 8:
+                ndx = ("AAPL", "MSFT", "NVDA")
+            else:
+                ndx_pool = ("AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO")
+                ndx = (ndx_pool[i % len(ndx_pool)], ndx_pool[(i + 1) % len(ndx_pool)], ndx_pool[(i + 2) % len(ndx_pool)])
+            spx_pool = ("JPM", "XOM", "UNH", "JNJ", "LLY", "HD", "PG")
+            r3k_pool = ("URI", "PWR", "GDX", "GDXJ", "SIL", "NEM")
+            spx = (spx_pool[i % len(spx_pool)], spx_pool[(i + 1) % len(spx_pool)], spx_pool[(i + 2) % len(spx_pool)])
+            r3k = (r3k_pool[i % len(r3k_pool)], r3k_pool[(i + 1) % len(r3k_pool)])
+            for t in spx:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:SPX"),
+                )
+            for t in ndx:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:NDX"),
+                )
+            for t in r3k:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.2, 0, "sample:R3K"),
+                )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
+        conn.close()
+
+        self.assertIn("recentBucketSymbolCoverage", tuning)
+        self.assertLess(tuning["recentBucketSymbolCoverage"].get("NDX", 1.0), 0.25)
+        self.assertEqual(tuning["coverageBias"].get("NDX"), 2)
 
 
 if __name__ == "__main__":
