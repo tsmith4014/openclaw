@@ -505,11 +505,21 @@ def build_rotating_batch(state):
         offsets[bucket_name] = (off + take) % max(1, n)
 
     # Interleave buckets in rotating order so timeout cuts still preserve broad coverage.
+    # Under coverage stress, lightly prioritize under-covered buckets earlier in the pass
+    # so soft-budget exits still improve symbol rotation quality.
+    base_order = [bucket_names[(cursor + j) % len(bucket_names)] for j in range(len(bucket_names))]
+    interleave_order = list(base_order)
+    cov_bias_for_order = state.get("universeCoverageBias", {}) or {}
+    if cov_bias_for_order:
+        interleave_order = sorted(
+            base_order,
+            key=lambda b: (-int(cov_bias_for_order.get(b, 0)), base_order.index(b)),
+        )
+
     batch = []
     max_take = max((len(v) for v in bucket_rows.values()), default=0)
     for i in range(max_take):
-        for j in range(len(bucket_names)):
-            b = bucket_names[(cursor + j) % len(bucket_names)]
+        for b in interleave_order:
             rows = bucket_rows.get(b, [])
             if i < len(rows):
                 batch.append(rows[i])
@@ -1157,6 +1167,7 @@ def blend_calibrations(base_cal, recent_cal):
         "blendDiagnostics": {
             "slopeDelta": round(abs(float(recent_cal.get("slope", 0.0)) - float(base_cal.get("slope", 0.0))), 4),
             "liftDelta": round(abs(float(recent_cal.get("lift", 0.0)) - float(base_cal.get("lift", 0.0))), 4),
+            "brierDelta": round(abs(float(recent_cal.get("recentBrier", recent_cal.get("brier", 0.25))) - float(base_cal.get("brier", 0.25))), 4),
             "baseReliability": round(base_reliability, 3),
             "recentReliability": round(recent_reliability, 3),
             "baseLiftReliability": round(base_lift_reliability, 3),
@@ -2940,12 +2951,14 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     blend_diag = cal.get("blendDiagnostics") if isinstance(cal.get("blendDiagnostics"), dict) else {}
     slope_delta = float(blend_diag.get("slopeDelta", 0.0) or 0.0)
     lift_delta = float(blend_diag.get("liftDelta", 0.0) or 0.0)
+    brier_delta = float(blend_diag.get("brierDelta", 0.0) or 0.0)
     stability_factor = 1.0
     if cal.get("mode") == "blended-base-recent":
         # If calibration windows diverge sharply, taper influence to avoid overreacting to unstable history.
         slope_stability = clamp(1.0 - (slope_delta / 0.06), 0.45, 1.0)
         lift_stability = clamp(1.0 - (lift_delta / 0.20), 0.45, 1.0)
-        stability_factor = min(slope_stability, lift_stability)
+        brier_stability = clamp(1.0 - (brier_delta / 0.10), 0.45, 1.0)
+        stability_factor = min(slope_stability, lift_stability, brier_stability)
         fit_factor *= stability_factor
 
     status = "ok"

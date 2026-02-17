@@ -117,6 +117,17 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertGreaterEqual(counts["NDX"] - counts["SPX"], 2)
         self.assertEqual(sum(counts.values()), 12)
 
+    def test_coverage_bias_prioritizes_undercovered_bucket_early_in_interleave(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -1, "NDX": 2, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 9)
+        self.assertEqual(b[0][0], "NDX")
+
     def test_rotating_batch_respects_target_size(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -480,6 +491,31 @@ class CalibrationQualityTests(unittest.TestCase):
 
         _, stable_meta = hr.apply_confidence_calibration(66, stable_cal, rows=[])
         adjusted, meta = hr.apply_confidence_calibration(66, unstable_cal, rows=[])
+
+        self.assertLess(meta.get("stabilityFactor", 1.0), stable_meta.get("stabilityFactor", 1.0))
+        self.assertLessEqual(abs(meta.get("adjustment", 0)), abs(stable_meta.get("adjustment", 0)))
+        self.assertTrue(40 <= adjusted <= 85)
+
+    def test_blend_brier_divergence_reduces_stability_factor(self):
+        base_cal = {
+            "slope": 0.08,
+            "intercept": 0.05,
+            "samples": 150,
+            "effectiveSamples": 120.0,
+            "observedRate": 0.55,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.17,
+            "mode": "blended-base-recent",
+            "blendDiagnostics": {"slopeDelta": 0.01, "liftDelta": 0.02, "brierDelta": 0.01},
+        }
+        diverged = dict(base_cal)
+        diverged["blendDiagnostics"] = {"slopeDelta": 0.01, "liftDelta": 0.02, "brierDelta": 0.12}
+
+        _, stable_meta = hr.apply_confidence_calibration(66, base_cal, rows=[])
+        adjusted, meta = hr.apply_confidence_calibration(66, diverged, rows=[])
 
         self.assertLess(meta.get("stabilityFactor", 1.0), stable_meta.get("stabilityFactor", 1.0))
         self.assertLessEqual(abs(meta.get("adjustment", 0)), abs(stable_meta.get("adjustment", 0)))
