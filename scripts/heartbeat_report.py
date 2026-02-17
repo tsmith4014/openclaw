@@ -1254,14 +1254,22 @@ def load_confidence_calibration(conn, lookback=260):
     if recent_strict_share < 0.22 and len(norm) > default_recent_window:
         widened = min(len(norm), 180)
         recent_rows = norm[-widened:]
+        recent_strict_share = strict_signal_share(recent_rows)
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
+
+    global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
 
     recent_strict_factor = 1.0
     if recent_cal is not None:
         # Guard against alert-only dominated windows over-influencing SQLite calibration blending.
         # Keep a floor so recent regimes still contribute when strict evidence is thin.
-        recent_strict_factor = clamp(
+        base_recent_factor = clamp(
             (recent_strict_share - 0.14) / 0.34,
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+        recent_strict_factor = clamp(
+            base_recent_factor * clamp(global_strict_factor, 0.75, 1.0),
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -1274,8 +1282,10 @@ def load_confidence_calibration(conn, lookback=260):
     cal = blend_calibrations(base_cal, recent_cal)
     if cal is not None:
         cal["recentWindow"] = len(recent_rows)
-        cal["recentStrictSignalShare"] = round(strict_signal_share(recent_rows), 3)
+        cal["recentStrictSignalShare"] = round(recent_strict_share, 3)
         cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
+        cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
+        cal["globalStrictEvidenceMeta"] = global_strict_meta
     return cal, norm
 
 

@@ -1250,6 +1250,42 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(cal.get("recentWindow", 0), 180)
         self.assertLess(cal.get("recentStrictSignalShare", 1.0), 0.22)
         self.assertLess(cal.get("recentStrictEvidenceFactor", 1.0), 0.8)
+        self.assertIn("globalStrictEvidenceFactor", cal)
+        self.assertIn("globalStrictEvidenceMeta", cal)
+
+    def test_confidence_loader_recomputes_recent_strict_share_after_widening(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Older (outside 120) has stricter outcomes; most recent 120 is mostly alert-only.
+        for i in range(70):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (56 + (i % 10), 1, 0, 0),
+            )
+        for i in range(120):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (58 + (i % 8), 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=220)
+        self.assertIsNotNone(cal)
+        self.assertGreaterEqual(cal.get("recentWindow", 0), 180)
+        # Widened window should include older strict rows and raise share above pure-recent level.
+        self.assertGreater(cal.get("recentStrictSignalShare", 0.0), 0.20)
 
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
