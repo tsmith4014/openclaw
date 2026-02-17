@@ -3285,6 +3285,49 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLess(meta_narrow.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_narrow, adj_base)
 
+    def test_coverage_expansion_blocked_when_recent_symbol_concentration_high(self):
+        ok = hr.coverage_expansion_allowed(
+            timeout_rate=0.06,
+            broad_coverage_rate=0.82,
+            avg_elapsed_ratio=0.70,
+            timeout_trend_stressed=False,
+            soft_stop_rate=0.40,
+            recent_timeout_rate=0.08,
+            processed_ratio=0.76,
+            recent_effective_breadth=0.72,
+            recent_symbol_concentration=0.21,
+            symbol_concentration_trend=0.02,
+        )
+        self.assertFalse(ok)
+
+    def test_apply_calibration_uses_loader_high_confidence_strict_evidence_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.13,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "recentStrictEvidenceFactor": 0.95,
+            "globalStrictEvidenceFactor": 0.95,
+            "recentBinCoverageFactor": 0.95,
+        }
+        weak_hi_conf = dict(base_cal)
+        weak_hi_conf["highConfidenceStrictEvidenceFactor"] = 0.56
+        weak_hi_conf["highConfidenceStrictEvidenceMeta"] = {"status": "ok", "highConfidenceRows": 18}
+
+        adj_base, meta_base = hr.apply_confidence_calibration(67, base_cal, rows=[])
+        adj_weak, meta_weak = hr.apply_confidence_calibration(67, weak_hi_conf, rows=[])
+
+        self.assertIn("calHighConfidenceStrictEvidenceFactor", meta_weak)
+        self.assertEqual(meta_weak.get("status"), "weak-signal")
+        self.assertLess(meta_weak.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_weak, adj_base)
+
 
 if __name__ == "__main__":
     unittest.main()

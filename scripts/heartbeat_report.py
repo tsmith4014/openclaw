@@ -139,7 +139,7 @@ def strict_recent_brier_penalty_factor(recent_strict_share, recent_brier):
     return clamp(1.0 - penalty, 1.0 - STRICT_RECENT_BRIER_PENALTY_MAX, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None):
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -156,6 +156,11 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if isinstance(processed_ratio, (int, float)) and processed_ratio < COVERAGE_EXPANSION_MIN_PROCESSED_RATIO:
         return False
     if isinstance(recent_effective_breadth, (int, float)) and recent_effective_breadth < COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH:
+        return False
+    # Avoid expansion when recent symbol rotation is already concentrated.
+    if isinstance(recent_symbol_concentration, (int, float)) and recent_symbol_concentration > 0.18:
+        return False
+    if isinstance(symbol_concentration_trend, (int, float)) and symbol_concentration_trend > 0.05:
         return False
     return True
 
@@ -1367,6 +1372,38 @@ def strict_evidence_factor_from_rows(rows, recent_window=120):
     }
 
 
+def strict_high_confidence_evidence_factor(rows, recent_window=140, conf_floor=66.0):
+    if not rows:
+        return 1.0, {"status": "insufficient-history"}
+
+    xs = rows[-recent_window:] if len(rows) > recent_window else rows
+    hi = [r for r in xs if r.get("confidence") is not None and float(r.get("confidence")) >= conf_floor]
+    if len(hi) < 10:
+        return 1.0, {
+            "status": "insufficient-history",
+            "window": len(xs),
+            "highConfidenceRows": len(hi),
+            "confFloor": conf_floor,
+        }
+
+    strict_vals = [strict_calibration_outcome(r) for r in hi]
+    strict_rate = statistics.fmean(strict_vals) if strict_vals else 0.0
+    expected = statistics.fmean([confidence_to_prob(float(r.get("confidence"))) for r in hi])
+    # Dampen only when recent strict high-confidence outcomes materially underperform
+    # confidence-implied expectation. Keep a floor so calibration can still adapt.
+    gap = strict_rate - expected
+    factor = clamp(1.0 + (gap / 0.30), 0.52, 1.0)
+    return factor, {
+        "status": "ok",
+        "window": len(xs),
+        "highConfidenceRows": len(hi),
+        "confFloor": conf_floor,
+        "strictRate": round(strict_rate, 3),
+        "expectedRate": round(expected, 3),
+        "gap": round(gap, 3),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1418,6 +1455,7 @@ def load_confidence_calibration(conn, lookback=260):
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
 
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
+    hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
 
     # SQLite recent-window confidence-bin coverage: when recent history clusters
     # in a narrow confidence pocket, damp recent calibration influence to reduce
@@ -1459,6 +1497,15 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Additional strict high-confidence gate from SQLite history: if recent
+        # >=66 confidence runs are not delivering strict follow-through, taper
+        # calibration influence to improve signal quality.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_factor), 0.55, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1482,6 +1529,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentBinCoverageMeta"] = recent_bin_cov_meta
         cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
         cal["globalStrictEvidenceMeta"] = global_strict_meta
+        cal["highConfidenceStrictEvidenceFactor"] = round(hi_conf_strict_factor, 3)
+        cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
@@ -2020,6 +2069,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recent_timeout_rate=recent_timeout_rate,
         processed_ratio=processed_ratio,
         recent_effective_breadth=recent_effective_breadth,
+        recent_symbol_concentration=recent_symbol_concentration,
+        symbol_concentration_trend=symbol_concentration_trend,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         expansion_steps = 0
@@ -3634,6 +3685,10 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if isinstance(cal_global_strict_factor, (int, float)):
         fit_factor *= clamp(float(cal_global_strict_factor), 0.45, 1.0)
 
+    cal_hi_conf_strict_factor = cal.get("highConfidenceStrictEvidenceFactor")
+    if isinstance(cal_hi_conf_strict_factor, (int, float)):
+        fit_factor *= clamp(float(cal_hi_conf_strict_factor), 0.55, 1.0)
+
     cal_recent_bin_cov_factor = cal.get("recentBinCoverageFactor")
     if isinstance(cal_recent_bin_cov_factor, (int, float)):
         # Loader metadata remains useful even when row history is sparse/unavailable.
@@ -3697,6 +3752,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or outcome_balance_factor < 0.58
         or strict_signal_mix_factor < 0.58
         or strict_evidence_factor < 0.58
+        or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -3823,6 +3879,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "strictBlendGate": round(strict_blend_gate, 3),
         "calRecentStrictEvidenceFactor": round(cal_recent_strict_factor, 3) if isinstance(cal_recent_strict_factor, (int, float)) else None,
         "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
+        "calHighConfidenceStrictEvidenceFactor": round(cal_hi_conf_strict_factor, 3) if isinstance(cal_hi_conf_strict_factor, (int, float)) else None,
+        "calHighConfidenceStrictEvidenceMeta": cal.get("highConfidenceStrictEvidenceMeta") if isinstance(cal, dict) else None,
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
