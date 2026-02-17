@@ -1331,6 +1331,11 @@ def load_confidence_calibration(conn, lookback=260):
 
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
 
+    # SQLite recent-window confidence-bin coverage: when recent history clusters
+    # in a narrow confidence pocket, damp recent calibration influence to reduce
+    # overfit and improve out-of-window signal quality.
+    recent_bin_cov_factor, recent_bin_cov_meta = confidence_bin_coverage_factor(recent_rows)
+
     recent_strict_factor = 1.0
     if recent_cal is not None:
         # Guard against alert-only dominated windows over-influencing SQLite calibration blending.
@@ -1358,6 +1363,14 @@ def load_confidence_calibration(conn, lookback=260):
             recent_cal["strictBrierPenaltyFactor"] = round(strict_brier_penalty, 3)
             recent_cal["strictBrierPenaltyBrier"] = round(float(recent_brier), 4)
 
+        # Blend in confidence-bin coverage health from the same SQLite window.
+        # Keep a floor so recent regime changes still contribute.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_bin_cov_factor), 0.55, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1377,6 +1390,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentWindow"] = len(recent_rows)
         cal["recentStrictSignalShare"] = round(recent_strict_share, 3)
         cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
+        cal["recentBinCoverageFactor"] = round(recent_bin_cov_factor, 3)
+        cal["recentBinCoverageMeta"] = recent_bin_cov_meta
         cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
         cal["globalStrictEvidenceMeta"] = global_strict_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
@@ -1919,10 +1934,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recent_effective_breadth=recent_effective_breadth,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
+        expansion_steps = 0
         if symbol_coverage_rate <= 0.78:
-            target = target + 1
+            expansion_steps += 1
         if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.70:
-            target = target + 1
+            expansion_steps += 1
 
         # If runtime remains healthy but symbol rotation is still stale, allow one
         # extra slot so interleaving can touch new names without loosening timeout guardrails.
@@ -1933,7 +1949,26 @@ def load_universe_runtime_tuning(conn, lookback=36):
             and (recent_symbol_concentration is None or recent_symbol_concentration <= 0.18)
             and (recent_processed_ratio is None or recent_processed_ratio >= 0.70)
         ):
-            target = target + 1
+            expansion_steps += 1
+
+        # Expansion should scale with runtime headroom. This keeps broader symbol
+        # rotation gains while reducing timeout regressions when budget is tightening.
+        expansion_cap = 2
+        if (
+            (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.84)
+            or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.14)
+            or (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.66)
+            or coverage_timeout_stress
+        ):
+            expansion_cap = 1
+        if (
+            (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.90)
+            or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.20)
+            or (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.58)
+        ):
+            expansion_cap = 0
+
+        target = target + min(expansion_steps, expansion_cap)
 
     # If soft-budget exits are frequent and processing ratio is weak, trim target modestly
     # to preserve broad rotation without hitting hard budget edges.
@@ -3453,6 +3488,11 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if isinstance(cal_global_strict_factor, (int, float)):
         fit_factor *= clamp(float(cal_global_strict_factor), 0.45, 1.0)
 
+    cal_recent_bin_cov_factor = cal.get("recentBinCoverageFactor")
+    if isinstance(cal_recent_bin_cov_factor, (int, float)):
+        # Loader metadata remains useful even when row history is sparse/unavailable.
+        fit_factor *= clamp(float(cal_recent_bin_cov_factor), 0.55, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -3634,6 +3674,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "strictBlendGate": round(strict_blend_gate, 3),
         "calRecentStrictEvidenceFactor": round(cal_recent_strict_factor, 3) if isinstance(cal_recent_strict_factor, (int, float)) else None,
         "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
+        "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

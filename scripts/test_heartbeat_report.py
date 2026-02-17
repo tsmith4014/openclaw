@@ -3180,6 +3180,62 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLess(cal.get("recentStrictEvidenceFactor", 1.0), 0.8)
         self.assertLess(cal.get("r2", 1.0), 0.4)
 
+    def test_confidence_loader_reports_recent_bin_coverage_factor_for_narrow_window(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        for i in range(170):
+            conf = 59 if i % 2 == 0 else 60
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (conf, 1 if i % 3 == 0 else 0, 0, 1 if i % 4 == 0 else 0),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=170)
+        conn.close()
+
+        self.assertIsNotNone(cal)
+        self.assertIn("recentBinCoverageFactor", cal)
+        self.assertIn("recentBinCoverageMeta", cal)
+        self.assertLess(cal.get("recentBinCoverageFactor", 1.0), 0.8)
+
+    def test_apply_calibration_uses_loader_recent_bin_coverage_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.08,
+            "intercept": 0.06,
+            "samples": 170,
+            "effectiveSamples": 135.0,
+            "observedRate": 0.52,
+            "r2": 0.74,
+            "lift": 0.14,
+            "recentLift": 0.11,
+            "brier": 0.17,
+            "recentBrier": 0.18,
+            "recentStrictEvidenceFactor": 0.95,
+            "globalStrictEvidenceFactor": 0.95,
+        }
+        narrow_cal = dict(base_cal)
+        narrow_cal["recentBinCoverageFactor"] = 0.58
+
+        adj_base, meta_base = hr.apply_confidence_calibration(67, base_cal, rows=[])
+        adj_narrow, meta_narrow = hr.apply_confidence_calibration(67, narrow_cal, rows=[])
+
+        self.assertIn("calRecentBinCoverageFactor", meta_narrow)
+        self.assertLess(meta_narrow.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_narrow, adj_base)
+
 
 if __name__ == "__main__":
     unittest.main()
