@@ -78,6 +78,10 @@ UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
 
 CALIBRATION_ALERT_ONLY_EVIDENCE = 0.25
 STRICT_RECENT_BLEND_MIN_FACTOR = 0.40
+STRICT_RECENT_BRIER_PENALTY_THRESHOLD = 0.23
+STRICT_RECENT_BRIER_PENALTY_MAX = 0.22
+COVERAGE_EXPANSION_SOFT_STOP_MAX = 0.58
+COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -116,6 +120,36 @@ def step_toward(current, target, step=1):
     if cur > tgt:
         return max(cur - step, tgt)
     return cur
+
+
+def strict_recent_brier_penalty_factor(recent_strict_share, recent_brier):
+    if not isinstance(recent_strict_share, (int, float)):
+        return 1.0
+    if not isinstance(recent_brier, (int, float)):
+        return 1.0
+    if recent_strict_share >= 0.26:
+        return 1.0
+    brier_excess = max(0.0, float(recent_brier) - STRICT_RECENT_BRIER_PENALTY_THRESHOLD)
+    if brier_excess <= 0:
+        return 1.0
+    penalty = clamp(brier_excess / 0.10, 0.0, STRICT_RECENT_BRIER_PENALTY_MAX)
+    return clamp(1.0 - penalty, 1.0 - STRICT_RECENT_BRIER_PENALTY_MAX, 1.0)
+
+
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate):
+    if timeout_rate > 0.12:
+        return False
+    if broad_coverage_rate < 0.72:
+        return False
+    if isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio > 0.88:
+        return False
+    if timeout_trend_stressed:
+        return False
+    if isinstance(soft_stop_rate, (int, float)) and soft_stop_rate > COVERAGE_EXPANSION_SOFT_STOP_MAX:
+        return False
+    if isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate > COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX:
+        return False
+    return True
 
 
 def fetch_csv(url, timeout=3.0, allow_stale=True):
@@ -1291,6 +1325,19 @@ def load_confidence_calibration(conn, lookback=260):
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
+
+        recent_brier = recent_cal.get("recentBrier", recent_cal.get("brier"))
+        strict_brier_penalty = strict_recent_brier_penalty_factor(recent_strict_share, recent_brier)
+        recent_strict_factor = clamp(
+            recent_strict_factor * strict_brier_penalty,
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        if isinstance(recent_brier, (int, float)):
+            recent_cal["strictBrierPenaltyFactor"] = round(strict_brier_penalty, 3)
+            recent_cal["strictBrierPenaltyBrier"] = round(float(recent_brier), 4)
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1311,6 +1358,9 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
         cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
         cal["globalStrictEvidenceMeta"] = global_strict_meta
+        if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
+            cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
+            cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
     return cal, norm
 
 
@@ -1837,11 +1887,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         target = target + 1
 
     # Broader rotating universe coverage recovery (symbol-level, not just bucket-level).
-    coverage_expansion_ok = (
-        timeout_rate <= 0.12
-        and broad_coverage_rate >= 0.72
-        and (avg_elapsed_ratio is None or avg_elapsed_ratio <= 0.88)
-        and not timeout_trend_stressed
+    coverage_expansion_ok = coverage_expansion_allowed(
+        timeout_rate=timeout_rate,
+        broad_coverage_rate=broad_coverage_rate,
+        avg_elapsed_ratio=avg_elapsed_ratio,
+        timeout_trend_stressed=timeout_trend_stressed,
+        soft_stop_rate=soft_stop_rate,
+        recent_timeout_rate=recent_timeout_rate,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         if symbol_coverage_rate <= 0.78:

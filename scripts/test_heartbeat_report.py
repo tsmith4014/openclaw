@@ -1290,6 +1290,45 @@ class CalibrationQualityTests(unittest.TestCase):
 
 
 class RuntimeTuningTests(unittest.TestCase):
+    def test_coverage_expansion_gate_blocks_when_soft_stop_or_recent_timeout_too_high(self):
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.08,
+                broad_coverage_rate=0.80,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.70,
+                recent_timeout_rate=0.10,
+            )
+        )
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.08,
+                broad_coverage_rate=0.80,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.40,
+                recent_timeout_rate=0.24,
+            )
+        )
+        self.assertTrue(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.08,
+                broad_coverage_rate=0.80,
+                avg_elapsed_ratio=0.70,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.40,
+                recent_timeout_rate=0.10,
+            )
+        )
+
+    def test_strict_recent_brier_penalty_factor_damps_when_strict_share_thin_and_brier_high(self):
+        f_ok = hr.strict_recent_brier_penalty_factor(0.30, 0.29)
+        f_bad = hr.strict_recent_brier_penalty_factor(0.18, 0.29)
+        self.assertEqual(f_ok, 1.0)
+        self.assertLess(f_bad, 0.9)
+        self.assertGreaterEqual(f_bad, 1.0 - hr.STRICT_RECENT_BRIER_PENALTY_MAX)
+
     def test_confidence_loader_widens_recent_window_when_strict_signal_thin(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
