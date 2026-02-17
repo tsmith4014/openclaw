@@ -2168,6 +2168,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
         ):
             expansion_cap = 0
 
+        # Concentration early-warning guardrail: avoid adding coverage slots when
+        # recent rotation is still clustering in one bucket or symbol set.
+        if (
+            (isinstance(recent_max_bucket_share_avg, (int, float)) and recent_max_bucket_share_avg >= 0.52)
+            or (isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio <= 0.76)
+            or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08)
+        ):
+            expansion_cap = 0
+
         # When budget matching falls back to sparse/recent history, keep expansion
         # conservative so broader coverage improvements do not reintroduce timeouts.
         if budget_match_mode != "strict" and run_count < 14:
@@ -3771,6 +3780,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     if isinstance(cal_global_bin_cov_factor, (int, float)):
         fit_factor *= clamp(float(cal_global_bin_cov_factor), 0.70, 1.0)
 
+    cal_recent_brier_drift_factor = cal.get("recentBrierDriftFactor")
+    if isinstance(cal_recent_brier_drift_factor, (int, float)):
+        # SQLite loader computes this from base vs recent calibration windows.
+        # Keep fit conservative when recent quality drift is negative.
+        fit_factor *= clamp(float(cal_recent_brier_drift_factor), 0.78, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -3988,6 +4003,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calHighConfidenceStrictEvidenceMeta": cal.get("highConfidenceStrictEvidenceMeta") if isinstance(cal, dict) else None,
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "calGlobalBinCoverageFactor": round(cal_global_bin_cov_factor, 3) if isinstance(cal_global_bin_cov_factor, (int, float)) else None,
+        "calRecentBrierDriftFactor": round(cal_recent_brier_drift_factor, 3) if isinstance(cal_recent_brier_drift_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

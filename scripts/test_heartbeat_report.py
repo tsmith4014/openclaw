@@ -3442,6 +3442,83 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLess(meta_weak.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_weak, adj_base)
 
+    def test_apply_calibration_uses_loader_recent_brier_drift_factor_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.52,
+            "r2": 0.73,
+            "lift": 0.13,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "recentStrictEvidenceFactor": 0.95,
+            "globalStrictEvidenceFactor": 0.95,
+            "highConfidenceStrictEvidenceFactor": 0.95,
+            "recentBinCoverageFactor": 0.95,
+            "globalBinCoverageFactor": 0.95,
+        }
+        drifted = dict(base_cal)
+        drifted["recentBrierDriftFactor"] = 0.80
+
+        adj_base, meta_base = hr.apply_confidence_calibration(67, base_cal, rows=[])
+        adj_drifted, meta_drifted = hr.apply_confidence_calibration(67, drifted, rows=[])
+
+        self.assertIn("calRecentBrierDriftFactor", meta_drifted)
+        self.assertLess(meta_drifted.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_drifted, adj_base)
+
+    def test_runtime_tuning_blocks_expansion_when_recent_bucket_share_concentrates(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        spx = list(hr.UNIVERSE_BUCKETS["SPX"].keys())[:12]
+        ndx = list(hr.UNIVERSE_BUCKETS["NDX"].keys())[:12]
+        r3k = list(hr.UNIVERSE_BUCKETS["R3K"].keys())[:12]
+
+        for i in range(18):
+            ts = f"2026-02-17T18:{i:02d}:00Z"
+            # Keep runtime healthy but below the always-expand guardrails so
+            # coverage expansion is the main path for a +1 slot.
+            full_cov = (i % 4) != 0  # 13/18 runs keep all buckets active (~0.72+)
+            bucket_attempts = {"SPX": 5, "NDX": 2, "R3K": 1} if full_cov else {"SPX": 6, "NDX": 2, "R3K": 0}
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 5,
+                    "bucketAttempts": bucket_attempts,
+                    "bucketHits": bucket_attempts,
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC * 0.76,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # Maintain decent symbol coverage while keeping bucket concentration elevated.
+            spx_run = (spx[i % len(spx)], spx[(i + 1) % len(spx)], spx[(i + 2) % len(spx)], spx[(i + 3) % len(spx)])
+            ndx_run = (ndx[i % len(ndx)], ndx[(i + 2) % len(ndx)])
+            r3k_run = (r3k[i % len(r3k)], r3k[(i + 2) % len(r3k)])
+            for t in spx_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:SPX"))
+            for t in ndx_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:NDX"))
+            for t in r3k_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        conn.close()
+
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 0), 8)
+        self.assertGreaterEqual(tuning.get("recentMaxBucketShareAvg", 0.0), 0.50)
+
     def test_runtime_tuning_healthy_window_allows_one_step_batch_expansion(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
