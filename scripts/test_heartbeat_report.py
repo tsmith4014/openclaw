@@ -1249,6 +1249,7 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertIsNotNone(cal)
         self.assertGreaterEqual(cal.get("recentWindow", 0), 180)
         self.assertLess(cal.get("recentStrictSignalShare", 1.0), 0.22)
+        self.assertLess(cal.get("recentStrictEvidenceFactor", 1.0), 0.8)
 
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
@@ -1297,6 +1298,41 @@ class RuntimeTuningTests(unittest.TestCase):
         tuning = hr.load_universe_runtime_tuning(conn, lookback=32)
         self.assertGreaterEqual(tuning.get("sampleRuns", 0), 12)
         self.assertGreater(tuning.get("timeoutRate", 0.0), 0.45)
+
+    def test_runtime_tuning_boosts_undercovered_bucket_when_budget_is_healthy(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        spx_names = ["JPM", "XOM", "UNH", "JNJ", "LLY", "HD", "PG", "V"]
+        r3k_names = ["URI", "FANG", "TT", "AXON", "DECK", "PWR", "EME", "JBL"]
+        ndx_names = ["AAPL", "MSFT"]
+
+        for i in range(12):
+            ts = f"2026-02-15T00:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 3},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 3},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.1,
+                    "scanBudgetSec": 3.6,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, spx_names[i % len(spx_names)], 0.8, 1, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, r3k_names[i % len(r3k_names)], 0.7, 1, "sample:R3K"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, ndx_names[i % len(ndx_names)], 0.6, 1, "sample:NDX"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertLess(tuning.get("timeoutRate", 1.0), 0.12)
+        self.assertGreaterEqual((tuning.get("coverageBias") or {}).get("NDX", 0), 2)
 
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
         state = {

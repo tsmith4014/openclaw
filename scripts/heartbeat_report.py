@@ -77,6 +77,7 @@ UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
 UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
 
 CALIBRATION_ALERT_ONLY_EVIDENCE = 0.25
+STRICT_RECENT_BLEND_MIN_FACTOR = 0.40
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -1255,10 +1256,26 @@ def load_confidence_calibration(conn, lookback=260):
         recent_rows = norm[-widened:]
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
 
+    recent_strict_factor = 1.0
+    if recent_cal is not None:
+        # Guard against alert-only dominated windows over-influencing SQLite calibration blending.
+        # Keep a floor so recent regimes still contribute when strict evidence is thin.
+        recent_strict_factor = clamp(
+            (recent_strict_share - 0.14) / 0.34,
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+        if recent_strict_factor < 0.999:
+            if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
+                recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
+            if isinstance(recent_cal.get("weightedSum"), (int, float)):
+                recent_cal["weightedSum"] = round(float(recent_cal["weightedSum"]) * recent_strict_factor, 3)
+
     cal = blend_calibrations(base_cal, recent_cal)
     if cal is not None:
         cal["recentWindow"] = len(recent_rows)
         cal["recentStrictSignalShare"] = round(strict_signal_share(recent_rows), 3)
+        cal["recentStrictEvidenceFactor"] = round(recent_strict_factor, 3)
     return cal, norm
 
 
@@ -2028,6 +2045,20 @@ def load_universe_runtime_tuning(conn, lookback=36):
                     coverage_bias[b] = max(coverage_bias[b], 1)
                 elif b_cov > 0 and b_cov < 0.46:
                     coverage_bias[b] = max(coverage_bias[b], 1)
+
+                # If global symbol rotation is still low but runtime is healthy,
+                # bias under-rotated buckets slightly more to recover breadth
+                # without opening timeout risk.
+                if (
+                    symbol_coverage_rate > 0
+                    and symbol_coverage_rate < 0.88
+                    and timeout_rate <= 0.12
+                    and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.84)
+                    and b_recent_cov > 0
+                    and b_recent_cov < 0.30
+                    and hit_rate >= 0.30
+                ):
+                    coverage_bias[b] = max(coverage_bias[b], 2)
 
     return {
         "batchCeiling": ceiling,
