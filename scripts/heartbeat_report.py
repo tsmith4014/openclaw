@@ -85,6 +85,10 @@ COVERAGE_EXPANSION_SOFT_STOP_MAX = 0.58
 COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
 COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
 COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
+COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY = 0.74
+
+CALIBRATION_RECENT_BRIER_DRIFT_FREE = 0.02
+CALIBRATION_RECENT_BRIER_DRIFT_MAX = 0.08
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -139,7 +143,20 @@ def strict_recent_brier_penalty_factor(recent_strict_share, recent_brier):
     return clamp(1.0 - penalty, 1.0 - STRICT_RECENT_BRIER_PENALTY_MAX, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None):
+def recent_brier_drift_factor(base_brier, recent_brier):
+    if not isinstance(base_brier, (int, float)):
+        return 1.0
+    if not isinstance(recent_brier, (int, float)):
+        return 1.0
+    drift = float(recent_brier) - float(base_brier)
+    if drift <= CALIBRATION_RECENT_BRIER_DRIFT_FREE:
+        return 1.0
+    scale = (drift - CALIBRATION_RECENT_BRIER_DRIFT_FREE) / max(1e-9, (CALIBRATION_RECENT_BRIER_DRIFT_MAX - CALIBRATION_RECENT_BRIER_DRIFT_FREE))
+    penalty = clamp(scale, 0.0, 1.0) * 0.22
+    return clamp(1.0 - penalty, 0.78, 1.0)
+
+
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -161,6 +178,11 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if isinstance(recent_symbol_concentration, (int, float)) and recent_symbol_concentration > 0.18:
         return False
     if isinstance(symbol_concentration_trend, (int, float)) and symbol_concentration_trend > 0.05:
+        return False
+    # Low or deteriorating per-run symbol diversity is an early timeout precursor.
+    if isinstance(recent_symbol_diversity, (int, float)) and recent_symbol_diversity < COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY:
+        return False
+    if isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08:
         return False
     return True
 
@@ -1487,9 +1509,20 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        base_brier = base_cal.get("brier") if isinstance(base_cal, dict) else None
+        brier_drift_factor = recent_brier_drift_factor(base_brier, recent_brier)
+        recent_strict_factor = clamp(
+            recent_strict_factor * brier_drift_factor,
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if isinstance(recent_brier, (int, float)):
             recent_cal["strictBrierPenaltyFactor"] = round(strict_brier_penalty, 3)
             recent_cal["strictBrierPenaltyBrier"] = round(float(recent_brier), 4)
+        if isinstance(base_brier, (int, float)) and isinstance(recent_brier, (int, float)):
+            recent_cal["recentBrierDriftFactor"] = round(brier_drift_factor, 3)
+            recent_cal["recentBrierDrift"] = round(float(recent_brier) - float(base_brier), 4)
 
         # Blend in confidence-bin coverage health from the same SQLite window.
         # Keep a floor so recent regime changes still contribute.
@@ -1546,6 +1579,9 @@ def load_confidence_calibration(conn, lookback=260):
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
+        if recent_cal and isinstance(recent_cal.get("recentBrierDriftFactor"), (int, float)):
+            cal["recentBrierDriftFactor"] = recent_cal.get("recentBrierDriftFactor")
+            cal["recentBrierDrift"] = recent_cal.get("recentBrierDrift")
     return cal, norm
 
 
@@ -2083,6 +2119,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recent_effective_breadth=recent_effective_breadth,
         recent_symbol_concentration=recent_symbol_concentration,
         symbol_concentration_trend=symbol_concentration_trend,
+        recent_symbol_diversity=recent_symbol_diversity_ratio,
+        symbol_diversity_trend=symbol_diversity_trend,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         expansion_steps = 0

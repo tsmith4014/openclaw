@@ -43,6 +43,12 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertLess(factor, 0.8)
         self.assertLess(meta.get("strictLocalSupport", 99), 3)
 
+    def test_recent_brier_drift_factor_damps_when_recent_quality_worsens(self):
+        self.assertEqual(hr.recent_brier_drift_factor(0.20, 0.21), 1.0)
+        drifted = hr.recent_brier_drift_factor(0.20, 0.28)
+        self.assertLess(drifted, 0.9)
+        self.assertGreaterEqual(drifted, 0.78)
+
 
 class RotatingBatchTests(unittest.TestCase):
     def test_stressed_pressure_caps_bucket_attempts(self):
@@ -1369,6 +1375,35 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertEqual(f_ok, 1.0)
         self.assertLess(f_bad, 0.9)
         self.assertGreaterEqual(f_bad, 1.0 - hr.STRICT_RECENT_BRIER_PENALTY_MAX)
+
+    def test_coverage_expansion_gate_blocks_when_recent_symbol_diversity_is_thin(self):
+        self.assertFalse(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.06,
+                broad_coverage_rate=0.82,
+                avg_elapsed_ratio=0.68,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.38,
+                recent_timeout_rate=0.08,
+                processed_ratio=0.78,
+                recent_effective_breadth=0.72,
+                recent_symbol_diversity=0.68,
+            )
+        )
+        self.assertTrue(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.06,
+                broad_coverage_rate=0.82,
+                avg_elapsed_ratio=0.68,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.38,
+                recent_timeout_rate=0.08,
+                processed_ratio=0.78,
+                recent_effective_breadth=0.72,
+                recent_symbol_diversity=0.81,
+                symbol_diversity_trend=-0.04,
+            )
+        )
 
     def test_confidence_loader_widens_recent_window_when_strict_signal_thin(self):
         conn = hr.sqlite3.connect(":memory:")
