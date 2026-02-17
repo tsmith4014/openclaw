@@ -419,9 +419,18 @@ def build_rotating_batch(state):
         starve = clamp(float(starvation.get(bucket_name, 0.0) or 0.0), 0.0, 1.0)
         if timeout_streak >= 1 or budget_pressure >= 1:
             return clamp(base_rel * (1.0 - (UNIVERSE_STARVATION_RELIABILITY_PENALTY * starve)), 0.02, 1.0)
-        return clamp(base_rel, 0.02, 1.0)
+        # Even in calm regimes, persistent starvation should gently reduce effective reliability
+        # so rotation can recover before timeout pressure appears.
+        calm_starve_penalty = 0.18 * clamp((starve - 0.55) / 0.45, 0.0, 1.0)
+        return clamp(base_rel * (1.0 - calm_starve_penalty), 0.02, 1.0)
 
     # Rebalance one slot at a time away from persistently low quote-reliability buckets.
+    weak_reliability_threshold = 0.18
+    if timeout_streak == 0 and budget_pressure == 0:
+        max_starvation = max((clamp(float(v or 0.0), 0.0, 1.0) for v in starvation.values()), default=0.0)
+        if max_starvation >= 0.85:
+            weak_reliability_threshold = 0.24
+
     for _ in range(len(bucket_names)):
         weak = sorted(bucket_names, key=effective_reliability)
         strong = sorted(bucket_names, key=effective_reliability, reverse=True)
@@ -429,7 +438,7 @@ def build_rotating_batch(state):
         for src in weak:
             if alloc.get(src, 0) <= 1:
                 continue
-            if effective_reliability(src) >= 0.18:
+            if effective_reliability(src) >= weak_reliability_threshold:
                 continue
             for dst in strong:
                 if dst == src:
@@ -3257,7 +3266,10 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     cal_strict_blend = cal.get("globalStrictEvidenceFactor") if isinstance(cal, dict) else None
     if not isinstance(cal_strict_blend, (int, float)):
         cal_strict_blend = cal.get("recentStrictEvidenceFactor") if isinstance(cal, dict) else None
-    strict_blend_gate = clamp(float(cal_strict_blend), 0.45, 1.0) if isinstance(cal_strict_blend, (int, float)) else strict_blend_factor
+
+    strict_blend_gate = strict_blend_factor
+    if isinstance(cal_strict_blend, (int, float)):
+        strict_blend_gate = min(strict_blend_gate, clamp(float(cal_strict_blend), 0.45, 1.0))
     if empirical_q is not None:
         # Blend model fit with nearby empirical hit-rate; use conservative estimate when support is thin.
         empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
@@ -3544,6 +3556,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "strictSignalMixMeta": strict_signal_mix_meta,
         "strictEvidenceFactor": round(strict_evidence_factor, 3),
         "strictEvidenceMeta": strict_evidence_meta,
+        "strictBlendGate": round(strict_blend_gate, 3),
         "calRecentStrictEvidenceFactor": round(cal_recent_strict_factor, 3) if isinstance(cal_recent_strict_factor, (int, float)) else None,
         "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),

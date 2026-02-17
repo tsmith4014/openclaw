@@ -99,6 +99,23 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertLessEqual(counts["SPX"], 3)
         self.assertGreaterEqual(counts["NDX"], counts["SPX"])
 
+    def test_calm_extreme_starvation_still_deprioritizes_bucket(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 0,
+            "universeTimeoutStreak": 0,
+            "universeBucketReliability": {"SPX": 0.26, "NDX": 0.38, "R3K": 0.36},
+            "universeBucketStarvation": {"SPX": 0.96, "NDX": 0.08, "R3K": 0.12},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertLessEqual(counts["SPX"], 3)
+        self.assertGreaterEqual(counts["NDX"], counts["SPX"])
+
     def test_analyze_advances_offsets_by_attempted_symbols(self):
         original_parse_quote = hr.parse_quote
         try:
@@ -1243,6 +1260,33 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIn("calGlobalStrictEvidenceFactor", meta_low)
         self.assertLess(meta_low.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_low, adj_base)
+
+    def test_strict_blend_gate_uses_most_conservative_source(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 180,
+            "effectiveSamples": 135.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.12,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "globalStrictEvidenceFactor": 0.92,
+        }
+        rows = []
+        for i in range(170):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 0 if i >= 70 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 70 else 0,
+            })
+
+        _, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("strictBlendGate", meta)
+        self.assertLess(meta.get("strictBlendGate", 1.0), 0.92)
 
 
 class RuntimeTuningTests(unittest.TestCase):
