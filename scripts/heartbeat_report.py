@@ -1190,6 +1190,16 @@ def blend_calibrations(base_cal, recent_cal):
     return out
 
 
+def strict_signal_share(rows):
+    if not rows:
+        return 0.0
+    strict_hits = 0
+    for r in rows:
+        if strict_calibration_outcome(r) >= 1.0:
+            strict_hits += 1
+    return strict_hits / float(len(rows))
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1206,9 +1216,21 @@ def load_confidence_calibration(conn, lookback=260):
     rows = list(reversed(rows))
     norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0} for r in rows if r[0] is not None]
     base_cal = compute_calibration_from_rows(norm)
-    recent_rows = norm[-120:] if len(norm) > 120 else norm
+
+    default_recent_window = 120
+    recent_rows = norm[-default_recent_window:] if len(norm) > default_recent_window else norm
+    recent_strict_share = strict_signal_share(recent_rows)
+    # If the recent window is dominated by alert-only outcomes, widen the SQL-backed
+    # sample so fit terms are anchored to stronger trigger/critical evidence.
+    if recent_strict_share < 0.22 and len(norm) > default_recent_window:
+        widened = min(len(norm), 180)
+        recent_rows = norm[-widened:]
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
+
     cal = blend_calibrations(base_cal, recent_cal)
+    if cal is not None:
+        cal["recentWindow"] = len(recent_rows)
+        cal["recentStrictSignalShare"] = round(strict_signal_share(recent_rows), 3)
     return cal, norm
 
 
@@ -1256,7 +1278,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
             continue
 
     budget_matched = [x for x in parsed if abs(x[2] - current_budget) / max(1e-9, current_budget) <= 0.20]
-    selected = budget_matched if len(budget_matched) >= 10 else parsed
+    if len(budget_matched) >= 10:
+        selected = budget_matched
+    else:
+        # Fallback should stay recency-biased so stale regimes do not dominate
+        # timeout/coverage tuning when budget-matched history is thin.
+        fallback_recent_limit = int(clamp(max(12, min(lookback, 24)), 10, max(10, lookback)))
+        selected = parsed[:fallback_recent_limit]
     selected_payloads = [x[1] for x in selected]
 
     timeout_hits = 0

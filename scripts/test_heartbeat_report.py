@@ -1222,6 +1222,82 @@ class CalibrationQualityTests(unittest.TestCase):
 
 
 class RuntimeTuningTests(unittest.TestCase):
+    def test_confidence_loader_widens_recent_window_when_strict_signal_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        for i in range(220):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (58 + (i % 8), 1 if i < 20 else 0, 0, 1 if i >= 20 else 0),
+            )
+        conn.commit()
+
+        cal, rows = hr.load_confidence_calibration(conn, lookback=220)
+        self.assertEqual(len(rows), 220)
+        self.assertIsNotNone(cal)
+        self.assertGreaterEqual(cal.get("recentWindow", 0), 180)
+        self.assertLess(cal.get("recentStrictSignalShare", 1.0), 0.22)
+
+    def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+
+        # Older stale regime: mostly clean runs.
+        for i in range(20):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": 1.2,
+                }
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)",
+                (f"2026-02-01T00:{i:02d}:00Z", json.dumps(payload)),
+            )
+
+        # Most recent regime: timeout-heavy and should dominate fallback tuning.
+        for i in range(12):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 5,
+                    "processed": 4,
+                    "bucketAttempts": {"SPX": 5, "NDX": 0, "R3K": 0},
+                    "bucketHits": {"SPX": 1, "NDX": 0, "R3K": 0},
+                    "timedOut": True,
+                    "budgetHit": True,
+                    "scanBudgetSec": 1.2,
+                }
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)",
+                (f"2026-02-15T00:{i:02d}:00Z", json.dumps(payload)),
+            )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=32)
+        self.assertGreaterEqual(tuning.get("sampleRuns", 0), 12)
+        self.assertGreater(tuning.get("timeoutRate", 0.0), 0.45)
+
     def test_build_rotating_batch_respects_runtime_batch_ceiling(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
