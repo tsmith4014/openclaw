@@ -1200,6 +1200,34 @@ def strict_signal_share(rows):
     return strict_hits / float(len(rows))
 
 
+def strict_evidence_factor_from_rows(rows, recent_window=120):
+    if not rows:
+        return 1.0, {"status": "insufficient-history", "recentStrictSignalShare": None, "globalStrictSignalShare": None}
+
+    xs = rows[-recent_window:] if len(rows) > recent_window else rows
+    if len(xs) < 24:
+        return 1.0, {
+            "status": "insufficient-history",
+            "recentStrictSignalShare": round(strict_signal_share(xs), 3),
+            "globalStrictSignalShare": round(strict_signal_share(rows), 3),
+            "window": len(xs),
+        }
+
+    recent_share = strict_signal_share(xs)
+    global_share = strict_signal_share(rows)
+    # When calibration history is dominated by alert-only outcomes, damp confidence fit
+    # influence so SQLite-derived calibration stays anchored to strict trigger/critical evidence.
+    mix_share = (recent_share * 0.65) + (global_share * 0.35)
+    factor = clamp((mix_share - 0.12) / 0.38, 0.42, 1.0)
+    return factor, {
+        "status": "ok",
+        "recentStrictSignalShare": round(recent_share, 3),
+        "globalStrictSignalShare": round(global_share, 3),
+        "mixStrictSignalShare": round(mix_share, 3),
+        "window": len(xs),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1754,6 +1782,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
         if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.70:
             target = target + 1
 
+        # If runtime remains healthy but symbol rotation is still stale, allow one
+        # extra slot so interleaving can touch new names without loosening timeout guardrails.
+        if (
+            symbol_coverage_rate <= 0.66
+            and processed_ratio >= 0.74
+            and (recent_symbol_diversity_ratio is None or recent_symbol_diversity_ratio >= 0.80)
+            and (recent_symbol_concentration is None or recent_symbol_concentration <= 0.18)
+        ):
+            target = target + 1
+
     # If soft-budget exits are frequent and processing ratio is weak, trim target modestly
     # to preserve broad rotation without hitting hard budget edges.
     if soft_stop_rate >= 0.60 and processed_ratio < 0.68:
@@ -1821,7 +1859,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # before timeout rates spike so breadth can recover without hard budget failures.
     symbol_rotation_soft_stress = False
     if isinstance(recent_symbol_coverage_rate, (int, float)):
-        if recent_symbol_coverage_rate <= 0.70 or (isinstance(symbol_coverage_trend, (int, float)) and symbol_coverage_trend <= -0.08):
+        severe_low_coverage = recent_symbol_coverage_rate <= 0.62
+        deteriorating_coverage = isinstance(symbol_coverage_trend, (int, float)) and symbol_coverage_trend <= -0.08
+        if severe_low_coverage or deteriorating_coverage:
             symbol_rotation_soft_stress = True
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
             soft_budget_util = min(soft_budget_util, 0.81)
@@ -3205,6 +3245,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     strict_signal_mix_factor, strict_signal_mix_meta = confidence_strict_signal_mix_factor(rows or [], raw_conf)
     fit_factor *= strict_signal_mix_factor
 
+    strict_evidence_factor, strict_evidence_meta = strict_evidence_factor_from_rows(rows or [])
+    fit_factor *= strict_evidence_factor
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -3261,6 +3304,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
         or strict_signal_mix_factor < 0.58
+        or strict_evidence_factor < 0.58
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -3380,6 +3424,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "outcomeBalanceMeta": outcome_balance_meta,
         "strictSignalMixFactor": round(strict_signal_mix_factor, 3),
         "strictSignalMixMeta": strict_signal_mix_meta,
+        "strictEvidenceFactor": round(strict_evidence_factor, 3),
+        "strictEvidenceMeta": strict_evidence_meta,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

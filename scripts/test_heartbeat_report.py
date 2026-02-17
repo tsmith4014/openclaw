@@ -2570,6 +2570,95 @@ class CalibrationDriftTests(unittest.TestCase):
         self.assertLess(factor, 0.9)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_strict_evidence_factor_damps_alert_only_dominated_history(self):
+        rows = []
+        for i in range(200):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1 if i < 25 and i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i >= 25 else 0,
+            })
+
+        factor, meta = hr.strict_evidence_factor_from_rows(rows)
+        self.assertLess(factor, 0.7)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("mixStrictSignalShare", 1.0), 0.30)
+
+    def test_apply_calibration_reports_strict_evidence_metadata(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.51,
+            "r2": 0.72,
+            "lift": 0.14,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        rows = []
+        for i in range(180):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i < 35 and i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1 if i >= 35 else 0,
+            })
+
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("strictEvidenceFactor", meta)
+        self.assertIn("strictEvidenceMeta", meta)
+        self.assertLess(meta.get("strictEvidenceFactor", 1.0), 0.8)
+        self.assertLessEqual(adjusted, 67)
+
+
+class UniverseCoverageRecoveryTests(unittest.TestCase):
+    def test_runtime_tuning_adds_extra_slot_when_rotation_stale_but_budget_healthy(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        spx = list(hr.UNIVERSE_BUCKETS["SPX"].keys())[:12]
+        ndx = list(hr.UNIVERSE_BUCKETS["NDX"].keys())[:12]
+        r3k = list(hr.UNIVERSE_BUCKETS["R3K"].keys())[:11]
+
+        for i in range(14):
+            ts = f"2026-02-16T14:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            # Healthy runtime with moderate (not severe) symbol coverage so recovery logic can add one slot.
+            spx_run = (spx[i % len(spx)], spx[(i + 1) % len(spx)], spx[(i + 2) % len(spx)])
+            ndx_run = (ndx[i % len(ndx)], ndx[(i + 1) % len(ndx)], ndx[(i + 2) % len(ndx)])
+            r3k_run = (r3k[i % len(r3k)], r3k[(i + 1) % len(r3k)])
+            for t in spx_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:SPX"))
+            for t in ndx_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:NDX"))
+            for t in r3k_run:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=14)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 9)
+        self.assertLessEqual(tuning.get("timeoutRate", 1.0), 0.12)
+
 
 if __name__ == "__main__":
     unittest.main()
