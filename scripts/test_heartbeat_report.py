@@ -1220,6 +1220,30 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("strictSignalMixFactor", 1.0), 0.9)
         self.assertLessEqual(adjusted, 67)
 
+    def test_loader_strict_evidence_metadata_damps_fit_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.06,
+            "intercept": 0.10,
+            "samples": 180,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        lo_cal = dict(base_cal)
+        lo_cal["recentStrictEvidenceFactor"] = 0.45
+        lo_cal["globalStrictEvidenceFactor"] = 0.50
+
+        adj_base, meta_base = hr.apply_confidence_calibration(66, base_cal, rows=[])
+        adj_low, meta_low = hr.apply_confidence_calibration(66, lo_cal, rows=[])
+        self.assertIn("calRecentStrictEvidenceFactor", meta_low)
+        self.assertIn("calGlobalStrictEvidenceFactor", meta_low)
+        self.assertLess(meta_low.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_low, adj_base)
+
 
 class RuntimeTuningTests(unittest.TestCase):
     def test_confidence_loader_widens_recent_window_when_strict_signal_thin(self):
@@ -1365,6 +1389,42 @@ class RuntimeTuningTests(unittest.TestCase):
         tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
         self.assertEqual(tuning.get("budgetMatchMode"), "widened")
         self.assertEqual(tuning.get("budgetMatchedRuns"), 0)
+
+    def test_runtime_tuning_trims_batch_when_recent_bucket_coverage_is_imbalanced(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Build recent runs with low timeout pressure but severe bucket-level symbol imbalance.
+        for i in range(12):
+            ts = f"2026-02-16T00:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 9,
+                    "processed": 9,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 3},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 3},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.1,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # SPX gets broad rotation, NDX is moderately narrow, R3K almost absent.
+            spx_names = ["JPM", "XOM", "UNH", "JNJ", "LLY", "HD", "PG", "V", "MA"]
+            ndx_names = ["AAPL", "MSFT", "NVDA", "AMZN"]
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, spx_names[i % len(spx_names)], 0.6, 1, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, ndx_names[i % len(ndx_names)], 0.4, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", -0.2, -1, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertLess(tuning.get("timeoutRate", 1.0), 0.15)
+        self.assertGreaterEqual(tuning.get("recentBucketCoverageImbalance", 0.0), 0.34)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 10), 9)
 
     def test_runtime_tuning_boosts_undercovered_bucket_when_budget_is_healthy(self):
         conn = hr.sqlite3.connect(":memory:")

@@ -2024,6 +2024,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
             soft_budget_util = min(soft_budget_util, 0.83)
 
+    # If recent bucket-level symbol rotation is imbalanced, trim throughput slightly
+    # so interleaving can recover breadth without drifting into timeout-heavy scans.
+    if isinstance(recent_bucket_coverage_imbalance, (int, float)):
+        if recent_bucket_coverage_imbalance >= 0.34:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 1.2) if avg_attempted > 0 else target - 1))
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        elif recent_bucket_coverage_imbalance >= 0.26:
+            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.6) if avg_attempted > 0 else target - 1))
+
     total_attempts = sum(attempts.values())
     coverage_bias = {}
     coverage_health = {}
@@ -3299,6 +3308,15 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     strict_evidence_factor, strict_evidence_meta = strict_evidence_factor_from_rows(rows or [])
     fit_factor *= strict_evidence_factor
 
+    # Loader-level strict evidence factors are SQLite-derived and may use widened
+    # windows; honor them so weak strict-signal regimes are damped consistently.
+    cal_recent_strict_factor = cal.get("recentStrictEvidenceFactor")
+    if isinstance(cal_recent_strict_factor, (int, float)):
+        fit_factor *= clamp(float(cal_recent_strict_factor), STRICT_RECENT_BLEND_MIN_FACTOR, 1.0)
+    cal_global_strict_factor = cal.get("globalStrictEvidenceFactor")
+    if isinstance(cal_global_strict_factor, (int, float)):
+        fit_factor *= clamp(float(cal_global_strict_factor), 0.45, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -3477,6 +3495,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "strictSignalMixMeta": strict_signal_mix_meta,
         "strictEvidenceFactor": round(strict_evidence_factor, 3),
         "strictEvidenceMeta": strict_evidence_meta,
+        "calRecentStrictEvidenceFactor": round(cal_recent_strict_factor, 3) if isinstance(cal_recent_strict_factor, (int, float)) else None,
+        "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
