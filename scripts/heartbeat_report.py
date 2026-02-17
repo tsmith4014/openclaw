@@ -1812,7 +1812,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         target = target + 1
 
     # Broader rotating universe coverage recovery (symbol-level, not just bucket-level).
-    if symbol_coverage_rate > 0 and timeout_rate <= 0.12 and broad_coverage_rate >= 0.72:
+    coverage_expansion_ok = (
+        timeout_rate <= 0.12
+        and broad_coverage_rate >= 0.72
+        and (avg_elapsed_ratio is None or avg_elapsed_ratio <= 0.88)
+        and not timeout_trend_stressed
+    )
+    if symbol_coverage_rate > 0 and coverage_expansion_ok:
         if symbol_coverage_rate <= 0.78:
             target = target + 1
         if isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.70:
@@ -1825,6 +1831,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             and processed_ratio >= 0.74
             and (recent_symbol_diversity_ratio is None or recent_symbol_diversity_ratio >= 0.80)
             and (recent_symbol_concentration is None or recent_symbol_concentration <= 0.18)
+            and (recent_processed_ratio is None or recent_processed_ratio >= 0.70)
         ):
             target = target + 1
 
@@ -3211,9 +3218,16 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     empirical_q = empirical["quality"] if empirical else None
     empirical_q_cons = empirical.get("conservativeQuality") if empirical else None
     model_q_before_blend = q
+    strict_blend_factor, _strict_blend_meta = strict_evidence_factor_from_rows(rows or [])
+    cal_strict_blend = cal.get("globalStrictEvidenceFactor") if isinstance(cal, dict) else None
+    if not isinstance(cal_strict_blend, (int, float)):
+        cal_strict_blend = cal.get("recentStrictEvidenceFactor") if isinstance(cal, dict) else None
+    strict_blend_gate = clamp(float(cal_strict_blend), 0.45, 1.0) if isinstance(cal_strict_blend, (int, float)) else strict_blend_factor
     if empirical_q is not None:
         # Blend model fit with nearby empirical hit-rate; use conservative estimate when support is thin.
         empirical_weight = 0.20 + 0.30 * empirical.get("confidence", 0.15)
+        # If SQLite history is alert-only dominated, keep empirical blend conservative.
+        empirical_weight *= clamp(0.60 + (0.40 * strict_blend_gate), 0.55, 1.0)
         empirical_anchor = empirical_q_cons if empirical_q_cons is not None else empirical_q
         q = (q * (1.0 - empirical_weight)) + (empirical_anchor * empirical_weight)
 
