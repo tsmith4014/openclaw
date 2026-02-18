@@ -1033,6 +1033,43 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("calRecentRuntimeTuningMeta", {}).get("status"), "ok")
         self.assertLessEqual(adjusted, 68)
 
+    def test_recent_runtime_tuning_quality_factor_damps_when_runtime_drift_worsens(self):
+        rows = []
+        for i in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.72,
+                    "recentTimeoutRate": 0.06,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.83,
+                    "recentSymbolConcentration": 0.13,
+                },
+            })
+        for i in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1 if i % 5 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.55,
+                    "recentTimeoutRate": 0.20,
+                    "recentSymbolCoverageRate": 0.62,
+                    "recentSymbolDiversityRatio": 0.71,
+                    "recentSymbolConcentration": 0.23,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("driftTimeoutRate", 0.0), 0.05)
+        self.assertLess(meta.get("driftSymbolCoverage", 0.0), -0.04)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
