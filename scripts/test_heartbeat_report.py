@@ -4091,6 +4091,68 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
 
         self.assertGreaterEqual(tuning.get("coverageBias", {}).get("R3K", 0), 1)
 
+    def test_runtime_tuning_surfaces_expansion_confidence(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(6):
+            ts = f"2026-02-18T02:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 7,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.2,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        conn.close()
+
+        self.assertIn("expansionConfidence", tuning)
+        self.assertIn("budgetMatchRatio", tuning)
+        self.assertLess(tuning.get("expansionConfidence", 1.0), 1.0)
+
+    def test_confidence_loader_reports_recent_high_conf_support_factor(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        for i in range(170):
+            conf = 59 if i % 10 else 66
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (conf, 1 if i % 7 == 0 else 0, 0, 1 if i % 5 == 0 else 0),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=170)
+        conn.close()
+
+        self.assertIsNotNone(cal)
+        self.assertIn("recentHighConfidenceSupport", cal)
+        self.assertIn("recentHighConfidenceSupportFactor", cal)
+        self.assertLess(cal.get("recentHighConfidenceSupportFactor", 1.0), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

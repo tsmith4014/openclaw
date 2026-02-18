@@ -1918,6 +1918,11 @@ def load_confidence_calibration(conn, lookback=260):
                 recent_strict_share = strict_signal_share(recent_rows)
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
 
+    # SQLite support gate: if recent high-confidence rows are sparse, damp fit influence
+    # so calibration stays conservative until enough support accumulates.
+    recent_high_conf_support = sum(1 for r in recent_rows if isinstance(r.get("confidence"), (int, float)) and float(r.get("confidence")) >= 64.0)
+    recent_high_conf_support_factor = clamp(recent_high_conf_support / 24.0, 0.62, 1.0)
+
     global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     strict_share_drift = recent_strict_share - global_strict_share
@@ -2048,6 +2053,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Require adequate recent high-confidence support from SQLite history before
+        # allowing full-strength confidence fit influence.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_high_conf_support_factor), 0.62, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2080,6 +2093,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
         cal["highConfidenceStrictBrierFactor"] = round(hi_conf_strict_brier_factor, 3)
         cal["highConfidenceStrictBrierMeta"] = hi_conf_strict_brier_meta
+        cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
+        cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -2158,6 +2173,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             selected = parsed[:fallback_recent_limit]
             budget_match_mode = "recent-fallback"
     selected_payloads = [x[1] for x in selected]
+    budget_match_ratio = (len(budget_matched) / len(parsed)) if parsed else 0.0
 
     timeout_hits = 0
     soft_stop_hits = 0
@@ -2341,6 +2357,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
+
+    # Expansion confidence from SQLite runtime history: avoid widening rotation too
+    # aggressively when budget-matched evidence is still thin.
+    expansion_sample_factor = clamp(run_count / 18.0, 0.55, 1.0)
+    expansion_budget_factor = clamp(0.70 + (0.30 * budget_match_ratio), 0.70, 1.0)
+    expansion_confidence = clamp(expansion_sample_factor * expansion_budget_factor, 0.50, 1.0)
 
     # React faster when timeout pressure rises in the most recent slice of history.
     recent_window = min(10, run_count)
@@ -2838,7 +2860,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     fallback_thin_guard = False
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
-    if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
+    if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80 and expansion_confidence >= 0.62:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
 
     if budget_match_mode == "recent-fallback" and run_count < RUNTIME_FALLBACK_THIN_SAMPLE_RUNS:
@@ -2862,7 +2884,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # Healthy-runtime expansion: widen rotating coverage by one slot only when
     # timeout pressure, concentration, and bucket imbalance are all controlled.
     if (
-        timeout_rate <= 0.06
+        expansion_confidence >= 0.70
+        and timeout_rate <= 0.06
         and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.08)
         and broad_coverage_rate >= 0.74
         and processed_ratio >= 0.74
@@ -2877,7 +2900,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # After budget increases (e.g. 3.6s+), allow moderate throughput recovery
     # when matched-budget history shows broad and reliable coverage.
     if (
-        current_budget >= 3.6
+        expansion_confidence >= 0.74
+        and current_budget >= 3.6
         and broad_coverage_rate >= 0.80
         and avg_attempted >= 5.5
         and processed_ratio >= 0.55
@@ -3131,7 +3155,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "universeSymbolCount": universe_symbol_total,
         "sampleRuns": run_count,
         "budgetMatchedRuns": len(budget_matched),
+        "budgetMatchRatio": round(budget_match_ratio, 3),
         "budgetMatchMode": budget_match_mode,
+        "expansionConfidence": round(expansion_confidence, 3),
         "scanBudgetSec": round(current_budget, 3),
     }
 
