@@ -107,6 +107,9 @@ CALIBRATION_ALERT_ONLY_PRESSURE_MAX_DAMP = 0.22
 CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_START = 0.50
 CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX = 0.86
 CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX_DAMP = 0.16
+CALIBRATION_ALERT_ONLY_DRIFT_FREE = 0.05
+CALIBRATION_ALERT_ONLY_DRIFT_MAX = 0.28
+CALIBRATION_ALERT_ONLY_DRIFT_MAX_DAMP = 0.18
 
 RUNTIME_FALLBACK_THIN_SAMPLE_RUNS = 14
 RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
@@ -1811,6 +1814,60 @@ def alert_only_pressure_factor(rows, hi_conf_threshold=64):
     }
 
 
+def alert_only_pressure_drift_factor(rows, recent_window=120):
+    if not rows or len(rows) < 70:
+        return 1.0, {"status": "insufficient-history", "support": len(rows) if rows else 0}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+
+    def alert_only_share(xs):
+        alerts = [r for r in xs if (r.get("should_alert", 0) or 0) == 1]
+        support = len(alerts)
+        if support < 10:
+            return None, support
+        only = [r for r in alerts if strict_calibration_outcome(r) <= 0.0]
+        return (len(only) / float(support)), support
+
+    base_share, base_support = alert_only_share(rows)
+    recent_share, recent_support = alert_only_share(recent)
+    if not isinstance(base_share, (int, float)) or not isinstance(recent_share, (int, float)):
+        return 1.0, {
+            "status": "insufficient-support",
+            "baseSupport": base_support,
+            "recentSupport": recent_support,
+            "window": len(recent),
+        }
+
+    drift = float(recent_share) - float(base_share)
+    if drift <= CALIBRATION_ALERT_ONLY_DRIFT_FREE:
+        return 1.0, {
+            "status": "ok",
+            "baseAlertOnlyShare": round(base_share, 3),
+            "recentAlertOnlyShare": round(recent_share, 3),
+            "drift": round(drift, 3),
+            "baseSupport": base_support,
+            "recentSupport": recent_support,
+            "window": len(recent),
+        }
+
+    scale = clamp(
+        (drift - CALIBRATION_ALERT_ONLY_DRIFT_FREE)
+        / max(1e-9, (CALIBRATION_ALERT_ONLY_DRIFT_MAX - CALIBRATION_ALERT_ONLY_DRIFT_FREE)),
+        0.0,
+        1.0,
+    )
+    factor = clamp(1.0 - (CALIBRATION_ALERT_ONLY_DRIFT_MAX_DAMP * scale), 1.0 - CALIBRATION_ALERT_ONLY_DRIFT_MAX_DAMP, 1.0)
+    return factor, {
+        "status": "ok",
+        "baseAlertOnlyShare": round(base_share, 3),
+        "recentAlertOnlyShare": round(recent_share, 3),
+        "drift": round(drift, 3),
+        "baseSupport": base_support,
+        "recentSupport": recent_support,
+        "window": len(recent),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1870,6 +1927,7 @@ def load_confidence_calibration(conn, lookback=260):
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
     alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
+    alert_only_drift_factor, alert_only_drift_meta = alert_only_pressure_drift_factor(norm, recent_window=len(recent_rows))
 
     # SQLite confidence-bin coverage checks:
     # - recent window guards against short-regime overfit
@@ -1982,6 +2040,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # If recent alert-only share drifts materially above long-run history,
+        # taper fit influence so confidence quality tracks the current regime.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(alert_only_drift_factor), 0.82, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2020,6 +2086,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["strictRecentOutcomeVolatilityMeta"] = strict_recent_volatility_meta
         cal["alertOnlyPressureFactor"] = round(alert_only_factor, 3)
         cal["alertOnlyPressureMeta"] = alert_only_meta
+        cal["alertOnlyPressureDriftFactor"] = round(alert_only_drift_factor, 3)
+        cal["alertOnlyPressureDriftMeta"] = alert_only_drift_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
@@ -2617,6 +2685,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
             (isinstance(recent_max_bucket_share_avg, (int, float)) and recent_max_bucket_share_avg >= 0.52)
             or (isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio <= 0.76)
             or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08)
+        ):
+            expansion_cap = 0
+
+        # Breadth-starvation stress guard: avoid expansion when recent runs are already
+        # skipping buckets and shrinking breadth, even before hard timeouts spike.
+        if (
+            isinstance(recent_starvation_rate, (int, float))
+            and recent_starvation_rate >= 0.22
+            and isinstance(recent_breadth_ratio, (int, float))
+            and recent_breadth_ratio <= 0.85
         ):
             expansion_cap = 0
 
@@ -4395,6 +4473,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Loader-level SQLite alert-only pressure guard for confidence quality.
         fit_factor *= clamp(float(cal_alert_only_pressure_factor), 0.62, 1.0)
 
+    cal_alert_only_drift_factor = cal.get("alertOnlyPressureDriftFactor")
+    if isinstance(cal_alert_only_drift_factor, (int, float)):
+        # Loader-level drift guard: if recent alert-only share worsened vs baseline,
+        # taper fit influence to reduce false precision in changing regimes.
+        fit_factor *= clamp(float(cal_alert_only_drift_factor), 0.82, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -4482,6 +4566,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
         or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
+        or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -4627,6 +4712,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
         "calAlertOnlyPressureFactor": round(cal_alert_only_pressure_factor, 3) if isinstance(cal_alert_only_pressure_factor, (int, float)) else None,
         "calAlertOnlyPressureMeta": cal.get("alertOnlyPressureMeta") if isinstance(cal, dict) else None,
+        "calAlertOnlyPressureDriftFactor": round(cal_alert_only_drift_factor, 3) if isinstance(cal_alert_only_drift_factor, (int, float)) else None,
+        "calAlertOnlyPressureDriftMeta": cal.get("alertOnlyPressureDriftMeta") if isinstance(cal, dict) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

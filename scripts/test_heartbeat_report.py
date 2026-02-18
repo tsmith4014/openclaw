@@ -843,6 +843,48 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("calAlertOnlyPressureFactor"), 0.64)
         self.assertLessEqual(adjusted, 68)
 
+    def test_alert_only_pressure_drift_factor_damps_when_recent_alert_only_share_worsens(self):
+        rows = []
+        # Older history: mixed alert rows with meaningful strict outcomes.
+        for i in range(120):
+            rows.append({
+                "confidence": 62,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+        # Recent history: alert rows become mostly alert-only.
+        for i in range(70):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 10 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        factor, drift_meta = hr.alert_only_pressure_drift_factor(rows, recent_window=80)
+        self.assertLess(factor, 0.9)
+        self.assertGreater(drift_meta.get("drift", 0.0), 0.08)
+
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.06,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.51,
+            "r2": 0.74,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "alertOnlyPressureDriftFactor": factor,
+            "alertOnlyPressureDriftMeta": drift_meta,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertLess(meta.get("calAlertOnlyPressureDriftFactor", 1.0), 0.9)
+        self.assertEqual(meta.get("calAlertOnlyPressureDriftMeta", {}).get("status"), "ok")
+        self.assertTrue(40 <= adjusted <= 85)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
@@ -2065,6 +2107,60 @@ class RuntimeTuningTests(unittest.TestCase):
 
         tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
         self.assertLessEqual(tuning.get("recentSymbolDiversityRatio", 1.0), 0.6)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
+
+    def test_runtime_tuning_blocks_expansion_when_recent_starvation_and_breadth_stress(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Older runs are broad and stable.
+        for i in range(8):
+            ts = f"2026-02-16T04:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.0,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.2, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.2, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.2, 0, "sample:R3K"))
+
+        # Recent runs: low hard timeout rate, but starvation + thin breadth should block expansion.
+        for i in range(6):
+            ts = f"2026-02-16T09:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 6,
+                    "processed": 6,
+                    "bucketAttempts": {"SPX": 6, "NDX": 0, "R3K": 0},
+                    "bucketHits": {"SPX": 4, "NDX": 0, "R3K": 0},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.1,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.2, 0, "sample:SPX"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("recentStarvationRate", 0.0), 0.22)
+        self.assertLessEqual(tuning.get("recentBreadthRatio", 1.0), 0.85)
         self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
 
     def test_runtime_tuning_trims_batch_when_recent_bucket_coverage_is_imbalanced(self):
