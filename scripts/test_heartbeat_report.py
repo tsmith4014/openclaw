@@ -69,6 +69,51 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertLess(factor, 0.9)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_strict_high_confidence_brier_drift_factor_damps_when_recent_hi_conf_brier_worsens(self):
+        rows = []
+        # Older history: decent strict follow-through at high confidence.
+        for i in range(110):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Recent window: high confidence underperforms.
+        for i in range(70):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if i % 8 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        factor, meta = hr.strict_high_confidence_brier_drift_factor(rows, recent_window=100)
+        self.assertLess(factor, 0.92)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("strictBrierDrift", 0.0), 0.01)
+
+    def test_apply_calibration_surfaces_hi_conf_strict_brier_drift_meta(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.06,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "highConfidenceStrictBrierDriftFactor": 0.84,
+            "highConfidenceStrictBrierDriftMeta": {"status": "ok", "strictBrierDrift": 0.06},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertIn("calHighConfidenceStrictBrierDriftFactor", meta)
+        self.assertEqual(meta.get("calHighConfidenceStrictBrierDriftFactor"), 0.84)
+        self.assertEqual(meta.get("calHighConfidenceStrictBrierDriftMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 68)
+
     def test_strict_recent_outcome_volatility_factor_damps_when_recent_strict_history_is_noisy_and_weak(self):
         rows = []
         for i in range(140):

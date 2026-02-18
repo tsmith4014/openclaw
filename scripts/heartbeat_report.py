@@ -99,6 +99,8 @@ CALIBRATION_RECENT_STRICT_VOLATILITY_BASE = 0.26
 CALIBRATION_RECENT_STRICT_VOLATILITY_MAX = 0.42
 CALIBRATION_HI_CONF_STRICT_BRIER_GOOD = 0.22
 CALIBRATION_HI_CONF_STRICT_BRIER_WEAK = 0.31
+CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_FREE = 0.015
+CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_MAX = 0.10
 CALIBRATION_STRICT_SHARE_DRIFT_FREE = -0.03
 CALIBRATION_STRICT_SHARE_DRIFT_MAX = -0.18
 CALIBRATION_ALERT_ONLY_PRESSURE_START = 0.42
@@ -1680,6 +1682,67 @@ def strict_high_confidence_brier_factor(rows, recent_window=140, conf_floor=66.0
     }
 
 
+def strict_high_confidence_brier_drift_factor(rows, recent_window=120, conf_floor=66.0):
+    if not rows or len(rows) < 90:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    base = rows
+
+    def hi_brier(xs):
+        hi_idx = [i for i, r in enumerate(xs[:-1]) if r.get("confidence") is not None and float(r.get("confidence")) >= conf_floor]
+        if len(hi_idx) < 10:
+            return None, len(hi_idx), 0
+        pairs = []
+        for i in hi_idx:
+            outcome = strict_calibration_outcome_horizon(xs, i)
+            if outcome is None:
+                continue
+            pred = confidence_to_prob(float(xs[i].get("confidence")))
+            pairs.append((pred, float(outcome)))
+        support = len(pairs)
+        if support < 8:
+            return None, len(hi_idx), support
+        brier = statistics.fmean([(p - o) ** 2 for p, o in pairs])
+        return float(brier), len(hi_idx), support
+
+    recent_brier, recent_hi_rows, recent_support = hi_brier(recent)
+    base_brier, base_hi_rows, base_support = hi_brier(base)
+    if recent_brier is None or base_brier is None:
+        return 1.0, {
+            "status": "insufficient-support",
+            "window": len(recent),
+            "confFloor": conf_floor,
+            "recentHighConfidenceRows": recent_hi_rows,
+            "baseHighConfidenceRows": base_hi_rows,
+            "recentSupport": recent_support,
+            "baseSupport": base_support,
+        }
+
+    drift = float(recent_brier) - float(base_brier)
+    if drift <= CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_FREE:
+        factor = 1.0
+    else:
+        scale = (drift - CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_FREE) / max(
+            1e-9,
+            (CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_MAX - CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_FREE),
+        )
+        factor = clamp(1.0 - (0.18 * clamp(scale, 0.0, 1.0)), 0.82, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(recent),
+        "confFloor": conf_floor,
+        "recentHighConfidenceRows": recent_hi_rows,
+        "baseHighConfidenceRows": base_hi_rows,
+        "recentSupport": recent_support,
+        "baseSupport": base_support,
+        "recentStrictBrier": round(recent_brier, 4),
+        "baseStrictBrier": round(base_brier, 4),
+        "strictBrierDrift": round(drift, 4),
+    }
+
+
 def strict_recent_outcome_drift_factor(rows, recent_window=120):
     if not rows or len(rows) < 70:
         return 1.0, {"status": "insufficient-history"}
@@ -1981,6 +2044,7 @@ def load_confidence_calibration(conn, lookback=260):
     strict_share_drift_gate = strict_share_drift_factor(global_strict_share, recent_strict_share)
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
     hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
+    hi_conf_strict_brier_drift_factor, hi_conf_strict_brier_drift_meta = strict_high_confidence_brier_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
     alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
@@ -2069,6 +2133,14 @@ def load_confidence_calibration(conn, lookback=260):
         # fit influence even when raw strict-rate support appears adequate.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(hi_conf_strict_brier_factor), 0.76, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        # Drift guard: if recent high-confidence strict Brier worsens versus
+        # long-run SQLite history, taper fit influence before confidence quality degrades further.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_brier_drift_factor), 0.82, 1.0),
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -2174,6 +2246,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
         cal["highConfidenceStrictBrierFactor"] = round(hi_conf_strict_brier_factor, 3)
         cal["highConfidenceStrictBrierMeta"] = hi_conf_strict_brier_meta
+        cal["highConfidenceStrictBrierDriftFactor"] = round(hi_conf_strict_brier_drift_factor, 3)
+        cal["highConfidenceStrictBrierDriftMeta"] = hi_conf_strict_brier_drift_meta
         cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
@@ -3025,7 +3099,22 @@ def load_universe_runtime_tuning(conn, lookback=36):
         and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.66)
         and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.62)
     ):
-        recommended_batch_size = max(recommended_batch_size, min(ceiling, 7))
+        coverage_floor = 7
+        if (
+            isinstance(symbol_coverage_rate, (int, float))
+            and symbol_coverage_rate < 0.84
+            and timeout_rate <= 0.08
+            and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.10)
+            and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
+            and processed_ratio >= 0.70
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.70)
+            and (not isinstance(processed_ratio_trend, (int, float)) or processed_ratio_trend >= -0.06)
+            and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.80)
+            and (not isinstance(recent_symbol_concentration, (int, float)) or recent_symbol_concentration <= 0.18)
+        ):
+            # Mild expansion step for symbol coverage catch-up only in low-timeout regimes.
+            coverage_floor = 8
+        recommended_batch_size = max(recommended_batch_size, min(ceiling, coverage_floor))
         deepen_cap = max(deepen_cap, 3)
 
     # Coverage-recovery mode: when symbol rotation stalls but timeout pressure stays low,
@@ -4635,6 +4724,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Apply it directly so high-confidence confidence mapping stays quality-first.
         fit_factor *= clamp(float(cal_recent_strict_brier_penalty_factor), 0.55, 1.0)
 
+    cal_hi_conf_strict_brier_drift_factor = cal.get("highConfidenceStrictBrierDriftFactor")
+    if isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)):
+        # If recent high-confidence strict Brier drifts worse than baseline,
+        # taper fit influence to keep confidence quality conservative.
+        fit_factor *= clamp(float(cal_hi_conf_strict_brier_drift_factor), 0.82, 1.0)
+
     cal_strict_recent_outcome_drift_factor = cal.get("strictRecentOutcomeDriftFactor")
     if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)):
         # Loader-level strict drift gate is useful when row history isn't available at apply time.
@@ -4761,6 +4856,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_evidence_factor < 0.58
         or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
         or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
+        or (isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)) and cal_hi_conf_strict_brier_drift_factor < 0.86)
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
         or (isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) and cal_recent_hi_conf_strict_share_factor < 0.60)
@@ -4907,6 +5003,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentBrierDriftFactor": round(cal_recent_brier_drift_factor, 3) if isinstance(cal_recent_brier_drift_factor, (int, float)) else None,
         "calRecentStrictBrierPenaltyFactor": round(cal_recent_strict_brier_penalty_factor, 3) if isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) else None,
         "calRecentStrictBrierPenaltyBrier": cal.get("recentStrictBrierPenaltyBrier") if isinstance(cal, dict) else None,
+        "calHighConfidenceStrictBrierDriftFactor": round(cal_hi_conf_strict_brier_drift_factor, 3) if isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)) else None,
+        "calHighConfidenceStrictBrierDriftMeta": cal.get("highConfidenceStrictBrierDriftMeta") if isinstance(cal, dict) else None,
         "calStrictRecentOutcomeDriftFactor": round(cal_strict_recent_outcome_drift_factor, 3) if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)) else None,
         "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
         "calAlertOnlyPressureFactor": round(cal_alert_only_pressure_factor, 3) if isinstance(cal_alert_only_pressure_factor, (int, float)) else None,
