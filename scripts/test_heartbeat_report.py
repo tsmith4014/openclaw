@@ -49,6 +49,20 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertLess(drifted, 0.9)
         self.assertGreaterEqual(drifted, 0.78)
 
+    def test_strict_high_confidence_brier_factor_damps_when_hi_conf_predictions_miss(self):
+        rows = []
+        for i in range(130):
+            rows.append({
+                "confidence": 68 if i >= 50 else 56,
+                "trigger_count": 0 if i >= 50 else 1,
+                "critical": 0,
+                "should_alert": 1 if i >= 50 else 0,
+            })
+
+        factor, meta = hr.strict_high_confidence_brier_factor(rows)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
     def test_strict_recent_outcome_volatility_factor_damps_when_recent_strict_history_is_noisy_and_weak(self):
         rows = []
         for i in range(140):
@@ -1835,6 +1849,40 @@ class RuntimeTuningTests(unittest.TestCase):
 
         tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
         self.assertGreaterEqual(tuning.get("recentSoftStopRate", 0.0), 0.9)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
+
+    def test_runtime_tuning_avoids_healthy_expansion_when_recent_diversity_is_thin(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Runtime metrics look healthy enough for expansion, but sampled symbols repeat heavily.
+        for i in range(12):
+            ts = f"2026-02-16T03:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.0,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # Only one symbol per bucket repeated each run -> low per-run diversity.
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.2, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.2, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.2, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertLessEqual(tuning.get("recentSymbolDiversityRatio", 1.0), 0.6)
         self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
 
     def test_runtime_tuning_trims_batch_when_recent_bucket_coverage_is_imbalanced(self):

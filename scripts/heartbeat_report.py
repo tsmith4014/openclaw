@@ -96,6 +96,8 @@ CALIBRATION_RECENT_BRIER_DRIFT_FREE = 0.02
 CALIBRATION_RECENT_BRIER_DRIFT_MAX = 0.08
 CALIBRATION_RECENT_STRICT_VOLATILITY_BASE = 0.26
 CALIBRATION_RECENT_STRICT_VOLATILITY_MAX = 0.42
+CALIBRATION_HI_CONF_STRICT_BRIER_GOOD = 0.22
+CALIBRATION_HI_CONF_STRICT_BRIER_WEAK = 0.31
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -1472,6 +1474,58 @@ def strict_high_confidence_evidence_factor(rows, recent_window=140, conf_floor=6
     }
 
 
+def strict_high_confidence_brier_factor(rows, recent_window=140, conf_floor=66.0):
+    if not rows:
+        return 1.0, {"status": "insufficient-history"}
+
+    xs = rows[-recent_window:] if len(rows) > recent_window else rows
+    hi_idx = [i for i, r in enumerate(xs[:-1]) if r.get("confidence") is not None and float(r.get("confidence")) >= conf_floor]
+    if len(hi_idx) < 10:
+        return 1.0, {
+            "status": "insufficient-history",
+            "window": len(xs),
+            "highConfidenceRows": len(hi_idx),
+            "confFloor": conf_floor,
+        }
+
+    pairs = []
+    for i in hi_idx:
+        outcome = strict_calibration_outcome_horizon(xs, i)
+        if outcome is None:
+            continue
+        conf = float(xs[i].get("confidence"))
+        pred = confidence_to_prob(conf)
+        pairs.append((pred, float(outcome)))
+
+    if len(pairs) < 8:
+        return 1.0, {
+            "status": "insufficient-support",
+            "window": len(xs),
+            "highConfidenceRows": len(hi_idx),
+            "support": len(pairs),
+            "confFloor": conf_floor,
+        }
+
+    brier = statistics.fmean([(p - o) ** 2 for p, o in pairs])
+    if brier <= CALIBRATION_HI_CONF_STRICT_BRIER_GOOD:
+        factor = 1.0
+    else:
+        scale = (brier - CALIBRATION_HI_CONF_STRICT_BRIER_GOOD) / max(
+            1e-9,
+            (CALIBRATION_HI_CONF_STRICT_BRIER_WEAK - CALIBRATION_HI_CONF_STRICT_BRIER_GOOD),
+        )
+        factor = clamp(1.0 - (0.24 * clamp(scale, 0.0, 1.0)), 0.76, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(xs),
+        "highConfidenceRows": len(hi_idx),
+        "support": len(pairs),
+        "confFloor": conf_floor,
+        "strictBrier": round(brier, 4),
+    }
+
+
 def strict_recent_outcome_drift_factor(rows, recent_window=120):
     if not rows or len(rows) < 70:
         return 1.0, {"status": "insufficient-history"}
@@ -1609,6 +1663,7 @@ def load_confidence_calibration(conn, lookback=260):
 
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
+    hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
 
@@ -1682,6 +1737,15 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Additional high-confidence strict Brier gate from SQLite history: if
+        # high-confidence rows are poorly calibrated to strict outcomes, taper
+        # fit influence even when raw strict-rate support appears adequate.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_brier_factor), 0.76, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         # If strict follow-through weakens in the recent window vs. baseline,
         # reduce fit aggressiveness so SQLite calibration tracks realized quality.
         recent_strict_factor = clamp(
@@ -1725,6 +1789,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["globalStrictEvidenceMeta"] = global_strict_meta
         cal["highConfidenceStrictEvidenceFactor"] = round(hi_conf_strict_factor, 3)
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
+        cal["highConfidenceStrictBrierFactor"] = round(hi_conf_strict_brier_factor, 3)
+        cal["highConfidenceStrictBrierMeta"] = hi_conf_strict_brier_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -2462,12 +2528,23 @@ def load_universe_runtime_tuning(conn, lookback=36):
         and processed_ratio >= 0.74
         and (not isinstance(recent_symbol_concentration, (int, float)) or recent_symbol_concentration <= 0.16)
         and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.78)
+        and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.80)
+        and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.64)
+        and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.62)
     ):
         recommended_batch_size = min(ceiling, max(recommended_batch_size, int(round(avg_attempted + 1.0)) if avg_attempted > 0 else recommended_batch_size + 1))
 
     # After budget increases (e.g. 3.6s+), allow moderate throughput recovery
     # when matched-budget history shows broad and reliable coverage.
-    if current_budget >= 3.6 and broad_coverage_rate >= 0.80 and avg_attempted >= 5.5 and processed_ratio >= 0.55:
+    if (
+        current_budget >= 3.6
+        and broad_coverage_rate >= 0.80
+        and avg_attempted >= 5.5
+        and processed_ratio >= 0.55
+        and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.78)
+        and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.66)
+        and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.62)
+    ):
         recommended_batch_size = max(recommended_batch_size, min(ceiling, 7))
         deepen_cap = max(deepen_cap, 3)
 
