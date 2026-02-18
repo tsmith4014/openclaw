@@ -2395,6 +2395,24 @@ def load_universe_runtime_tuning(conn, lookback=36):
         ):
             expansion_cap = 0
 
+        # Recovery override: when timeout pressure is very low and symbol diversity
+        # is improving, allow a single expansion step for coverage catch-up.
+        if (
+            expansion_cap == 0
+            and isinstance(recent_symbol_diversity_ratio, (int, float))
+            and recent_symbol_diversity_ratio <= 0.76
+            and isinstance(symbol_diversity_trend, (int, float))
+            and symbol_diversity_trend >= 0.04
+            and isinstance(recent_symbol_coverage_rate, (int, float))
+            and recent_symbol_coverage_rate < 0.72
+            and isinstance(recent_timeout_rate, (int, float))
+            and recent_timeout_rate <= 0.06
+            and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.72)
+            and (not isinstance(recent_max_bucket_share_avg, (int, float)) or recent_max_bucket_share_avg <= 0.50)
+        ):
+            expansion_cap = 1
+
         # When budget matching falls back to sparse/recent history, keep expansion
         # conservative so broader coverage improvements do not reintroduce timeouts.
         if budget_match_mode != "strict" and run_count < 14:
@@ -4111,6 +4129,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Keep fit conservative when recent quality drift is negative.
         fit_factor *= clamp(float(cal_recent_brier_drift_factor), 0.78, 1.0)
 
+    cal_recent_strict_brier_penalty_factor = cal.get("recentStrictBrierPenaltyFactor")
+    if isinstance(cal_recent_strict_brier_penalty_factor, (int, float)):
+        # Loader-level strict high-confidence brier gate from SQLite history.
+        # Apply it directly so high-confidence confidence mapping stays quality-first.
+        fit_factor *= clamp(float(cal_recent_strict_brier_penalty_factor), 0.55, 1.0)
+
     cal_strict_recent_outcome_drift_factor = cal.get("strictRecentOutcomeDriftFactor")
     if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)):
         # Loader-level strict drift gate is useful when row history isn't available at apply time.
@@ -4201,6 +4225,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_signal_mix_factor < 0.58
         or strict_evidence_factor < 0.58
         or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
+        or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -4339,6 +4364,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "calGlobalBinCoverageFactor": round(cal_global_bin_cov_factor, 3) if isinstance(cal_global_bin_cov_factor, (int, float)) else None,
         "calRecentBrierDriftFactor": round(cal_recent_brier_drift_factor, 3) if isinstance(cal_recent_brier_drift_factor, (int, float)) else None,
+        "calRecentStrictBrierPenaltyFactor": round(cal_recent_strict_brier_penalty_factor, 3) if isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) else None,
+        "calRecentStrictBrierPenaltyBrier": cal.get("recentStrictBrierPenaltyBrier") if isinstance(cal, dict) else None,
         "calStrictRecentOutcomeDriftFactor": round(cal_strict_recent_outcome_drift_factor, 3) if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)) else None,
         "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),

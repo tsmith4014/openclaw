@@ -741,6 +741,27 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "weak-signal")
         self.assertLessEqual(abs(meta.get("adjustment", 0)), 2)
 
+    def test_recent_strict_brier_penalty_factor_damps_and_surfaces_meta(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.06,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "recentStrictBrierPenaltyFactor": 0.58,
+            "recentStrictBrierPenaltyBrier": 0.33,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertEqual(meta.get("calRecentStrictBrierPenaltyFactor"), 0.58)
+        self.assertEqual(meta.get("calRecentStrictBrierPenaltyBrier"), 0.33)
+        self.assertLessEqual(adjusted, 68)
+
     def test_effective_brier_uses_recent_and_global_mix(self):
         cal = {
             "slope": 0.08,
