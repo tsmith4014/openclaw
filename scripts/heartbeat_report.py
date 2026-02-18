@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import math
+import re
 import os
 import statistics
 import sqlite3
@@ -10,11 +11,13 @@ import shutil
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 
 STOOQ_QUOTE = "https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
 STOOQ_DAILY = "https://stooq.com/q/d/l/?s={sym}&i=d"
 _FETCH_CACHE = {}
+_LAST_HTTP_TS = {}
 
 SYMS = {
     "SLV": "slv.us",
@@ -43,6 +46,16 @@ DB_PATH = "data/market_heartbeat.sqlite"
 BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
 LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
 ALERT_OUTCOME_LOG_PATH = "data/alert_outcome_log.csv"
+
+# Endpoint pressure controls (favor reliability over speed)
+HTTP_MIN_INTERVAL_SEC = max(0.05, float(os.getenv("HB_HTTP_MIN_INTERVAL_SEC", "0.12")))
+YAHOO_MIN_INTERVAL_SEC = max(0.3, float(os.getenv("HB_YAHOO_MIN_INTERVAL_SEC", "1.2")))
+HTTP_RETRY_MAX = max(1, int(os.getenv("HB_HTTP_RETRY_MAX", "4")))
+HTTP_BACKOFF_BASE_SEC = max(0.2, float(os.getenv("HB_HTTP_BACKOFF_BASE_SEC", "1.0")))
+YAHOO_OPTIONS_MAX_EXPIRIES = max(1, int(os.getenv("HB_YAHOO_MAX_EXPIRIES", "2")))
+YAHOO_OPTIONS_CACHE_PATH = "data/yahoo_options_cache.json"
+YAHOO_OPTIONS_CACHE_TTL_SEC = max(60, int(os.getenv("HB_YAHOO_CACHE_TTL_SEC", "900")))
+YAHOO_OPTIONS_CACHE_STALE_MAX_SEC = max(YAHOO_OPTIONS_CACHE_TTL_SEC, int(os.getenv("HB_YAHOO_CACHE_STALE_MAX_SEC", "21600")))
 
 # Wider rotating coverage with strict timing controls
 UNIVERSE_SCAN_BATCH_SIZE = 12
@@ -250,10 +263,84 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     return True
 
 
+def _throttle_http(provider="generic"):
+    now = time.monotonic()
+    last = _LAST_HTTP_TS.get(provider)
+    min_interval = YAHOO_MIN_INTERVAL_SEC if provider == "yahoo" else HTTP_MIN_INTERVAL_SEC
+    if last is not None:
+        wait = min_interval - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+    _LAST_HTTP_TS[provider] = time.monotonic()
+
+
+def _json_get_with_backoff(url, timeout=20, provider="generic", headers=None):
+    last_err = None
+    for attempt in range(1, HTTP_RETRY_MAX + 1):
+        try:
+            _throttle_http(provider)
+            req = urllib.request.Request(url, headers=headers or {})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # Backoff aggressively on rate limits and temporary upstream issues.
+            if e.code in (429, 500, 502, 503, 504) and attempt < HTTP_RETRY_MAX:
+                time.sleep(HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                continue
+            break
+        except Exception as e:
+            last_err = e
+            if attempt < HTTP_RETRY_MAX:
+                time.sleep(HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                continue
+            break
+    raise last_err if last_err else RuntimeError("unknown HTTP failure")
+
+
+def _load_yahoo_options_cache(symbol="SLV"):
+    try:
+        if not os.path.exists(YAHOO_OPTIONS_CACHE_PATH):
+            return None
+        with open(YAHOO_OPTIONS_CACHE_PATH, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+        if not isinstance(blob, dict):
+            return None
+        row = blob.get(symbol)
+        if not isinstance(row, dict):
+            return None
+        ts = float(row.get("ts", 0))
+        age = time.time() - ts
+        if age < 0:
+            return None
+        return {"ageSec": age, "data": row.get("data")}
+    except Exception:
+        return None
+
+
+def _save_yahoo_options_cache(symbol, payload):
+    if not isinstance(payload, dict):
+        return
+    try:
+        os.makedirs(os.path.dirname(YAHOO_OPTIONS_CACHE_PATH), exist_ok=True)
+        blob = {}
+        if os.path.exists(YAHOO_OPTIONS_CACHE_PATH):
+            with open(YAHOO_OPTIONS_CACHE_PATH, "r", encoding="utf-8") as f:
+                maybe = json.load(f)
+                if isinstance(maybe, dict):
+                    blob = maybe
+        blob[symbol] = {"ts": time.time(), "data": payload}
+        with open(YAHOO_OPTIONS_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(blob, f)
+    except Exception:
+        return
+
+
 def fetch_csv(url, timeout=3.0, allow_stale=True):
     if url in _FETCH_CACHE:
         return _FETCH_CACHE[url]
     try:
+        _throttle_http("stooq")
         with urllib.request.urlopen(url, timeout=timeout) as r:
             txt = r.read().decode("utf-8", errors="ignore")
         _FETCH_CACHE[url] = txt
@@ -598,19 +685,198 @@ def _yahoo_chain_totals(calls, puts):
     }
 
 
+def _to_float(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = v.replace(",", "").replace("$", "").strip()
+        if s in ("", "--", "N/A", "None"):
+            return None
+        try:
+            return float(s)
+        except Exception:
+            return None
+    return None
+
+
+def _to_int(v):
+    fv = _to_float(v)
+    if fv is None:
+        return 0
+    return int(fv)
+
+
+def fetch_nasdaq_options_summary(symbol="SLV"):
+    try:
+        url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}/option-chain?assetclass=etf"
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.nasdaq.com",
+            "Referer": "https://www.nasdaq.com/",
+        }
+        data = _json_get_with_backoff(url, timeout=25, provider="nasdaq", headers=headers)
+        rows = (((data or {}).get("data") or {}).get("table") or {}).get("rows") or []
+        if not rows:
+            return None
+
+        call_vol = put_vol = call_oi = put_oi = 0
+        expiry_map = {}
+        for row in rows:
+            strike = _to_float(row.get("strike"))
+            if strike is None:
+                continue
+            exp = row.get("expirygroup") or row.get("expiryDate") or "unknown"
+            c_v = _to_int(row.get("c_Volume"))
+            p_v = _to_int(row.get("p_Volume"))
+            c_oi = _to_int(row.get("c_Openinterest"))
+            p_oi = _to_int(row.get("p_Openinterest"))
+            call_vol += c_v
+            put_vol += p_v
+            call_oi += c_oi
+            put_oi += p_oi
+            exp_row = expiry_map.setdefault(exp, {"callVol": 0, "putVol": 0, "callOI": 0, "putOI": 0})
+            exp_row["callVol"] += c_v
+            exp_row["putVol"] += p_v
+            exp_row["callOI"] += c_oi
+            exp_row["putOI"] += p_oi
+
+        total_oi = call_oi + put_oi
+        exp_rows = []
+        for i, (exp, vals) in enumerate(expiry_map.items()):
+            exp_rows.append({"expiry": i, "expiryLabel": exp, "atmIV": None, **vals})
+
+        return {
+            "source": "nasdaq-chain",
+            "symbol": symbol,
+            "spot": None,
+            "expiriesRequested": len(exp_rows),
+            "expiriesAnalyzed": len(exp_rows),
+            "chainCompleteness": 1.0 if exp_rows else 0.0,
+            "callVol": int(call_vol),
+            "putVol": int(put_vol),
+            "callOI": int(call_oi),
+            "putOI": int(put_oi),
+            "putCallVol": (put_vol / call_vol) if call_vol else None,
+            "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "totalVol": int(call_vol + put_vol),
+            "totalOI": int(total_oi),
+            "atmIvTermSlope": None,
+            "expiryRows": exp_rows,
+            "cache": {"used": False, "stale": False, "ageSec": 0},
+        }
+    except Exception:
+        return None
+
+
+def fetch_cboe_options_summary(symbol="SLV"):
+    try:
+        url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(symbol)}.json"
+        data = _json_get_with_backoff(url, timeout=30, provider="cboe")
+        options = (((data or {}).get("data") or {}).get("options")) or []
+        if not options:
+            return None
+
+        call_vol = put_vol = call_oi = put_oi = 0
+        exp_iv = {}
+        exp_rows = {}
+        spot_hint = None
+
+        for row in options:
+            code = str(row.get("option") or "")
+            m = re.match(r'^[A-Z]+(\d{6})([CP])\d+$', code)
+            if not m:
+                continue
+            exp = m.group(1)
+            cp = m.group(2)
+            vol = _to_int(row.get("volume"))
+            oi = _to_int(row.get("open_interest"))
+            iv = _to_float(row.get("iv"))
+
+            if cp == "C":
+                call_vol += vol
+                call_oi += oi
+            else:
+                put_vol += vol
+                put_oi += oi
+
+            er = exp_rows.setdefault(exp, {"callVol": 0, "putVol": 0, "callOI": 0, "putOI": 0})
+            if cp == "C":
+                er["callVol"] += vol
+                er["callOI"] += oi
+            else:
+                er["putVol"] += vol
+                er["putOI"] += oi
+
+            if isinstance(iv, (int, float)) and iv > 0:
+                exp_iv.setdefault(exp, []).append(float(iv))
+
+            if spot_hint is None:
+                ltp = _to_float(row.get("last_trade_price"))
+                if isinstance(ltp, (int, float)) and ltp > 0:
+                    spot_hint = ltp
+
+        total_oi = call_oi + put_oi
+        expiry_keys = sorted(exp_rows.keys())
+        out_rows = []
+        for exp in expiry_keys:
+            ivs = exp_iv.get(exp, [])
+            out_rows.append({
+                "expiry": exp,
+                "atmIV": float(statistics.fmean(ivs)) if ivs else None,
+                **exp_rows[exp],
+            })
+
+        iv_term_slope = None
+        iv_only = [r for r in out_rows if isinstance(r.get("atmIV"), (int, float))]
+        if len(iv_only) >= 2:
+            iv_term_slope = float(iv_only[1]["atmIV"] - iv_only[0]["atmIV"])
+
+        return {
+            "source": "cboe-delayed",
+            "symbol": symbol,
+            "spot": spot_hint,
+            "expiriesRequested": len(out_rows),
+            "expiriesAnalyzed": len(out_rows),
+            "chainCompleteness": 1.0 if out_rows else 0.0,
+            "callVol": int(call_vol),
+            "putVol": int(put_vol),
+            "callOI": int(call_oi),
+            "putOI": int(put_oi),
+            "putCallVol": (put_vol / call_vol) if call_vol else None,
+            "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "totalVol": int(call_vol + put_vol),
+            "totalOI": int(total_oi),
+            "atmIvTermSlope": iv_term_slope,
+            "expiryRows": out_rows,
+            "cache": {"used": False, "stale": False, "ageSec": 0},
+        }
+    except Exception:
+        return None
+
+
 def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
+    cached = _load_yahoo_options_cache(symbol)
+    if cached and cached.get("ageSec", 10**9) <= YAHOO_OPTIONS_CACHE_TTL_SEC:
+        payload = cached.get("data") or {}
+        if isinstance(payload, dict):
+            payload = dict(payload)
+            payload["source"] = payload.get("source", "yahoo-chain")
+            payload["cache"] = {"used": True, "stale": False, "ageSec": int(cached.get("ageSec", 0))}
+            return payload
+
     try:
         base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
-        with urllib.request.urlopen(base_url, timeout=20) as r:
-            data = json.load(r)
+        data = _json_get_with_backoff(base_url, timeout=20, provider="yahoo")
 
         result = ((data or {}).get("optionChain", {}).get("result") or [None])[0]
         if not result:
-            return None
+            raise RuntimeError("empty options result")
 
         quote = result.get("quote") or {}
         spot = quote.get("regularMarketPrice")
-        expiries = list((result.get("expirationDates") or [])[:max(1, int(max_expiries))])
+        effective_max_expiries = max(1, min(int(max_expiries), YAHOO_OPTIONS_MAX_EXPIRIES))
+        expiries = list((result.get("expirationDates") or [])[:effective_max_expiries])
 
         expiry_rows = []
         attempted = 0
@@ -618,8 +884,7 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             attempted += 1
             try:
                 url = f"{base_url}?{urllib.parse.urlencode({'date': int(expiry)})}"
-                with urllib.request.urlopen(url, timeout=20) as r:
-                    e_data = json.load(r)
+                e_data = _json_get_with_backoff(url, timeout=20, provider="yahoo")
                 e_result = ((e_data or {}).get("optionChain", {}).get("result") or [None])[0]
                 if not e_result:
                     continue
@@ -656,7 +921,7 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
                     })
 
         if not expiry_rows:
-            return None
+            raise RuntimeError("no usable options rows")
 
         call_vol = sum(r.get("callVol") or 0 for r in expiry_rows)
         put_vol = sum(r.get("putVol") or 0 for r in expiry_rows)
@@ -672,7 +937,7 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
 
         completeness = (len(expiry_rows) / attempted) if attempted else (1.0 if expiry_rows else 0.0)
 
-        return {
+        out = {
             "source": "yahoo-chain",
             "symbol": symbol,
             "spot": spot,
@@ -689,8 +954,19 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             "totalOI": int(total_oi),
             "atmIvTermSlope": iv_term_slope,
             "expiryRows": expiry_rows,
+            "cache": {"used": False, "stale": False, "ageSec": 0},
         }
+        _save_yahoo_options_cache(symbol, out)
+        return out
     except Exception:
+        # Graceful fallback: stale cache beats hard OFF when endpoint is temporarily rate-limited.
+        if cached and cached.get("ageSec", 10**9) <= YAHOO_OPTIONS_CACHE_STALE_MAX_SEC:
+            payload = cached.get("data") or {}
+            if isinstance(payload, dict):
+                payload = dict(payload)
+                payload["source"] = payload.get("source", "yahoo-chain")
+                payload["cache"] = {"used": True, "stale": True, "ageSec": int(cached.get("ageSec", 0))}
+                return payload
         return None
 
 
@@ -753,6 +1029,69 @@ def store_options_flow_snapshot(symbol, source, summary):
         return True
     except Exception:
         return False
+
+
+def load_options_source_health(lookback_runs=24):
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute("SELECT payload_json FROM heartbeat_runs ORDER BY id DESC LIMIT ?", (int(max(1, lookback_runs)),))
+        rows = cur.fetchall()
+        conn.close()
+    except Exception:
+        return {"status": "unavailable", "lookbackRuns": int(max(1, lookback_runs))}
+
+    if not rows:
+        return {"status": "no-history", "lookbackRuns": int(max(1, lookback_runs))}
+
+    sources = {}
+    state_counts = {"OFF": 0, "DEGRADED": 0, "ON_FREE": 0}
+    on_free = 0
+    off = 0
+
+    for (payload_json,) in rows:
+        try:
+            payload = json.loads(payload_json)
+        except Exception:
+            continue
+        mode = payload.get("optionsMode") or "unknown"
+        st = payload.get("optionsState") or "OFF"
+        state_counts[st] = state_counts.get(st, 0) + 1
+        if st == "ON_FREE":
+            on_free += 1
+        if st == "OFF":
+            off += 1
+        src = str((payload.get("optionsSummary") or {}).get("source") or mode)
+        bucket = sources.setdefault(src, {"runs": 0, "onFree": 0, "degraded": 0, "off": 0})
+        bucket["runs"] += 1
+        if st == "ON_FREE":
+            bucket["onFree"] += 1
+        elif st == "DEGRADED":
+            bucket["degraded"] += 1
+        else:
+            bucket["off"] += 1
+
+    total = sum(v["runs"] for v in sources.values()) or 1
+    source_rows = []
+    for src, vals in sources.items():
+        source_rows.append({
+            "source": src,
+            "runs": vals["runs"],
+            "share": round(vals["runs"] / total, 3),
+            "onFreeRate": round(vals["onFree"] / max(1, vals["runs"]), 3),
+            "degradedRate": round(vals["degraded"] / max(1, vals["runs"]), 3),
+            "offRate": round(vals["off"] / max(1, vals["runs"]), 3),
+        })
+    source_rows.sort(key=lambda x: x["runs"], reverse=True)
+
+    return {
+        "status": "ok",
+        "lookbackRuns": len(rows),
+        "stateCounts": state_counts,
+        "onFreeRate": round(on_free / max(1, len(rows)), 3),
+        "offRate": round(off / max(1, len(rows)), 3),
+        "bySource": source_rows,
+    }
 
 
 def build_rotating_batch(state):
@@ -2212,6 +2551,22 @@ def load_confidence_calibration(conn, lookback=260):
     )
     recent_hi_window_strict_share_factor = clamp((recent_hi_window_strict_share - 0.18) / 0.52, 0.55, 1.0)
 
+    # Horizon-aware strict evidence gate from newest SQLite history. This focuses on
+    # realized follow-through quality for the exact horizon used by calibration,
+    # reducing false precision when recent strict support is sparse.
+    strict_horizon_recent = recent_rows[-80:] if len(recent_rows) > 80 else recent_rows
+    strict_horizon_vals = []
+    for i in range(len(strict_horizon_recent) - 1):
+        out = strict_calibration_outcome_horizon(strict_horizon_recent, i)
+        if out is not None:
+            strict_horizon_vals.append(float(out))
+    strict_horizon_support = len(strict_horizon_vals)
+    strict_horizon_rate = statistics.fmean(strict_horizon_vals) if strict_horizon_vals else None
+    strict_horizon_support_factor = clamp(strict_horizon_support / 18.0, 0.58, 1.0)
+    strict_horizon_rate_factor = 1.0
+    if isinstance(strict_horizon_rate, (int, float)):
+        strict_horizon_rate_factor = clamp((float(strict_horizon_rate) - 0.14) / 0.44, 0.60, 1.0)
+
     global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     strict_share_drift = recent_strict_share - global_strict_share
@@ -2398,6 +2753,18 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Horizon-aware strict support/quality gate from newest SQLite rows.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(strict_horizon_support_factor), 0.58, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(strict_horizon_rate_factor), 0.60, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2445,6 +2812,10 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentWindowHighConfidenceStrictShare"] = round(recent_hi_window_strict_share, 3)
         cal["recentWindowHighConfidenceSupportFactor"] = round(recent_hi_window_support_factor, 3)
         cal["recentWindowHighConfidenceStrictShareFactor"] = round(recent_hi_window_strict_share_factor, 3)
+        cal["strictHorizonRecentSupport"] = int(strict_horizon_support)
+        cal["strictHorizonRecentRate"] = round(strict_horizon_rate, 3) if isinstance(strict_horizon_rate, (int, float)) else None
+        cal["strictHorizonRecentSupportFactor"] = round(strict_horizon_support_factor, 3)
+        cal["strictHorizonRecentRateFactor"] = round(strict_horizon_rate_factor, 3)
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -3090,6 +3461,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
             and recent_timeout_rate <= 0.06
             and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
             and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.72)
+            and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.62)
+            and (not isinstance(processed_ratio_trend, (int, float)) or processed_ratio_trend >= -0.06)
             and (not isinstance(recent_max_bucket_share_avg, (int, float)) or recent_max_bucket_share_avg <= 0.50)
         ):
             expansion_cap = 1
@@ -3271,6 +3644,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.80)
         and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.64)
         and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.62)
+        and (not isinstance(processed_ratio_trend, (int, float)) or processed_ratio_trend >= -0.06)
     ):
         recommended_batch_size = min(ceiling, max(recommended_batch_size, int(round(avg_attempted + 1.0)) if avg_attempted > 0 else recommended_batch_size + 1))
 
@@ -5367,13 +5741,22 @@ def main():
     options_summary = None
     options_free_score = 0
     prev_opt = latest_options_flow_snapshot("SLV")
-    opt = fetch_yahoo_options_summary("SLV")
+    options_sources_attempted = ["cboe-delayed", "nasdaq-chain", "yahoo-chain"]
+    opt = fetch_cboe_options_summary("SLV")
+    if not opt:
+        opt = fetch_nasdaq_options_summary("SLV")
+    if not opt:
+        opt = fetch_yahoo_options_summary("SLV", max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
+
     if opt:
-        options_mode = "yahoo-chain"
+        options_mode = str(opt.get("source") or "free-chain")
         pcv = opt.get("putCallVol")
         tot_vol = opt.get("totalVol") or 0
         total_oi = opt.get("totalOI") or ((opt.get("callOI") or 0) + (opt.get("putOI") or 0))
         completeness = float(opt.get("chainCompleteness") or 0.0)
+        cache_meta = opt.get("cache") or {}
+        cache_used = bool(cache_meta.get("used"))
+        cache_stale = bool(cache_meta.get("stale"))
 
         put_vol_chg = None
         call_vol_chg = None
@@ -5387,7 +5770,9 @@ def main():
             if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
                 put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
 
-        if completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
+        if cache_stale:
+            options_state = "DEGRADED"
+        elif completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
             options_state = "ON_FREE"
         elif completeness > 0.0:
             options_state = "DEGRADED"
@@ -5404,8 +5789,9 @@ def main():
         options_free_score = int(clamp(score, 0, 100))
 
         options_summary = {
-            "source": "yahoo-chain",
+            "source": options_mode,
             "state": options_state,
+            "sourcesAttempted": options_sources_attempted,
             "freeScore": options_free_score,
             "callVol": opt.get("callVol"),
             "putVol": opt.get("putVol"),
@@ -5419,6 +5805,8 @@ def main():
             "expiriesAnalyzed": opt.get("expiriesAnalyzed"),
             "totalVol": tot_vol,
             "totalOI": total_oi,
+            "cache": cache_meta,
+            "note": "Using cached free options snapshot" if cache_used else None,
             "deltaVsPrev": {
                 "callVol": call_vol_chg,
                 "putVol": put_vol_chg,
@@ -5443,7 +5831,7 @@ def main():
                 triggers.append(f"SLV unusual options activity: OI shock +{int(oi_shift_abs)} contracts vs prior scan")
 
         drivers.append(f"SLV options[{options_state}] C/P vol {opt.get('callVol',0)}/{opt.get('putVol',0)} | freeScore {options_free_score}")
-        store_options_flow_snapshot("SLV", f"yahoo-chain:{options_state.lower()}", opt)
+        store_options_flow_snapshot("SLV", f"{options_mode}:{options_state.lower()}", opt)
 
     elif slv and len(slv_hist) >= 6 and slv["volume"]:
         recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
@@ -5455,6 +5843,7 @@ def main():
     if options_summary is None:
         options_summary = {
             "source": "fallback-proxy",
+            "sourcesAttempted": options_sources_attempted,
             "state": "OFF",
             "freeScore": 0,
             "note": "No live options chain available on this run",
@@ -5552,6 +5941,7 @@ def main():
     save_state(state)
 
     options_status_line = f"Options: {options_state} (mode={options_mode}, score={options_free_score})"
+    options_source_health = load_options_source_health(lookback_runs=36)
 
     out = {
         "asOf": datetime.now(timezone.utc).isoformat(),
@@ -5568,6 +5958,7 @@ def main():
         "optionsState": options_state,
         "optionsFreeScore": options_free_score,
         "optionsSummary": options_summary,
+        "optionsSourceHealth": options_source_health,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
         "universeSampled": sampled,
@@ -5587,6 +5978,10 @@ def main():
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }
+    if options_source_health.get("status") == "ok":
+        out["notes"].append(
+            f"Options source health ({options_source_health.get('lookbackRuns')} runs): ON_FREE rate {int(round(100 * options_source_health.get('onFreeRate', 0.0)))}%"
+        )
     if should_alert:
         out["notes"].append("Scorecard follow-up: backfill directional_hit_1s after next session and directional_hit_3s after 3 sessions in data/alert_outcome_log.csv")
     try:
