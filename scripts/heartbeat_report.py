@@ -2668,7 +2668,17 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         factor *= (1.0 - (0.11 * scale))
     if isinstance(avg_recent_symbol_cov, (int, float)) and avg_recent_symbol_cov < 0.72:
         scale = clamp((0.72 - float(avg_recent_symbol_cov)) / 0.22, 0.0, 1.0)
-        factor *= (1.0 - (0.10 * scale))
+        cov_penalty = 0.10 * scale
+        # Recovery carve-out: low recent symbol-coverage can appear during healthy
+        # rotation resets. If diversity is strong and timeout pressure is low,
+        # soften this penalty so confidence calibration is not over-damped.
+        if (
+            isinstance(avg_recent_symbol_div, (int, float)) and avg_recent_symbol_div >= 0.90
+            and isinstance(avg_recent_timeout, (int, float)) and avg_recent_timeout <= 0.10
+            and isinstance(avg_exp_conf, (int, float)) and avg_exp_conf >= 0.70
+        ):
+            cov_penalty *= 0.55
+        factor *= (1.0 - cov_penalty)
     if isinstance(avg_recent_symbol_div, (int, float)) and avg_recent_symbol_div < 0.78:
         scale = clamp((0.78 - float(avg_recent_symbol_div)) / 0.18, 0.0, 1.0)
         factor *= (1.0 - (0.08 * scale))
@@ -3995,10 +4005,22 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
     # before timeout rates spike so breadth can recover without hard budget failures.
     symbol_rotation_soft_stress = False
+    symbol_rotation_recovery_override = False
     if isinstance(recent_symbol_coverage_rate, (int, float)):
         severe_low_coverage = recent_symbol_coverage_rate <= 0.62
         deteriorating_coverage = isinstance(symbol_coverage_trend, (int, float)) and symbol_coverage_trend <= -0.08
-        if severe_low_coverage or deteriorating_coverage:
+        # If the latest slice already recovered diversity/breadth with low timeout
+        # pressure, avoid forcing stress mode from lagging global-vs-recent coverage drift.
+        symbol_rotation_recovery_override = (
+            isinstance(recent_symbol_diversity_ratio, (int, float))
+            and recent_symbol_diversity_ratio >= 0.92
+            and isinstance(recent_effective_breadth, (int, float))
+            and recent_effective_breadth >= 0.88
+            and isinstance(recent_timeout_rate, (int, float))
+            and recent_timeout_rate <= 0.10
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.78)
+        )
+        if (severe_low_coverage or deteriorating_coverage) and not symbol_rotation_recovery_override:
             symbol_rotation_soft_stress = True
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
             soft_budget_util = min(soft_budget_util, 0.81)
@@ -4384,6 +4406,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "recentSymbolCoverageRate": round(recent_symbol_coverage_rate, 3) if isinstance(recent_symbol_coverage_rate, (int, float)) else None,
         "symbolCoverageTrend": round(symbol_coverage_trend, 3) if isinstance(symbol_coverage_trend, (int, float)) else None,
         "symbolRotationSoftStress": symbol_rotation_soft_stress,
+        "symbolRotationRecoveryOverride": symbol_rotation_recovery_override,
         "avgSymbolDiversityRatio": round(avg_symbol_diversity_ratio, 3) if isinstance(avg_symbol_diversity_ratio, (int, float)) else None,
         "recentSymbolDiversityRatio": round(recent_symbol_diversity_ratio, 3) if isinstance(recent_symbol_diversity_ratio, (int, float)) else None,
         "symbolDiversityTrend": round(symbol_diversity_trend, 3) if isinstance(symbol_diversity_trend, (int, float)) else None,

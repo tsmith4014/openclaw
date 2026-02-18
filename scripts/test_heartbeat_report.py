@@ -1013,6 +1013,27 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(factor, 0.9)
         self.assertEqual(meta.get("status"), "ok")
 
+    def test_recent_runtime_tuning_quality_factor_softens_low_coverage_penalty_when_rotation_is_healthy(self):
+        rows = []
+        for _ in range(90):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.74,
+                    "recentTimeoutRate": 0.08,
+                    "recentSymbolCoverageRate": 0.67,
+                    "recentSymbolDiversityRatio": 0.95,
+                    "recentSymbolConcentration": 0.12,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertGreater(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+
     def test_apply_calibration_surfaces_recent_runtime_tuning_factor(self):
         cal = {
             "slope": 0.09,
@@ -2903,6 +2924,68 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertIn("symbolCoverageRate", tuning)
         self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.82)
         self.assertEqual(tuning.get("minAttemptsPerBucket"), hr.UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED)
+
+    def test_runtime_tuning_allows_recovery_override_when_recent_rotation_quality_is_strong(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Older window uses broad symbol set so global symbol coverage is high.
+        all_tickers = list(hr.UNIVERSE_BUCKETS["SPX"].keys()) + list(hr.UNIVERSE_BUCKETS["NDX"].keys()) + list(hr.UNIVERSE_BUCKETS["R3K"].keys())
+        for i in range(18):
+            ts = f"2026-02-16T09:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for t in all_tickers:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.5, 0, "sample:SPX"),
+                )
+
+        # Recent window rotates cleanly with low timeout pressure but over a smaller set,
+        # which can make coverage trend look negative even while runtime quality is healthy.
+        recent_tickers = [
+            "JPM", "XOM", "UNH", "JNJ", "AAPL", "MSFT", "NVDA", "AMZN", "URI", "FANG", "TT", "AXON"
+        ]
+        for i in range(10):
+            ts = f"2026-02-16T14:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for t in recent_tickers:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, t, 0.4, 0, "sample:SPX"),
+                )
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=40)
+        conn.close()
+
+        self.assertTrue(tuning.get("symbolRotationRecoveryOverride"))
+        self.assertFalse(tuning.get("symbolRotationSoftStress"))
 
     def test_runtime_tuning_reports_symbol_diversity_and_tightens_share_when_recent_repeats(self):
         conn = hr.sqlite3.connect(":memory:")
