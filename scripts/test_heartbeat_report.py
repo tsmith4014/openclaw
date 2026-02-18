@@ -1148,6 +1148,29 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta.get("brierTrendFactor", 1.0), 0.8)
         self.assertLessEqual(adjusted, 68)
 
+    def test_recent_brier_stability_factor_damps_when_local_brier_is_choppy(self):
+        rows = []
+        # Older/medium confidence rows provide baseline support.
+        for i in range(160):
+            rows.append({
+                "confidence": 58,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        # Local high-confidence band alternates between strong and weak chunks.
+        for i in range(120):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i < 60 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        f, meta = hr.confidence_recent_brier_stability_factor(rows, raw_conf=67)
+        self.assertLess(f, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
     def test_recent_quality_factor_damps_when_local_window_degrades(self):
         cal = {
             "slope": 0.09,
@@ -3760,6 +3783,58 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         conn.close()
 
         self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
+
+    def test_runtime_tuning_recovery_biases_bucket_with_zero_recent_coverage_when_reliable(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Healthy runtime and low timeout pressure; R3K receives no recent sampled symbols.
+        for i in range(18):
+            ts = f"2026-02-17T05:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.2,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"SPX{i%6}", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"NDX{i%5}", 0.1, 0, "sample:NDX"))
+            # Intentionally omit recent R3K signals to simulate zero recent coverage.
+
+        # Add older R3K sample history so global coverage is non-zero.
+        for i in range(6):
+            ts = f"2026-02-10T05:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.0,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"R3K{i}", 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        conn.close()
+
+        self.assertGreaterEqual(tuning.get("coverageBias", {}).get("R3K", 0), 1)
 
 
 if __name__ == "__main__":

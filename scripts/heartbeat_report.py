@@ -2683,6 +2683,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
             b_recent_cov = recent_bucket_symbol_coverage.get(b, 0.0)
             if hit_rate >= 0.22:
                 if (
+                    b_recent_cov <= 0
+                    and b_cov > 0
+                    and b_cov < 0.40
+                    and hit_rate >= 0.28
+                    and timeout_rate <= 0.12
+                    and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.14)
+                    and (not isinstance(recent_starvation_rate, (int, float)) or recent_starvation_rate <= 0.22)
+                ):
+                    # Recovery nudge for buckets that dropped out of the recent slice.
+                    # Keep it mild (+1) so rotation broadens without timeout regressions.
+                    coverage_bias[b] = max(coverage_bias[b], 1)
+                elif (
                     b_recent_cov > 0
                     and b_recent_cov < 0.22
                     and hit_rate >= 0.28
@@ -3304,6 +3316,58 @@ def confidence_brier_trend_factor(rows, split_window=60):
         "recentBrier": round(recent_brier, 4),
         "delta": round(delta, 4),
         "split": split,
+    }
+
+
+def confidence_recent_brier_stability_factor(rows, raw_conf, window=140, chunk=20, band=7.0):
+    # SQLite confidence calibration should be damped when local recent reliability
+    # is unstable across adjacent slices (prevents overreacting in regime churn).
+    vals = [r for r in rows if r.get("confidence") is not None]
+    if len(vals) < max(70, chunk * 2):
+        return 0.9, {"status": "insufficient-history"}
+
+    recent = vals[-window:] if len(vals) > window else vals
+    pairs = []
+    for i in range(len(recent) - 1):
+        conf = recent[i].get("confidence")
+        if conf is None:
+            continue
+        if abs(float(conf) - float(raw_conf)) > band:
+            continue
+        out = calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+        p = confidence_to_prob(float(conf))
+        pairs.append((p, float(out)))
+
+    if len(pairs) < max(24, chunk + 6):
+        return 0.9, {"status": "insufficient-support", "pairs": len(pairs)}
+
+    # Build fixed-size chunks in chronological order.
+    briers = []
+    for i in range(0, len(pairs), chunk):
+        block = pairs[i:i + chunk]
+        if len(block) < max(8, chunk // 2):
+            continue
+        b = statistics.fmean((p - y) ** 2 for p, y in block)
+        briers.append(b)
+
+    if len(briers) < 2:
+        return 0.9, {"status": "insufficient-chunks", "chunks": len(briers)}
+
+    mean_brier = statistics.fmean(briers)
+    stdev_brier = statistics.pstdev(briers)
+    cv = stdev_brier / max(1e-9, mean_brier)
+
+    # Moderate instability is acceptable; large chunk-to-chunk swings should damp fit.
+    factor = clamp(1.0 - ((cv - 0.18) / 0.65), 0.58, 1.0)
+    return factor, {
+        "status": "ok",
+        "chunks": len(briers),
+        "chunkSize": chunk,
+        "meanBrier": round(mean_brier, 4),
+        "brierCV": round(cv, 4),
+        "band": band,
     }
 
 
@@ -3990,6 +4054,9 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
     brier_trend_factor, brier_trend_meta = confidence_brier_trend_factor(rows or [])
     fit_factor *= brier_trend_factor
 
+    recent_brier_stability_factor, recent_brier_stability_meta = confidence_recent_brier_stability_factor(rows or [], raw_conf)
+    fit_factor *= recent_brier_stability_factor
+
     tail_reliability_factor, tail_reliability_meta = confidence_tail_reliability_factor(rows or [])
     fit_factor *= tail_reliability_factor
 
@@ -4128,6 +4195,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or recent_support_factor < 0.58
         or strict_local_support_factor < 0.56
         or brier_trend_factor < 0.62
+        or recent_brier_stability_factor < 0.60
         or tail_reliability_factor < 0.52
         or outcome_balance_factor < 0.58
         or strict_signal_mix_factor < 0.58
@@ -4251,6 +4319,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "strictLocalSupportMeta": strict_local_support_meta,
         "brierTrendFactor": round(brier_trend_factor, 3),
         "brierTrendMeta": brier_trend_meta,
+        "recentBrierStabilityFactor": round(recent_brier_stability_factor, 3),
+        "recentBrierStabilityMeta": recent_brier_stability_meta,
         "tailReliabilityFactor": round(tail_reliability_factor, 3),
         "tailReliabilityMeta": tail_reliability_meta,
         "outcomeBalanceFactor": round(outcome_balance_factor, 3),
