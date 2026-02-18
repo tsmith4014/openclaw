@@ -92,6 +92,7 @@ UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
 UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
 UNIVERSE_STARVATION_RESCUE_THRESHOLD = 0.88
 UNIVERSE_STARVATION_RESCUE_MIN_ALLOC = 2
+UNIVERSE_STARVATION_RESCUE_RELIABILITY_MIN = 0.20
 
 CALIBRATION_ALERT_ONLY_EVIDENCE = 0.25
 STRICT_RECENT_BLEND_MIN_FACTOR = 0.40
@@ -1272,7 +1273,7 @@ def build_rotating_batch(state):
         rescue_candidates = [
             b for b in bucket_names
             if clamp(float(starvation.get(b, 0.0) or 0.0), 0.0, 1.0) >= UNIVERSE_STARVATION_RESCUE_THRESHOLD
-            and effective_reliability(b) >= 0.22
+            and effective_reliability(b) >= UNIVERSE_STARVATION_RESCUE_RELIABILITY_MIN
             and alloc.get(b, 0) < UNIVERSE_STARVATION_RESCUE_MIN_ALLOC
         ]
         for rescue_bucket in rescue_candidates:
@@ -2578,6 +2579,83 @@ def recent_universe_health_factor(rows, recent_window=90):
     }
 
 
+def recent_runtime_tuning_quality_factor(rows, recent_window=70):
+    xs = rows[-recent_window:] if len(rows) > recent_window else rows
+    if not xs:
+        return 1.0, {"status": "no-data", "window": 0}
+
+    support = 0
+    exp_conf = []
+    timeout_vals = []
+    symbol_cov_vals = []
+    diversity_vals = []
+    concentration_vals = []
+
+    for row in xs:
+        tuning = row.get("universeRuntimeTuning") if isinstance(row, dict) else None
+        if not isinstance(tuning, dict) or not tuning:
+            continue
+        support += 1
+
+        ec = tuning.get("expansionConfidence")
+        if isinstance(ec, (int, float)):
+            exp_conf.append(float(ec))
+
+        rt = tuning.get("recentTimeoutRate")
+        if isinstance(rt, (int, float)):
+            timeout_vals.append(float(rt))
+
+        rsc = tuning.get("recentSymbolCoverageRate")
+        if isinstance(rsc, (int, float)):
+            symbol_cov_vals.append(float(rsc))
+
+        rsd = tuning.get("recentSymbolDiversityRatio")
+        if isinstance(rsd, (int, float)):
+            diversity_vals.append(float(rsd))
+
+        rcon = tuning.get("recentSymbolConcentration")
+        if isinstance(rcon, (int, float)):
+            concentration_vals.append(float(rcon))
+
+    if support < 10:
+        return 1.0, {"status": "insufficient-support", "window": len(xs), "support": support}
+
+    avg_exp_conf = statistics.fmean(exp_conf) if exp_conf else None
+    avg_recent_timeout = statistics.fmean(timeout_vals) if timeout_vals else None
+    avg_recent_symbol_cov = statistics.fmean(symbol_cov_vals) if symbol_cov_vals else None
+    avg_recent_symbol_div = statistics.fmean(diversity_vals) if diversity_vals else None
+    avg_recent_symbol_conc = statistics.fmean(concentration_vals) if concentration_vals else None
+
+    factor = 1.0
+    if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
+        scale = clamp((0.64 - float(avg_exp_conf)) / 0.20, 0.0, 1.0)
+        factor *= (1.0 - (0.12 * scale))
+    if isinstance(avg_recent_timeout, (int, float)) and avg_recent_timeout > 0.12:
+        scale = clamp((float(avg_recent_timeout) - 0.12) / 0.16, 0.0, 1.0)
+        factor *= (1.0 - (0.11 * scale))
+    if isinstance(avg_recent_symbol_cov, (int, float)) and avg_recent_symbol_cov < 0.72:
+        scale = clamp((0.72 - float(avg_recent_symbol_cov)) / 0.22, 0.0, 1.0)
+        factor *= (1.0 - (0.10 * scale))
+    if isinstance(avg_recent_symbol_div, (int, float)) and avg_recent_symbol_div < 0.78:
+        scale = clamp((0.78 - float(avg_recent_symbol_div)) / 0.18, 0.0, 1.0)
+        factor *= (1.0 - (0.08 * scale))
+    if isinstance(avg_recent_symbol_conc, (int, float)) and avg_recent_symbol_conc > 0.19:
+        scale = clamp((float(avg_recent_symbol_conc) - 0.19) / 0.10, 0.0, 1.0)
+        factor *= (1.0 - (0.09 * scale))
+
+    factor = clamp(factor, 0.72, 1.0)
+    return factor, {
+        "status": "ok",
+        "window": len(xs),
+        "support": support,
+        "expansionConfidence": round(avg_exp_conf, 3) if isinstance(avg_exp_conf, (int, float)) else None,
+        "recentTimeoutRate": round(avg_recent_timeout, 3) if isinstance(avg_recent_timeout, (int, float)) else None,
+        "recentSymbolCoverageRate": round(avg_recent_symbol_cov, 3) if isinstance(avg_recent_symbol_cov, (int, float)) else None,
+        "recentSymbolDiversityRatio": round(avg_recent_symbol_div, 3) if isinstance(avg_recent_symbol_div, (int, float)) else None,
+        "recentSymbolConcentration": round(avg_recent_symbol_conc, 3) if isinstance(avg_recent_symbol_conc, (int, float)) else None,
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     try:
@@ -2616,6 +2694,9 @@ def load_confidence_calibration(conn, lookback=260):
                 scan = payload.get("universeScan")
                 if isinstance(scan, dict) and scan:
                     row["universeScan"] = scan
+                tuning = payload.get("universeRuntimeTuning")
+                if isinstance(tuning, dict) and tuning:
+                    row["universeRuntimeTuning"] = tuning
             except Exception:
                 pass
         norm.append(row)
@@ -2740,6 +2821,7 @@ def load_confidence_calibration(conn, lookback=260):
     global_bin_cov_factor, global_bin_cov_meta = confidence_bin_coverage_factor(norm)
 
     recent_universe_factor, recent_universe_meta = recent_universe_health_factor(recent_rows)
+    recent_runtime_factor, recent_runtime_meta = recent_runtime_tuning_quality_factor(recent_rows)
 
     recent_strict_factor = 1.0
     if recent_cal is not None:
@@ -2936,6 +3018,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Runtime-tuning quality guard from SQLite history: if the latest
+        # expansion/rotation regime is weak, keep confidence fit conservative.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_runtime_factor), 0.72, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2991,6 +3081,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["strictHorizonRecentRateFactor"] = round(strict_horizon_rate_factor, 3)
         cal["recentUniverseHealthFactor"] = round(recent_universe_factor, 3)
         cal["recentUniverseHealthMeta"] = recent_universe_meta
+        cal["recentRuntimeTuningFactor"] = round(recent_runtime_factor, 3)
+        cal["recentRuntimeTuningMeta"] = recent_runtime_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -5520,6 +5612,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # taper fit influence to reduce false precision in changing regimes.
         fit_factor *= clamp(float(cal_alert_only_drift_factor), 0.82, 1.0)
 
+    cal_recent_runtime_tuning_factor = cal.get("recentRuntimeTuningFactor")
+    if isinstance(cal_recent_runtime_tuning_factor, (int, float)):
+        # SQLite runtime tuning quality gate (coverage/diversity/timeout health)
+        # protects confidence quality when universe expansion conditions deteriorate.
+        fit_factor *= clamp(float(cal_recent_runtime_tuning_factor), 0.72, 1.0)
+
     cal_recent_hi_conf_strict_support_factor = cal.get("recentHighConfidenceStrictSupportFactor")
     if isinstance(cal_recent_hi_conf_strict_support_factor, (int, float)):
         # Loader-level strict support gate: high-confidence fit should be limited
@@ -5655,6 +5753,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)) and cal_hi_conf_strict_brier_drift_factor < 0.86)
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
+        or (isinstance(cal_recent_runtime_tuning_factor, (int, float)) and cal_recent_runtime_tuning_factor < 0.82)
         or (isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) and cal_recent_hi_conf_strict_share_factor < 0.60)
         or (isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) and cal_recent_window_hi_conf_support_factor < 0.64)
         or (isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) and cal_recent_window_hi_conf_strict_share_factor < 0.60)
@@ -5810,6 +5909,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calAlertOnlyPressureMeta": cal.get("alertOnlyPressureMeta") if isinstance(cal, dict) else None,
         "calAlertOnlyPressureDriftFactor": round(cal_alert_only_drift_factor, 3) if isinstance(cal_alert_only_drift_factor, (int, float)) else None,
         "calAlertOnlyPressureDriftMeta": cal.get("alertOnlyPressureDriftMeta") if isinstance(cal, dict) else None,
+        "calRecentRuntimeTuningFactor": round(cal_recent_runtime_tuning_factor, 3) if isinstance(cal_recent_runtime_tuning_factor, (int, float)) else None,
+        "calRecentRuntimeTuningMeta": cal.get("recentRuntimeTuningMeta") if isinstance(cal, dict) else None,
         "calRecentHighConfidenceStrictShareFactor": round(cal_recent_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) else None,
         "calRecentWindowHighConfidenceSupportFactor": round(cal_recent_window_hi_conf_support_factor, 3) if isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) else None,
         "calRecentWindowHighConfidenceStrictShareFactor": round(cal_recent_window_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) else None,

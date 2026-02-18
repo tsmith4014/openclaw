@@ -992,6 +992,47 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("calAlertOnlyPressureDriftMeta", {}).get("status"), "ok")
         self.assertTrue(40 <= adjusted <= 85)
 
+    def test_recent_runtime_tuning_quality_factor_damps_on_rotation_and_timeout_stress(self):
+        rows = []
+        for i in range(95):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.52,
+                    "recentTimeoutRate": 0.19,
+                    "recentSymbolCoverageRate": 0.64,
+                    "recentSymbolDiversityRatio": 0.70,
+                    "recentSymbolConcentration": 0.24,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_apply_calibration_surfaces_recent_runtime_tuning_factor(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "recentRuntimeTuningFactor": 0.79,
+            "recentRuntimeTuningMeta": {"status": "ok", "support": 30},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("calRecentRuntimeTuningFactor"), 0.79)
+        self.assertEqual(meta.get("calRecentRuntimeTuningMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 68)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
