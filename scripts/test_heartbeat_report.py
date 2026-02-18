@@ -2183,6 +2183,41 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLessEqual(tuning.get("deepenCap", 99), hr.UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
 
+    def test_runtime_tuning_thin_recent_fallback_guards_on_rotation_risk_without_timeouts(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-17T02:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.4,
+                    # Force mismatch to trigger recent-fallback mode.
+                    "scanBudgetSec": 1.0,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # Repeat the same symbols to make recent symbol diversity/coverage weak.
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.1, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 7)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
+
     def test_runtime_tuning_uses_widened_budget_window_before_recent_fallback(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
@@ -3748,6 +3783,29 @@ class CalibrationDriftTests(unittest.TestCase):
 
         factor, meta = hr.confidence_strict_recent_trend_factor(rows, raw_conf=67)
         self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_high_confidence_strict_horizon_drift_factor_damps_when_recent_follow_through_weakens(self):
+        rows = []
+        # Baseline regime with stronger strict horizon follow-through.
+        for i in range(200):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+        # Recent regime weakens materially at the same confidence band.
+        for i in range(100):
+            rows.append({
+                "confidence": 67,
+                "trigger_count": 1 if i % 12 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        factor, meta = hr.high_confidence_strict_horizon_drift_factor(rows, recent_window=90)
+        self.assertLess(factor, 0.95)
         self.assertEqual(meta.get("status"), "ok")
 
     def test_strict_evidence_factor_damps_alert_only_dominated_history(self):

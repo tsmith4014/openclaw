@@ -115,6 +115,8 @@ CALIBRATION_HI_CONF_STRICT_BRIER_GOOD = 0.22
 CALIBRATION_HI_CONF_STRICT_BRIER_WEAK = 0.31
 CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_FREE = 0.015
 CALIBRATION_HI_CONF_STRICT_BRIER_DRIFT_MAX = 0.10
+CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_FREE = -0.01
+CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_MAX = -0.16
 CALIBRATION_STRICT_SHARE_DRIFT_FREE = -0.03
 CALIBRATION_STRICT_SHARE_DRIFT_MAX = -0.18
 CALIBRATION_ALERT_ONLY_PRESSURE_START = 0.42
@@ -2256,6 +2258,64 @@ def high_confidence_strict_rate_drift_factor(rows, recent_window=110, conf_floor
     }
 
 
+def high_confidence_strict_horizon_drift_factor(rows, recent_window=120, baseline_window=280, conf_floor=66.0):
+    if not rows or len(rows) < 90:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    baseline = rows[-baseline_window:] if len(rows) > baseline_window else rows
+
+    def strict_hi_horizon(xs):
+        vals = []
+        support = 0
+        for i in range(len(xs) - 1):
+            conf = xs[i].get("confidence")
+            if not isinstance(conf, (int, float)) or float(conf) < conf_floor:
+                continue
+            support += 1
+            out = strict_calibration_outcome_horizon(xs, i)
+            if out is not None:
+                vals.append(float(out))
+        return (statistics.fmean(vals) if vals else None), support, len(vals)
+
+    recent_rate, recent_rows, recent_support = strict_hi_horizon(recent)
+    base_rate, base_rows, base_support = strict_hi_horizon(baseline)
+    if recent_rate is None or base_rate is None or recent_support < 8 or base_support < 12:
+        return 1.0, {
+            "status": "insufficient-support",
+            "window": len(recent),
+            "baselineWindow": len(baseline),
+            "confFloor": conf_floor,
+            "recentHighConfidenceRows": recent_rows,
+            "baseHighConfidenceRows": base_rows,
+            "recentSupport": recent_support,
+            "baseSupport": base_support,
+        }
+
+    drift = float(recent_rate) - float(base_rate)
+    if drift >= CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_FREE:
+        factor = 1.0
+    else:
+        scale = (
+            CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_FREE - drift
+        ) / max(1e-9, (CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_FREE - CALIBRATION_HI_CONF_STRICT_HORIZON_DRIFT_MAX))
+        factor = clamp(1.0 - (0.14 * clamp(scale, 0.0, 1.0)), 0.86, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(recent),
+        "baselineWindow": len(baseline),
+        "confFloor": conf_floor,
+        "recentHighConfidenceRows": recent_rows,
+        "baseHighConfidenceRows": base_rows,
+        "recentSupport": recent_support,
+        "baseSupport": base_support,
+        "recentHighConfidenceStrictHorizonRate": round(recent_rate, 3),
+        "baseHighConfidenceStrictHorizonRate": round(base_rate, 3),
+        "highConfidenceStrictHorizonDrift": round(drift, 3),
+    }
+
+
 def strict_recent_outcome_drift_factor(rows, recent_window=120):
     if not rows or len(rows) < 70:
         return 1.0, {"status": "insufficient-history"}
@@ -2575,6 +2635,7 @@ def load_confidence_calibration(conn, lookback=260):
     hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
     hi_conf_strict_brier_drift_factor, hi_conf_strict_brier_drift_meta = strict_high_confidence_brier_drift_factor(norm, recent_window=len(recent_rows))
     hi_conf_strict_rate_drift_factor, hi_conf_strict_rate_drift_meta = high_confidence_strict_rate_drift_factor(norm, recent_window=len(recent_rows))
+    hi_conf_strict_horizon_drift_factor, hi_conf_strict_horizon_drift_meta = high_confidence_strict_horizon_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
     alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
@@ -2680,6 +2741,15 @@ def load_confidence_calibration(conn, lookback=260):
         # keep confidence calibration conservative.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(hi_conf_strict_rate_drift_factor), 0.84, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        # Additional horizon-aware drift gate for high-confidence rows: if
+        # follow-through in the current SQLite regime underperforms baseline,
+        # keep fit influence conservative until quality recovers.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_horizon_drift_factor), 0.86, 1.0),
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -2801,6 +2871,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictBrierDriftMeta"] = hi_conf_strict_brier_drift_meta
         cal["highConfidenceStrictRateDriftFactor"] = round(hi_conf_strict_rate_drift_factor, 3)
         cal["highConfidenceStrictRateDriftMeta"] = hi_conf_strict_rate_drift_meta
+        cal["highConfidenceStrictHorizonDriftFactor"] = round(hi_conf_strict_horizon_drift_factor, 3)
+        cal["highConfidenceStrictHorizonDriftMeta"] = hi_conf_strict_horizon_drift_meta
         cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
@@ -3616,11 +3688,17 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if budget_match_mode == "recent-fallback" and run_count < RUNTIME_FALLBACK_THIN_SAMPLE_RUNS:
         # Thin fallback samples can look temporarily healthy but are fragile; keep
         # rotation recovery conservative until more budget-matched evidence accumulates.
-        if (
+        fallback_timeout_or_budget_risk = (
             (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= RUNTIME_FALLBACK_TIMEOUT_CAUTION)
             or (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.76)
             or (isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate >= 0.62)
-        ):
+        )
+        fallback_rotation_risk = (
+            (isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio <= 0.76)
+            or (isinstance(recent_symbol_coverage_rate, (int, float)) and recent_symbol_coverage_rate <= 0.74)
+            or (isinstance(recent_effective_breadth, (int, float)) and recent_effective_breadth <= 0.62)
+        )
+        if fallback_timeout_or_budget_risk or fallback_rotation_risk:
             ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
             recommended_batch_size = min(
                 recommended_batch_size,
