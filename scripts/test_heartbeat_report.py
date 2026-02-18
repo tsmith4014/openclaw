@@ -49,6 +49,12 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertLess(drifted, 0.9)
         self.assertGreaterEqual(drifted, 0.78)
 
+    def test_strict_share_drift_factor_damps_when_recent_strict_share_slumps(self):
+        self.assertEqual(hr.strict_share_drift_factor(0.28, 0.27), 1.0)
+        drifted = hr.strict_share_drift_factor(0.30, 0.10)
+        self.assertLess(drifted, 0.9)
+        self.assertGreaterEqual(drifted, 0.76)
+
     def test_strict_high_confidence_brier_factor_damps_when_hi_conf_predictions_miss(self):
         rows = []
         for i in range(130):
@@ -1750,6 +1756,46 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLess(cal.get("baseWindow", 260), 260)
         self.assertLessEqual(cal.get("baseWindow", 260), 190)
 
+    def test_confidence_loader_reports_strict_share_drift_factor_when_recent_quality_drops(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Older rows: stronger strict trigger/critical follow-through.
+        for i in range(140):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (56 + (i % 10), 1 if i % 2 == 0 else 0, 0, 0),
+            )
+        # Recent rows: mostly alert-only -> strict share drift down.
+        for i in range(120):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (60 + (i % 8), 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, rows = hr.load_confidence_calibration(conn, lookback=260)
+        self.assertEqual(len(rows), 260)
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("strictShareDrift", 0.0), -0.03)
+        self.assertLess(cal.get("strictShareDriftFactor", 1.0), 0.99)
+
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows)
+        self.assertIn("calStrictShareDriftFactor", meta)
+        self.assertLess(meta.get("calStrictShareDriftFactor", 1.0), 1.0)
+        self.assertLessEqual(adjusted, 67)
+
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
@@ -1832,6 +1878,41 @@ class RuntimeTuningTests(unittest.TestCase):
         tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
         self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
         self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
+
+    def test_runtime_tuning_thin_recent_fallback_adds_timeout_safety_guard(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-17T01:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": True if i in (2, 7) else False,
+                    "budgetHit": False,
+                    "softBudgetStop": True if i in (1, 6, 10) else False,
+                    "elapsedSec": 2.85,
+                    # Force mismatch to trigger recent-fallback mode.
+                    "scanBudgetSec": 1.0,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.1, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 7)
+        self.assertLessEqual(tuning.get("deepenCap", 99), hr.UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
 
     def test_runtime_tuning_uses_widened_budget_window_before_recent_fallback(self):
         conn = hr.sqlite3.connect(":memory:")

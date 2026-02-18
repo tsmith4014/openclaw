@@ -42,6 +42,7 @@ STATE_PATH = "memory/heartbeat-state.json"
 DB_PATH = "data/market_heartbeat.sqlite"
 BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
 LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
+ALERT_OUTCOME_LOG_PATH = "data/alert_outcome_log.csv"
 
 # Wider rotating coverage with strict timing controls
 UNIVERSE_SCAN_BATCH_SIZE = 12
@@ -98,6 +99,11 @@ CALIBRATION_RECENT_STRICT_VOLATILITY_BASE = 0.26
 CALIBRATION_RECENT_STRICT_VOLATILITY_MAX = 0.42
 CALIBRATION_HI_CONF_STRICT_BRIER_GOOD = 0.22
 CALIBRATION_HI_CONF_STRICT_BRIER_WEAK = 0.31
+CALIBRATION_STRICT_SHARE_DRIFT_FREE = -0.03
+CALIBRATION_STRICT_SHARE_DRIFT_MAX = -0.18
+
+RUNTIME_FALLBACK_THIN_SAMPLE_RUNS = 14
+RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -163,6 +169,19 @@ def recent_brier_drift_factor(base_brier, recent_brier):
     scale = (drift - CALIBRATION_RECENT_BRIER_DRIFT_FREE) / max(1e-9, (CALIBRATION_RECENT_BRIER_DRIFT_MAX - CALIBRATION_RECENT_BRIER_DRIFT_FREE))
     penalty = clamp(scale, 0.0, 1.0) * 0.22
     return clamp(1.0 - penalty, 0.78, 1.0)
+
+
+def strict_share_drift_factor(global_share, recent_share):
+    if not isinstance(global_share, (int, float)):
+        return 1.0
+    if not isinstance(recent_share, (int, float)):
+        return 1.0
+    drift = float(recent_share) - float(global_share)
+    if drift >= CALIBRATION_STRICT_SHARE_DRIFT_FREE:
+        return 1.0
+    scale = (CALIBRATION_STRICT_SHARE_DRIFT_FREE - drift) / max(1e-9, (CALIBRATION_STRICT_SHARE_DRIFT_FREE - CALIBRATION_STRICT_SHARE_DRIFT_MAX))
+    penalty = clamp(scale, 0.0, 1.0) * 0.24
+    return clamp(1.0 - penalty, 0.76, 1.0)
 
 
 def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_soft_stop_rate=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None):
@@ -414,6 +433,104 @@ def write_latest_snapshot(out):
         os.makedirs(os.path.dirname(LATEST_SNAPSHOT_PATH), exist_ok=True)
         with open(LATEST_SNAPSHOT_PATH, "w", encoding="utf-8") as f:
             json.dump(out, f)
+        return True
+    except Exception:
+        return False
+
+
+def infer_trigger_family(triggers):
+    families = []
+    for t in triggers or []:
+        tl = str(t).lower()
+        if "fib" in tl:
+            families.append("fib")
+        elif "options" in tl:
+            families.append("options")
+        elif "corr break" in tl:
+            families.append("correlation")
+        elif "vol regime" in tl:
+            families.append("volatility")
+        elif "volume anomaly" in tl:
+            families.append("volume")
+        else:
+            families.append("other")
+    if not families:
+        return "none"
+    # Keep up to 3 unique families for compact logging.
+    uniq = []
+    for f in families:
+        if f not in uniq:
+            uniq.append(f)
+        if len(uniq) >= 3:
+            break
+    return "+".join(uniq)
+
+
+def infer_playbook_action(triggers):
+    t = " | ".join(triggers or []).lower()
+    bearish_fib = ("below 50% fib" in t) or ("below 61.8% fib" in t)
+    bullish_reclaim = "above 23.6% fib resistance" in t
+    vol_confirm = ("volume anomaly" in t) or ("vol regime shift" in t)
+    put_skew = ("put/call vol skew" in t and "put/call vol skew 0." not in t) or ("put volume jump" in t)
+    call_skew = "call volume jump" in t
+
+    if bearish_fib and vol_confirm and put_skew:
+        return "put_debit_spread"
+    if bullish_reclaim and vol_confirm and call_skew:
+        return "call_debit_spread"
+    if bearish_fib:
+        return "bearish_bias_wait_confirm"
+    if bullish_reclaim:
+        return "bullish_bias_wait_confirm"
+    return "no_trade"
+
+
+def append_alert_outcome_stub(out):
+    if not out.get("shouldAlert"):
+        return True
+    try:
+        os.makedirs(os.path.dirname(ALERT_OUTCOME_LOG_PATH), exist_ok=True)
+        exists = os.path.exists(ALERT_OUTCOME_LOG_PATH)
+        fieldnames = [
+            "timestamp_ct", "alert_id", "symbol", "trigger_family", "regime", "direction_bias",
+            "confidence", "playbook_action", "horizon_1s_move_pct", "horizon_3s_move_pct",
+            "directional_hit_1s", "directional_hit_3s", "trade_taken", "trade_structure",
+            "entry_quality", "notes", "grade"
+        ]
+        local_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        triggers = out.get("triggers", [])
+        trigger_text = " | ".join(triggers).lower()
+        direction_bias = "neutral"
+        if "below 50% fib" in trigger_text or "below 61.8% fib" in trigger_text or "put volume jump" in trigger_text:
+            direction_bias = "bearish"
+        elif "above 23.6% fib resistance" in trigger_text or "call volume jump" in trigger_text:
+            direction_bias = "bullish"
+
+        row = {
+            "timestamp_ct": local_ts,
+            "alert_id": out.get("asOf"),
+            "symbol": "SLV",
+            "trigger_family": infer_trigger_family(triggers),
+            "regime": out.get("trafficLight", "Neutral"),
+            "direction_bias": direction_bias,
+            "confidence": out.get("confidence"),
+            "playbook_action": infer_playbook_action(triggers),
+            "horizon_1s_move_pct": "",
+            "horizon_3s_move_pct": "",
+            "directional_hit_1s": "",
+            "directional_hit_3s": "",
+            "trade_taken": "",
+            "trade_structure": "",
+            "entry_quality": "",
+            "notes": "auto-log heartbeat alert",
+            "grade": "",
+        }
+
+        with open(ALERT_OUTCOME_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            if not exists:
+                w.writeheader()
+            w.writerow(row)
         return True
     except Exception:
         return False
@@ -1661,7 +1778,10 @@ def load_confidence_calibration(conn, lookback=260):
                 recent_strict_share = strict_signal_share(recent_rows)
     recent_cal = compute_calibration_from_rows(recent_rows, min_samples=20)
 
+    global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
+    strict_share_drift = recent_strict_share - global_strict_share
+    strict_share_drift_gate = strict_share_drift_factor(global_strict_share, recent_strict_share)
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
     hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
@@ -1685,6 +1805,14 @@ def load_confidence_calibration(conn, lookback=260):
         )
         recent_strict_factor = clamp(
             base_recent_factor * clamp(global_strict_factor, 0.75, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        # If strict trigger/critical share drops sharply vs long-run SQLite history,
+        # damp fit influence even when recent window widening is active.
+        recent_strict_factor = clamp(
+            recent_strict_factor * strict_share_drift_gate,
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -1787,6 +1915,9 @@ def load_confidence_calibration(conn, lookback=260):
         cal["globalBinCoverageMeta"] = global_bin_cov_meta
         cal["globalStrictEvidenceFactor"] = round(global_strict_factor, 3)
         cal["globalStrictEvidenceMeta"] = global_strict_meta
+        cal["globalStrictSignalShare"] = round(global_strict_share, 3)
+        cal["strictShareDrift"] = round(strict_share_drift, 3)
+        cal["strictShareDriftFactor"] = round(strict_share_drift_gate, 3)
         cal["highConfidenceStrictEvidenceFactor"] = round(hi_conf_strict_factor, 3)
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
         cal["highConfidenceStrictBrierFactor"] = round(hi_conf_strict_brier_factor, 3)
@@ -2533,9 +2664,28 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif avg_elapsed_ratio <= 0.68 and timeout_rate <= 0.10 and processed_ratio >= 0.74 and broad_coverage_rate >= 0.70:
             target = target + 1
 
+    fallback_thin_guard = False
     recommended_batch_size = int(clamp(round(target), UNIVERSE_BATCH_MIN_STRESSED, ceiling))
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
+
+    if budget_match_mode == "recent-fallback" and run_count < RUNTIME_FALLBACK_THIN_SAMPLE_RUNS:
+        # Thin fallback samples can look temporarily healthy but are fragile; keep
+        # rotation recovery conservative until more budget-matched evidence accumulates.
+        if (
+            (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= RUNTIME_FALLBACK_TIMEOUT_CAUTION)
+            or (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.76)
+            or (isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate >= 0.62)
+        ):
+            ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+            recommended_batch_size = min(
+                recommended_batch_size,
+                max(UNIVERSE_BATCH_MIN_STRESSED, int(round((avg_attempted - 0.4) if avg_attempted > 0 else (target - 1)))),
+            )
+            deepen_cap = max(1, min(deepen_cap, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+            soft_budget_util = min(soft_budget_util, 0.82)
+            fallback_thin_guard = True
 
     # Healthy-runtime expansion: widen rotating coverage by one slot only when
     # timeout pressure, concentration, and bucket imbalance are all controlled.
@@ -2569,6 +2719,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
     min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
     if timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.72:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL
+    if fallback_thin_guard:
+        min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
 
     # If symbol-level rotation is lagging, keep per-bucket floors lighter so each run
     # can touch more unique tickers without expanding timeout risk.
@@ -4114,6 +4266,10 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
             recent_strict_share_factor = clamp((share - 0.08) / 0.28, 0.68, 1.0)
         fit_factor *= recent_strict_share_factor
 
+    cal_strict_share_drift_factor = cal.get("strictShareDriftFactor")
+    if isinstance(cal_strict_share_drift_factor, (int, float)):
+        fit_factor *= clamp(float(cal_strict_share_drift_factor), 0.76, 1.0)
+
     cal_recent_bin_cov_factor = cal.get("recentBinCoverageFactor")
     if isinstance(cal_recent_bin_cov_factor, (int, float)):
         # Loader metadata remains useful even when row history is sparse/unavailable.
@@ -4359,6 +4515,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calGlobalStrictEvidenceFactor": round(cal_global_strict_factor, 3) if isinstance(cal_global_strict_factor, (int, float)) else None,
         "calHighConfidenceStrictEvidenceFactor": round(cal_hi_conf_strict_factor, 3) if isinstance(cal_hi_conf_strict_factor, (int, float)) else None,
         "calRecentStrictSignalShare": round(cal_recent_strict_share, 3) if isinstance(cal_recent_strict_share, (int, float)) else None,
+        "calStrictShareDriftFactor": round(cal_strict_share_drift_factor, 3) if isinstance(cal_strict_share_drift_factor, (int, float)) else None,
         "recentStrictShareFactor": round(recent_strict_share_factor, 3),
         "calHighConfidenceStrictEvidenceMeta": cal.get("highConfidenceStrictEvidenceMeta") if isinstance(cal, dict) else None,
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
@@ -4390,6 +4547,31 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "hiRate": cal.get("hiRate"),
         "loRate": cal.get("loRate"),
     }
+
+
+def build_universe_play_candidates(leaders, laggards, max_per_side=2):
+    candidates = []
+    for row in (laggards or [])[:max_per_side]:
+        t = row.get("ticker")
+        r1 = row.get("r1")
+        if t:
+            candidates.append({
+                "ticker": t,
+                "bias": "bearish",
+                "idea": "put_debit_spread_bias",
+                "reason": f"universe laggard r1={r1}",
+            })
+    for row in (leaders or [])[:max_per_side]:
+        t = row.get("ticker")
+        r1 = row.get("r1")
+        if t:
+            candidates.append({
+                "ticker": t,
+                "bias": "bullish",
+                "idea": "call_debit_spread_bias",
+                "reason": f"universe leader r1={r1}",
+            })
+    return candidates
 
 
 def main():
@@ -4633,6 +4815,7 @@ def main():
         "universeLeaders": leaders,
         "universeLaggards": laggards,
         "universeSampled": sampled,
+        "candidatePlays": build_universe_play_candidates(leaders, laggards, max_per_side=2),
         "universeScan": universe_scan_meta,
         "universeRuntimeTuning": runtime_tuning,
         "marketProfileSPY": mp,
@@ -4647,8 +4830,12 @@ def main():
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }
+    if should_alert:
+        out["notes"].append("Scorecard follow-up: backfill directional_hit_1s after next session and directional_hit_3s after 3 sessions in data/alert_outcome_log.csv")
     try:
         store_run(out)
+        if not append_alert_outcome_stub(out):
+            out.setdefault("notes", []).append("Alert outcome log warning: data/alert_outcome_log.csv append failed")
         if not backup_db():
             out.setdefault("notes", []).append("DB backup warning: OneDrive mirror copy failed")
     except Exception as e:
