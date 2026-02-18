@@ -2065,6 +2065,67 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLess(cal.get("recentWindowHighConfidenceSupportFactor", 1.0), 0.95)
         self.assertLess(cal.get("recentWindowHighConfidenceStrictShareFactor", 1.0), 0.9)
 
+    def test_recent_universe_health_factor_damps_when_runtime_quality_is_weak(self):
+        rows = []
+        for i in range(24):
+            rows.append(
+                {
+                    "universeScan": {
+                        "timedOut": True if i % 3 == 0 else False,
+                        "budgetHit": True if i % 4 == 0 else False,
+                        "softBudgetStop": True if i % 2 == 0 else False,
+                        "batchSize": 9,
+                        "processed": 4,
+                        "bucketAttempts": {"SPX": 5, "NDX": 1 if i % 5 == 0 else 0, "R3K": 0},
+                    }
+                }
+            )
+
+        factor, meta = hr.recent_universe_health_factor(rows, recent_window=24)
+        self.assertLess(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreaterEqual(meta.get("support", 0), 20)
+        self.assertGreater(meta.get("timeoutRate", 0.0), 0.15)
+
+    def test_load_confidence_calibration_exposes_recent_universe_health_gate(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER,
+                payload_json TEXT
+            )
+            """
+        )
+
+        for i in range(170):
+            payload = {
+                "universeScan": {
+                    "timedOut": True if i % 4 == 0 else False,
+                    "budgetHit": True if i % 5 == 0 else False,
+                    "softBudgetStop": True if i % 2 == 0 else False,
+                    "batchSize": 9,
+                    "processed": 5,
+                    "bucketAttempts": {"SPX": 5, "NDX": 1 if i % 6 == 0 else 0, "R3K": 0},
+                }
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert, payload_json) VALUES (?, ?, ?, ?, ?)",
+                (66 + (i % 3), 1 if i % 8 == 0 else 0, 0, 1, json.dumps(payload)),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=170)
+        self.assertIsNotNone(cal)
+        self.assertIn("recentUniverseHealthFactor", cal)
+        self.assertLess(cal.get("recentUniverseHealthFactor", 1.0), 1.0)
+        self.assertEqual((cal.get("recentUniverseHealthMeta") or {}).get("status"), "ok")
+
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()

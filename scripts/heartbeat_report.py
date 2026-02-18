@@ -2513,21 +2513,112 @@ def alert_only_pressure_drift_factor(rows, recent_window=120):
     }
 
 
+def recent_universe_health_factor(rows, recent_window=90):
+    xs = rows[-recent_window:] if len(rows) > recent_window else rows
+    if not xs:
+        return 1.0, {"status": "no-data", "window": 0}
+
+    timeout_hits = 0
+    soft_stop_hits = 0
+    processed_ratios = []
+    breadth_ratios = []
+    support = 0
+
+    for row in xs:
+        scan = row.get("universeScan") if isinstance(row, dict) else None
+        if not isinstance(scan, dict) or not scan:
+            continue
+        support += 1
+        if scan.get("timedOut") or scan.get("budgetHit"):
+            timeout_hits += 1
+        if scan.get("softBudgetStop"):
+            soft_stop_hits += 1
+
+        batch = scan.get("batchSize")
+        processed = scan.get("processed")
+        if isinstance(batch, (int, float)) and batch > 0 and isinstance(processed, (int, float)) and processed >= 0:
+            processed_ratios.append(float(processed) / float(batch))
+
+        bucket_attempts = scan.get("bucketAttempts") or {}
+        if isinstance(bucket_attempts, dict) and bucket_attempts:
+            active = sum(1 for b in UNIVERSE_BUCKETS.keys() if float(bucket_attempts.get(b, 0) or 0) > 0)
+            breadth_ratios.append(active / max(1, len(UNIVERSE_BUCKETS)))
+
+    if support < 10:
+        return 1.0, {"status": "insufficient-support", "window": len(xs), "support": support}
+
+    timeout_rate = timeout_hits / float(support)
+    soft_stop_rate = soft_stop_hits / float(support)
+    processed_ratio = statistics.fmean(processed_ratios) if processed_ratios else None
+    breadth_ratio = statistics.fmean(breadth_ratios) if breadth_ratios else None
+
+    factor = 1.0
+    if timeout_rate > 0.16:
+        scale = clamp((timeout_rate - 0.16) / 0.20, 0.0, 1.0)
+        factor *= (1.0 - (0.18 * scale))
+    if isinstance(processed_ratio, (int, float)) and processed_ratio < 0.68:
+        scale = clamp((0.68 - float(processed_ratio)) / 0.20, 0.0, 1.0)
+        factor *= (1.0 - (0.14 * scale))
+    if isinstance(breadth_ratio, (int, float)) and breadth_ratio < 0.82:
+        scale = clamp((0.82 - float(breadth_ratio)) / 0.30, 0.0, 1.0)
+        factor *= (1.0 - (0.10 * scale))
+    if soft_stop_rate > 0.62:
+        scale = clamp((soft_stop_rate - 0.62) / 0.26, 0.0, 1.0)
+        factor *= (1.0 - (0.08 * scale))
+
+    factor = clamp(factor, 0.72, 1.0)
+    return factor, {
+        "status": "ok",
+        "window": len(xs),
+        "support": support,
+        "timeoutRate": round(timeout_rate, 3),
+        "softStopRate": round(soft_stop_rate, 3),
+        "processedRatio": round(processed_ratio, 3) if isinstance(processed_ratio, (int, float)) else None,
+        "breadthRatio": round(breadth_ratio, 3) if isinstance(breadth_ratio, (int, float)) else None,
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT confidence, trigger_count, critical, should_alert
-        FROM heartbeat_runs
-        WHERE confidence IS NOT NULL
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (lookback,),
-    )
-    rows = cur.fetchall()
+    try:
+        cur.execute(
+            """
+            SELECT confidence, trigger_count, critical, should_alert, payload_json
+            FROM heartbeat_runs
+            WHERE confidence IS NOT NULL
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lookback,),
+        )
+        rows = cur.fetchall()
+    except sqlite3.OperationalError:
+        cur.execute(
+            """
+            SELECT confidence, trigger_count, critical, should_alert
+            FROM heartbeat_runs
+            WHERE confidence IS NOT NULL
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lookback,),
+        )
+        rows = [tuple(list(r) + [None]) for r in cur.fetchall()]
     rows = list(reversed(rows))
-    norm = [{"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0} for r in rows if r[0] is not None]
+    norm = []
+    for r in rows:
+        if r[0] is None:
+            continue
+        row = {"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0}
+        if len(r) >= 5 and r[4]:
+            try:
+                payload = json.loads(r[4])
+                scan = payload.get("universeScan")
+                if isinstance(scan, dict) and scan:
+                    row["universeScan"] = scan
+            except Exception:
+                pass
+        norm.append(row)
 
     # Adaptive base window: recent regime weakness should not be drowned out by older
     # SQLite history when confidence quality is deteriorating.
@@ -2647,6 +2738,8 @@ def load_confidence_calibration(conn, lookback=260):
     #   that can still leak into blended calibration behavior.
     recent_bin_cov_factor, recent_bin_cov_meta = confidence_bin_coverage_factor(recent_rows)
     global_bin_cov_factor, global_bin_cov_meta = confidence_bin_coverage_factor(norm)
+
+    recent_universe_factor, recent_universe_meta = recent_universe_health_factor(recent_rows)
 
     recent_strict_factor = 1.0
     if recent_cal is not None:
@@ -2835,6 +2928,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Runtime-quality guard from SQLite universe history: if recent scans show
+        # timeout/coverage degradation, keep confidence fit conservative.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_universe_factor), 0.72, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2888,6 +2989,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["strictHorizonRecentRate"] = round(strict_horizon_rate, 3) if isinstance(strict_horizon_rate, (int, float)) else None
         cal["strictHorizonRecentSupportFactor"] = round(strict_horizon_support_factor, 3)
         cal["strictHorizonRecentRateFactor"] = round(strict_horizon_rate_factor, 3)
+        cal["recentUniverseHealthFactor"] = round(recent_universe_factor, 3)
+        cal["recentUniverseHealthMeta"] = recent_universe_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -3502,12 +3605,33 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
         # Concentration early-warning guardrail: avoid adding coverage slots when
         # recent rotation is still clustering in one bucket or symbol set.
-        if (
+        concentration_guard = (
             (isinstance(recent_max_bucket_share_avg, (int, float)) and recent_max_bucket_share_avg >= 0.52)
             or (isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio <= 0.76)
             or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08)
-        ):
+        )
+        if concentration_guard:
             expansion_cap = 0
+
+        # Recovery carve-out: allow one cautious expansion slot when concentration
+        # warnings are improving and runtime headroom is clearly healthy.
+        if (
+            concentration_guard
+            and expansion_cap == 0
+            and isinstance(recent_symbol_diversity_ratio, (int, float))
+            and recent_symbol_diversity_ratio >= 0.74
+            and isinstance(symbol_diversity_trend, (int, float))
+            and symbol_diversity_trend >= 0.05
+            and (not isinstance(recent_max_bucket_share_avg, (int, float)) or recent_max_bucket_share_avg <= 0.54)
+            and isinstance(recent_effective_breadth, (int, float))
+            and recent_effective_breadth >= 0.62
+            and (not isinstance(effective_breadth_trend, (int, float)) or effective_breadth_trend >= 0.03)
+            and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.06)
+            and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
+            and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.62)
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.72)
+        ):
+            expansion_cap = 1
 
         # Breadth-starvation stress guard: avoid expansion when recent runs are already
         # skipping buckets and shrinking breadth, even before hard timeouts spike.
