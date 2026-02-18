@@ -84,6 +84,7 @@ STRICT_RECENT_BLEND_MIN_FACTOR = 0.40
 STRICT_RECENT_BRIER_PENALTY_THRESHOLD = 0.23
 STRICT_RECENT_BRIER_PENALTY_MAX = 0.22
 COVERAGE_EXPANSION_SOFT_STOP_MAX = 0.58
+COVERAGE_EXPANSION_RECENT_SOFT_STOP_MAX = 0.72
 COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
 COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
 COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
@@ -160,7 +161,7 @@ def recent_brier_drift_factor(base_brier, recent_brier):
     return clamp(1.0 - penalty, 0.78, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None):
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_soft_stop_rate=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -170,6 +171,8 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if timeout_trend_stressed:
         return False
     if isinstance(soft_stop_rate, (int, float)) and soft_stop_rate > COVERAGE_EXPANSION_SOFT_STOP_MAX:
+        return False
+    if isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate > COVERAGE_EXPANSION_RECENT_SOFT_STOP_MAX:
         return False
     if isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate > COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX:
         return False
@@ -1467,6 +1470,48 @@ def strict_high_confidence_evidence_factor(rows, recent_window=140, conf_floor=6
     }
 
 
+def strict_recent_outcome_drift_factor(rows, recent_window=120):
+    if not rows or len(rows) < 70:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    base = rows
+
+    def strict_horizon_rate(xs):
+        vals = []
+        for i in range(len(xs) - 1):
+            out = strict_calibration_outcome_horizon(xs, i)
+            if out is not None:
+                vals.append(float(out))
+        return (statistics.fmean(vals) if vals else None), len(vals)
+
+    recent_rate, recent_n = strict_horizon_rate(recent)
+    base_rate, base_n = strict_horizon_rate(base)
+    if recent_rate is None or base_rate is None or recent_n < 20 or base_n < 35:
+        return 1.0, {
+            "status": "insufficient-support",
+            "recentSupport": recent_n,
+            "baseSupport": base_n,
+            "window": len(recent),
+        }
+
+    drift = float(recent_rate) - float(base_rate)
+    # Dampen fit when strict trigger/critical follow-through degrades in recent history.
+    factor = 1.0
+    if drift <= -0.02:
+        factor = clamp(1.0 + (drift / 0.20), 0.72, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "recentStrictRate": round(recent_rate, 3),
+        "baseStrictRate": round(base_rate, 3),
+        "strictRateDrift": round(drift, 3),
+        "recentSupport": recent_n,
+        "baseSupport": base_n,
+        "window": len(recent),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1519,6 +1564,7 @@ def load_confidence_calibration(conn, lookback=260):
 
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
+    strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
 
     # SQLite confidence-bin coverage checks:
     # - recent window guards against short-regime overfit
@@ -1590,6 +1636,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # If strict follow-through weakens in the recent window vs. baseline,
+        # reduce fit aggressiveness so SQLite calibration tracks realized quality.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(strict_recent_drift_factor), 0.72, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1617,6 +1671,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["globalStrictEvidenceMeta"] = global_strict_meta
         cal["highConfidenceStrictEvidenceFactor"] = round(hi_conf_strict_factor, 3)
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
+        cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
+        cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
@@ -1874,6 +1930,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # React faster when timeout pressure rises in the most recent slice of history.
     recent_window = min(10, run_count)
     recent_timeout_rate = 0.0
+    recent_soft_stop_rate = None
     timeout_trend = 0.0
     timeout_trend_stressed = False
     recent_processed_ratio = None
@@ -1882,16 +1939,20 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if recent_window >= 6:
         recent_payloads = selected_payloads[:recent_window]
         recent_timeout_hits = 0
+        recent_soft_stop_hits = 0
         recent_processed_rows = []
         for payload in recent_payloads:
             scan = payload.get("universeScan", {})
             if scan.get("timedOut") or scan.get("budgetHit"):
                 recent_timeout_hits += 1
+            if scan.get("softBudgetStop"):
+                recent_soft_stop_hits += 1
             bs = scan.get("batchSize")
             pr = scan.get("processed")
             if isinstance(bs, (int, float)) and bs > 0 and isinstance(pr, (int, float)) and pr >= 0:
                 recent_processed_rows.append(float(pr) / float(bs))
         recent_timeout_rate = recent_timeout_hits / recent_window
+        recent_soft_stop_rate = recent_soft_stop_hits / recent_window
         timeout_trend = recent_timeout_rate - timeout_rate
         timeout_trend_stressed = (recent_timeout_rate >= 0.28 and timeout_trend >= 0.08)
         if recent_processed_rows:
@@ -2157,6 +2218,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         soft_stop_rate=soft_stop_rate,
         recent_timeout_rate=recent_timeout_rate,
         processed_ratio=processed_ratio,
+        recent_soft_stop_rate=recent_soft_stop_rate,
         recent_effective_breadth=recent_effective_breadth,
         recent_symbol_concentration=recent_symbol_concentration,
         symbol_concentration_trend=symbol_concentration_trend,
@@ -2190,6 +2252,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.84)
             or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.14)
             or (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.66)
+            or (isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate >= 0.68)
             or coverage_timeout_stress
         ):
             expansion_cap = 1
@@ -2197,6 +2260,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
             (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.90)
             or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.20)
             or (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.58)
+            or (isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate >= 0.76)
         ):
             expansion_cap = 0
 
@@ -2522,6 +2586,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "recentTimeoutRate": round(recent_timeout_rate, 3) if recent_window >= 6 else None,
         "timeoutTrend": round(timeout_trend, 3) if recent_window >= 6 else None,
         "softBudgetStopRate": round(soft_stop_rate, 3),
+        "recentSoftStopRate": round(recent_soft_stop_rate, 3) if isinstance(recent_soft_stop_rate, (int, float)) else None,
         "avgBatchSize": round(avg_batch, 2),
         "avgAttempted": round(avg_attempted, 2),
         "avgProcessed": round(avg_processed, 2),
@@ -3832,6 +3897,11 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Keep fit conservative when recent quality drift is negative.
         fit_factor *= clamp(float(cal_recent_brier_drift_factor), 0.78, 1.0)
 
+    cal_strict_recent_outcome_drift_factor = cal.get("strictRecentOutcomeDriftFactor")
+    if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)):
+        # Loader-level strict drift gate is useful when row history isn't available at apply time.
+        fit_factor *= clamp(float(cal_strict_recent_outcome_drift_factor), 0.72, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -4052,6 +4122,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentBinCoverageFactor": round(cal_recent_bin_cov_factor, 3) if isinstance(cal_recent_bin_cov_factor, (int, float)) else None,
         "calGlobalBinCoverageFactor": round(cal_global_bin_cov_factor, 3) if isinstance(cal_global_bin_cov_factor, (int, float)) else None,
         "calRecentBrierDriftFactor": round(cal_recent_brier_drift_factor, 3) if isinstance(cal_recent_brier_drift_factor, (int, float)) else None,
+        "calStrictRecentOutcomeDriftFactor": round(cal_strict_recent_outcome_drift_factor, 3) if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)) else None,
+        "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

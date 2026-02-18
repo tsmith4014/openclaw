@@ -1323,6 +1323,30 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(meta_low.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
         self.assertLessEqual(adj_low, adj_base)
 
+    def test_loader_strict_recent_outcome_drift_metadata_damps_fit_when_rows_missing(self):
+        base_cal = {
+            "slope": 0.08,
+            "intercept": 0.08,
+            "samples": 180,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+        }
+        drifted_cal = dict(base_cal)
+        drifted_cal["strictRecentOutcomeDriftFactor"] = 0.74
+        drifted_cal["strictRecentOutcomeDriftMeta"] = {"status": "ok", "strictRateDrift": -0.09}
+
+        adj_base, meta_base = hr.apply_confidence_calibration(66, base_cal, rows=[])
+        adj_low, meta_low = hr.apply_confidence_calibration(66, drifted_cal, rows=[])
+        self.assertIn("calStrictRecentOutcomeDriftFactor", meta_low)
+        self.assertIn("calStrictRecentOutcomeDriftMeta", meta_low)
+        self.assertLess(meta_low.get("fitFactor", 1.0), meta_base.get("fitFactor", 1.0))
+        self.assertLessEqual(adj_low, adj_base)
+
     def test_recent_strict_signal_share_metadata_damps_high_confidence_fit(self):
         base_cal = {
             "slope": 0.10,
@@ -1746,6 +1770,38 @@ class RuntimeTuningTests(unittest.TestCase):
         tuning = hr.load_universe_runtime_tuning(conn, lookback=24)
         self.assertEqual(tuning.get("budgetMatchMode"), "widened")
         self.assertEqual(tuning.get("budgetMatchedRuns"), 0)
+
+    def test_runtime_tuning_blocks_expansion_when_recent_soft_stops_are_high(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-16T01:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": True,
+                    "elapsedSec": 2.95,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.1, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertGreaterEqual(tuning.get("recentSoftStopRate", 0.0), 0.9)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 9)
 
     def test_runtime_tuning_trims_batch_when_recent_bucket_coverage_is_imbalanced(self):
         conn = hr.sqlite3.connect(":memory:")
