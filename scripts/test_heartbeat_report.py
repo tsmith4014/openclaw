@@ -4377,6 +4377,27 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertEqual(meta.get("calRecentHighConfidenceStrictShareFactor"), 0.57)
         self.assertLessEqual(adjusted, 68)
 
+    def test_apply_confidence_calibration_uses_recent_window_high_conf_factors(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.05,
+            "samples": 190,
+            "effectiveSamples": 150.0,
+            "observedRate": 0.53,
+            "r2": 0.74,
+            "lift": 0.13,
+            "recentLift": 0.10,
+            "brier": 0.18,
+            "recentBrier": 0.18,
+            "recentWindowHighConfidenceSupportFactor": 0.62,
+            "recentWindowHighConfidenceStrictShareFactor": 0.59,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertEqual(meta.get("calRecentWindowHighConfidenceSupportFactor"), 0.62)
+        self.assertEqual(meta.get("calRecentWindowHighConfidenceStrictShareFactor"), 0.59)
+        self.assertLessEqual(adjusted, 68)
+
     def test_runtime_tuning_coverage_recovery_mode_limits_deepen_and_share(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()

@@ -2935,6 +2935,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
         diversity_expansion_factor = clamp(0.86 + (float(recent_symbol_diversity_ratio) * 0.20), 0.78, 1.0)
         expansion_runtime_factor *= diversity_expansion_factor
         expansion_confidence *= diversity_expansion_factor
+    if isinstance(recent_processed_ratio, (int, float)):
+        # Throughput quality guardrail: if recent runs process only a small share of
+        # attempted symbols, keep expansion confidence conservative to reduce timeout risk.
+        processed_expansion_factor = clamp(0.72 + (float(recent_processed_ratio) * 0.35), 0.72, 1.0)
+        expansion_runtime_factor *= processed_expansion_factor
+        expansion_confidence *= processed_expansion_factor
     expansion_confidence = clamp(expansion_confidence, 0.50, 1.0)
 
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
@@ -4657,6 +4663,18 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # SQLite history should damp fit influence to improve realized signal quality.
         fit_factor *= clamp(float(cal_recent_hi_conf_strict_share_factor), 0.56, 1.0)
 
+    cal_recent_window_hi_conf_support_factor = cal.get("recentWindowHighConfidenceSupportFactor")
+    if isinstance(cal_recent_window_hi_conf_support_factor, (int, float)):
+        # Newest-window high-confidence support gate from SQLite history.
+        # This reacts faster to fresh quality decay than full-window support checks.
+        fit_factor *= clamp(float(cal_recent_window_hi_conf_support_factor), 0.60, 1.0)
+
+    cal_recent_window_hi_conf_strict_share_factor = cal.get("recentWindowHighConfidenceStrictShareFactor")
+    if isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)):
+        # Newest-window strict-share quality gate for high-confidence rows.
+        # Prevents stale history from masking a newly weak strict follow-through regime.
+        fit_factor *= clamp(float(cal_recent_window_hi_conf_strict_share_factor), 0.58, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -4746,6 +4764,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
         or (isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) and cal_recent_hi_conf_strict_share_factor < 0.60)
+        or (isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) and cal_recent_window_hi_conf_support_factor < 0.64)
+        or (isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) and cal_recent_window_hi_conf_strict_share_factor < 0.60)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -4894,6 +4914,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calAlertOnlyPressureDriftFactor": round(cal_alert_only_drift_factor, 3) if isinstance(cal_alert_only_drift_factor, (int, float)) else None,
         "calAlertOnlyPressureDriftMeta": cal.get("alertOnlyPressureDriftMeta") if isinstance(cal, dict) else None,
         "calRecentHighConfidenceStrictShareFactor": round(cal_recent_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) else None,
+        "calRecentWindowHighConfidenceSupportFactor": round(cal_recent_window_hi_conf_support_factor, 3) if isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) else None,
+        "calRecentWindowHighConfidenceStrictShareFactor": round(cal_recent_window_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
