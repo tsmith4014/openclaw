@@ -90,6 +90,7 @@ COVERAGE_EXPANSION_RECENT_TIMEOUT_MAX = 0.18
 COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
 COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
 COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY = 0.74
+COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_RECOVERY = 0.70
 COVERAGE_EXPANSION_MAX_RECENT_BUCKET_SHARE = 0.54
 COVERAGE_EXPANSION_MAX_BUCKET_SHARE_TREND = 0.05
 
@@ -195,7 +196,7 @@ def strict_share_drift_factor(global_share, recent_share):
     return clamp(1.0 - penalty, 0.76, 1.0)
 
 
-def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_soft_stop_rate=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None):
+def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ratio, timeout_trend_stressed, soft_stop_rate, recent_timeout_rate, processed_ratio=None, recent_soft_stop_rate=None, recent_effective_breadth=None, recent_symbol_concentration=None, symbol_concentration_trend=None, recent_symbol_diversity=None, symbol_diversity_trend=None, recent_bucket_share=None, bucket_share_trend=None, symbol_coverage_trend=None):
     if timeout_rate > 0.12:
         return False
     if broad_coverage_rate < 0.72:
@@ -221,8 +222,24 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
     if isinstance(symbol_concentration_trend, (int, float)) and symbol_concentration_trend > 0.05:
         return False
     # Low or deteriorating per-run symbol diversity is an early timeout precursor.
-    if isinstance(recent_symbol_diversity, (int, float)) and recent_symbol_diversity < COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY:
-        return False
+    # Recovery carve-out: allow cautious expansion when timeout pressure is very low,
+    # effective breadth is healthy, and diversity is improving from a shallow base.
+    if isinstance(recent_symbol_diversity, (int, float)):
+        diversity_floor = COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY
+        diversity_recovery_ok = (
+            isinstance(recent_timeout_rate, (int, float))
+            and recent_timeout_rate <= 0.08
+            and isinstance(recent_effective_breadth, (int, float))
+            and recent_effective_breadth >= 0.62
+            and isinstance(symbol_diversity_trend, (int, float))
+            and symbol_diversity_trend >= 0.03
+            and isinstance(symbol_coverage_trend, (int, float))
+            and symbol_coverage_trend >= -0.02
+        )
+        if diversity_recovery_ok:
+            diversity_floor = COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_RECOVERY
+        if recent_symbol_diversity < diversity_floor:
+            return False
     if isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08:
         return False
     # Expansion should pause if bucket concentration is already elevated.
@@ -547,28 +564,131 @@ def append_alert_outcome_stub(out):
         return False
 
 
-def fetch_yahoo_options_summary(symbol="SLV"):
+def _nearest_atm_iv(calls, puts, spot):
+    if not isinstance(spot, (int, float)) or spot <= 0:
+        return None
+    band = max(0.15, spot * 0.02)
+    ivs = []
+    for row in (calls or []) + (puts or []):
+        strike = row.get("strike")
+        iv = row.get("impliedVolatility")
+        if not isinstance(strike, (int, float)) or not isinstance(iv, (int, float)):
+            continue
+        if abs(float(strike) - float(spot)) <= band and iv > 0:
+            ivs.append(float(iv))
+    if not ivs:
+        return None
+    return float(statistics.fmean(ivs))
+
+
+def _yahoo_chain_totals(calls, puts):
+    call_vol = sum(x.get("volume") or 0 for x in (calls or []))
+    put_vol = sum(x.get("volume") or 0 for x in (puts or []))
+    call_oi = sum(x.get("openInterest") or 0 for x in (calls or []))
+    put_oi = sum(x.get("openInterest") or 0 for x in (puts or []))
+    total_oi = call_oi + put_oi
+    oi_skew = ((put_oi - call_oi) / total_oi) if total_oi else None
+    return {
+        "callVol": int(call_vol),
+        "putVol": int(put_vol),
+        "callOI": int(call_oi),
+        "putOI": int(put_oi),
+        "putCallVol": (put_vol / call_vol) if call_vol else None,
+        "oiSkew": oi_skew,
+    }
+
+
+def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
     try:
-        url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
-        with urllib.request.urlopen(url, timeout=20) as r:
+        base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
+        with urllib.request.urlopen(base_url, timeout=20) as r:
             data = json.load(r)
-        result = data["optionChain"]["result"][0]
-        opts = result.get("options", [])
-        if not opts:
+
+        result = ((data or {}).get("optionChain", {}).get("result") or [None])[0]
+        if not result:
             return None
-        chain = opts[0]
-        calls = chain.get("calls", [])
-        puts = chain.get("puts", [])
-        call_vol = sum(x.get("volume") or 0 for x in calls)
-        put_vol = sum(x.get("volume") or 0 for x in puts)
-        call_oi = sum(x.get("openInterest") or 0 for x in calls)
-        put_oi = sum(x.get("openInterest") or 0 for x in puts)
+
+        quote = result.get("quote") or {}
+        spot = quote.get("regularMarketPrice")
+        expiries = list((result.get("expirationDates") or [])[:max(1, int(max_expiries))])
+
+        expiry_rows = []
+        attempted = 0
+        for expiry in expiries:
+            attempted += 1
+            try:
+                url = f"{base_url}?{urllib.parse.urlencode({'date': int(expiry)})}"
+                with urllib.request.urlopen(url, timeout=20) as r:
+                    e_data = json.load(r)
+                e_result = ((e_data or {}).get("optionChain", {}).get("result") or [None])[0]
+                if not e_result:
+                    continue
+                opts = e_result.get("options") or []
+                if not opts:
+                    continue
+                chain = opts[0]
+                calls = chain.get("calls") or []
+                puts = chain.get("puts") or []
+                if not calls and not puts:
+                    continue
+                totals = _yahoo_chain_totals(calls, puts)
+                expiry_rows.append({
+                    "expiry": int(expiry),
+                    "atmIV": _nearest_atm_iv(calls, puts, spot),
+                    **totals,
+                })
+            except Exception:
+                continue
+
+        # Fallback to inline options payload from base response if per-expiry fetches fail.
+        if not expiry_rows:
+            opts = result.get("options") or []
+            if opts:
+                chain = opts[0]
+                calls = chain.get("calls") or []
+                puts = chain.get("puts") or []
+                if calls or puts:
+                    totals = _yahoo_chain_totals(calls, puts)
+                    expiry_rows.append({
+                        "expiry": int((expiries or [0])[0] or 0),
+                        "atmIV": _nearest_atm_iv(calls, puts, spot),
+                        **totals,
+                    })
+
+        if not expiry_rows:
+            return None
+
+        call_vol = sum(r.get("callVol") or 0 for r in expiry_rows)
+        put_vol = sum(r.get("putVol") or 0 for r in expiry_rows)
+        call_oi = sum(r.get("callOI") or 0 for r in expiry_rows)
+        put_oi = sum(r.get("putOI") or 0 for r in expiry_rows)
+        total_oi = call_oi + put_oi
+
+        # Near-ATM IV term slope proxy: back minus front (positive => upward term structure)
+        iv_rows = [r for r in expiry_rows if isinstance(r.get("atmIV"), (int, float))]
+        iv_term_slope = None
+        if len(iv_rows) >= 2:
+            iv_term_slope = float(iv_rows[1]["atmIV"] - iv_rows[0]["atmIV"])
+
+        completeness = (len(expiry_rows) / attempted) if attempted else (1.0 if expiry_rows else 0.0)
+
         return {
-            "callVol": call_vol,
-            "putVol": put_vol,
-            "callOI": call_oi,
-            "putOI": put_oi,
+            "source": "yahoo-chain",
+            "symbol": symbol,
+            "spot": spot,
+            "expiriesRequested": len(expiries),
+            "expiriesAnalyzed": len(expiry_rows),
+            "chainCompleteness": round(completeness, 3),
+            "callVol": int(call_vol),
+            "putVol": int(put_vol),
+            "callOI": int(call_oi),
+            "putOI": int(put_oi),
             "putCallVol": (put_vol / call_vol) if call_vol else None,
+            "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "totalVol": int(call_vol + put_vol),
+            "totalOI": int(total_oi),
+            "atmIvTermSlope": iv_term_slope,
+            "expiryRows": expiry_rows,
         }
     except Exception:
         return None
@@ -1743,6 +1863,60 @@ def strict_high_confidence_brier_drift_factor(rows, recent_window=120, conf_floo
     }
 
 
+def high_confidence_strict_rate_drift_factor(rows, recent_window=110, conf_floor=66.0):
+    if not rows or len(rows) < 90:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    base = rows
+
+    def hi_rate(xs):
+        idxs = [i for i, r in enumerate(xs[:-1]) if r.get("confidence") is not None and float(r.get("confidence")) >= conf_floor]
+        if len(idxs) < 10:
+            return None, len(idxs), 0
+        vals = []
+        for i in idxs:
+            out = strict_calibration_outcome_horizon(xs, i)
+            if out is not None:
+                vals.append(float(out))
+        if len(vals) < 8:
+            return None, len(idxs), len(vals)
+        return float(statistics.fmean(vals)), len(idxs), len(vals)
+
+    recent_rate, recent_hi_rows, recent_support = hi_rate(recent)
+    base_rate, base_hi_rows, base_support = hi_rate(base)
+    if recent_rate is None or base_rate is None:
+        return 1.0, {
+            "status": "insufficient-support",
+            "window": len(recent),
+            "confFloor": conf_floor,
+            "recentHighConfidenceRows": recent_hi_rows,
+            "baseHighConfidenceRows": base_hi_rows,
+            "recentSupport": recent_support,
+            "baseSupport": base_support,
+        }
+
+    drift = float(recent_rate) - float(base_rate)
+    if drift >= -0.02:
+        factor = 1.0
+    else:
+        scale = clamp((-0.02 - drift) / 0.18, 0.0, 1.0)
+        factor = clamp(1.0 - (0.16 * scale), 0.84, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(recent),
+        "confFloor": conf_floor,
+        "recentHighConfidenceRows": recent_hi_rows,
+        "baseHighConfidenceRows": base_hi_rows,
+        "recentSupport": recent_support,
+        "baseSupport": base_support,
+        "recentStrictRate": round(recent_rate, 3),
+        "baseStrictRate": round(base_rate, 3),
+        "strictRateDrift": round(drift, 3),
+    }
+
+
 def strict_recent_outcome_drift_factor(rows, recent_window=120):
     if not rows or len(rows) < 70:
         return 1.0, {"status": "insufficient-history"}
@@ -2045,6 +2219,7 @@ def load_confidence_calibration(conn, lookback=260):
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
     hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
     hi_conf_strict_brier_drift_factor, hi_conf_strict_brier_drift_meta = strict_high_confidence_brier_drift_factor(norm, recent_window=len(recent_rows))
+    hi_conf_strict_rate_drift_factor, hi_conf_strict_rate_drift_meta = high_confidence_strict_rate_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
     alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
@@ -2141,6 +2316,15 @@ def load_confidence_calibration(conn, lookback=260):
         # long-run SQLite history, taper fit influence before confidence quality degrades further.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(hi_conf_strict_brier_drift_factor), 0.82, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        # Complementary high-confidence strict-rate drift gate (SQLite-backed):
+        # if recent >=66 confidence runs show weaker strict follow-through vs baseline,
+        # keep confidence calibration conservative.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_rate_drift_factor), 0.84, 1.0),
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -2248,6 +2432,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictBrierMeta"] = hi_conf_strict_brier_meta
         cal["highConfidenceStrictBrierDriftFactor"] = round(hi_conf_strict_brier_drift_factor, 3)
         cal["highConfidenceStrictBrierDriftMeta"] = hi_conf_strict_brier_drift_meta
+        cal["highConfidenceStrictRateDriftFactor"] = round(hi_conf_strict_rate_drift_factor, 3)
+        cal["highConfidenceStrictRateDriftMeta"] = hi_conf_strict_rate_drift_meta
         cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
@@ -2832,6 +3018,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         symbol_diversity_trend=symbol_diversity_trend,
         recent_bucket_share=recent_max_bucket_share_avg,
         bucket_share_trend=max_bucket_share_trend,
+        symbol_coverage_trend=symbol_coverage_trend,
     )
     if symbol_coverage_rate > 0 and coverage_expansion_ok:
         expansion_steps = 0
@@ -5176,50 +5363,87 @@ def main():
         drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
     options_mode = "fallback-proxy"
+    options_state = "OFF"
     options_summary = None
+    options_free_score = 0
     prev_opt = latest_options_flow_snapshot("SLV")
     opt = fetch_yahoo_options_summary("SLV")
     if opt:
         options_mode = "yahoo-chain"
         pcv = opt.get("putCallVol")
-        tot_vol = (opt.get("callVol") or 0) + (opt.get("putVol") or 0)
+        tot_vol = opt.get("totalVol") or 0
+        total_oi = opt.get("totalOI") or ((opt.get("callOI") or 0) + (opt.get("putOI") or 0))
+        completeness = float(opt.get("chainCompleteness") or 0.0)
 
         put_vol_chg = None
         call_vol_chg = None
         put_call_skew_chg = None
+        oi_shift_abs = None
         if prev_opt:
             put_vol_chg = (opt.get("putVol") or 0) - (prev_opt.get("putVol") or 0)
             call_vol_chg = (opt.get("callVol") or 0) - (prev_opt.get("callVol") or 0)
+            prev_oi_total = (prev_opt.get("callOI") or 0) + (prev_opt.get("putOI") or 0)
+            oi_shift_abs = abs(total_oi - prev_oi_total)
             if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
                 put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
 
+        if completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
+            options_state = "ON_FREE"
+        elif completeness > 0.0:
+            options_state = "DEGRADED"
+        else:
+            options_state = "OFF"
+
+        score = 0
+        score += int(clamp(completeness * 35, 0, 35))
+        score += int(clamp((math.log10(max(1, tot_vol)) - 3.5) * 18, 0, 18))
+        score += int(clamp((math.log10(max(1, total_oi)) - 4.5) * 18, 0, 18))
+        score += 12 if isinstance(opt.get("atmIvTermSlope"), (int, float)) else 0
+        score += 10 if isinstance(pcv, (int, float)) else 0
+        score += 7 if isinstance(opt.get("oiSkew"), (int, float)) else 0
+        options_free_score = int(clamp(score, 0, 100))
+
         options_summary = {
             "source": "yahoo-chain",
+            "state": options_state,
+            "freeScore": options_free_score,
             "callVol": opt.get("callVol"),
             "putVol": opt.get("putVol"),
             "callOI": opt.get("callOI"),
             "putOI": opt.get("putOI"),
             "putCallVol": pcv,
+            "oiSkew": opt.get("oiSkew"),
+            "atmIvTermSlope": opt.get("atmIvTermSlope"),
+            "chainCompleteness": completeness,
+            "expiriesRequested": opt.get("expiriesRequested"),
+            "expiriesAnalyzed": opt.get("expiriesAnalyzed"),
             "totalVol": tot_vol,
+            "totalOI": total_oi,
             "deltaVsPrev": {
                 "callVol": call_vol_chg,
                 "putVol": put_vol_chg,
                 "putCallVol": put_call_skew_chg,
+                "oiShiftAbs": oi_shift_abs,
                 "prevTs": prev_opt.get("ts") if prev_opt else None,
             },
         }
 
-        if tot_vol >= 50000 and pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
-            triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
+        # Only treat free-chain options as trigger-grade when state is ON_FREE.
+        if options_state == "ON_FREE":
+            if tot_vol >= 50000 and pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
+                triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
 
-        if tot_vol >= 50000 and put_vol_chg is not None and call_vol_chg is not None:
-            if put_vol_chg >= 25000 and put_vol_chg > max(1, call_vol_chg) * 1.5:
-                triggers.append(f"SLV unusual options activity: put volume jump +{int(put_vol_chg)} vs prior scan")
-            if call_vol_chg >= 25000 and call_vol_chg > max(1, put_vol_chg) * 1.5:
-                triggers.append(f"SLV unusual options activity: call volume jump +{int(call_vol_chg)} vs prior scan")
+            if tot_vol >= 50000 and put_vol_chg is not None and call_vol_chg is not None:
+                if put_vol_chg >= 25000 and put_vol_chg > max(1, call_vol_chg) * 1.5:
+                    triggers.append(f"SLV unusual options activity: put volume jump +{int(put_vol_chg)} vs prior scan")
+                if call_vol_chg >= 25000 and call_vol_chg > max(1, put_vol_chg) * 1.5:
+                    triggers.append(f"SLV unusual options activity: call volume jump +{int(call_vol_chg)} vs prior scan")
 
-        drivers.append(f"SLV options vol C/P: {opt.get('callVol',0)}/{opt.get('putVol',0)}")
-        store_options_flow_snapshot("SLV", "yahoo-chain", opt)
+            if isinstance(oi_shift_abs, (int, float)) and oi_shift_abs >= 120000:
+                triggers.append(f"SLV unusual options activity: OI shock +{int(oi_shift_abs)} contracts vs prior scan")
+
+        drivers.append(f"SLV options[{options_state}] C/P vol {opt.get('callVol',0)}/{opt.get('putVol',0)} | freeScore {options_free_score}")
+        store_options_flow_snapshot("SLV", f"yahoo-chain:{options_state.lower()}", opt)
 
     elif slv and len(slv_hist) >= 6 and slv["volume"]:
         recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
@@ -5231,6 +5455,8 @@ def main():
     if options_summary is None:
         options_summary = {
             "source": "fallback-proxy",
+            "state": "OFF",
+            "freeScore": 0,
             "note": "No live options chain available on this run",
             "deltaVsPrev": {"prevTs": prev_opt.get("ts") if prev_opt else None},
         }
@@ -5241,9 +5467,9 @@ def main():
         raw_conf += 4
     if any("Vol regime shift" in t for t in triggers):
         raw_conf += 3
-    if options_mode != "yahoo-chain":
+    if options_state != "ON_FREE":
         raw_conf -= 5
-        paid_data_gaps.append("Options flow quality limited (using proxy/fallback). Paid OPRA-grade feed would improve sweep/flow accuracy.")
+        paid_data_gaps.append("Options flow quality limited (proxy/fallback or degraded free chain). Paid OPRA-grade feed would improve sweep/flow accuracy.")
     if data_errors:
         raw_conf -= min(6, len(data_errors) * 2)
         paid_data_gaps.append("Data continuity incomplete on some symbols; paid resilient feed would reduce gaps.")
@@ -5325,17 +5551,22 @@ def main():
     leaders, laggards, sampled, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
+    options_status_line = f"Options: {options_state} (mode={options_mode}, score={options_free_score})"
+
     out = {
         "asOf": datetime.now(timezone.utc).isoformat(),
         "trafficLight": light,
         "confidence": conf,
         "topDrivers": top[:3],
+        "optionsStatusLine": options_status_line,
         "triggers": triggers,
         "critical": critical,
         "shouldAlert": should_alert,
         "alertsSentToday": state["alertsSent"],
         "alertCap": ALERT_CAP_PER_DAY,
         "optionsMode": options_mode,
+        "optionsState": options_state,
+        "optionsFreeScore": options_free_score,
         "optionsSummary": options_summary,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
@@ -5351,7 +5582,8 @@ def main():
         "paidDataGaps": paid_data_gaps,
         "confidenceCalibration": cal_meta,
         "notes": [
-            "Lean mode data source: Stooq (free) + Yahoo options best-effort.",
+            options_status_line,
+            "Lean mode data source: Stooq (free) + Yahoo options best-effort (OFF/DEGRADED/ON_FREE state machine).", 
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }
