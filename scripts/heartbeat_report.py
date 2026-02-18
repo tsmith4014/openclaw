@@ -2590,6 +2590,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     symbol_cov_vals = []
     diversity_vals = []
     concentration_vals = []
+    bucket_imbalance_vals = []
+    bucket_share_vals = []
 
     # Preserve per-run ordering so calibration can react to runtime drift,
     # not just absolute averages from SQLite history.
@@ -2626,12 +2628,24 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if rcon_val is not None:
             concentration_vals.append(rcon_val)
 
+        rimb = tuning.get("recentBucketCoverageImbalance")
+        rimb_val = float(rimb) if isinstance(rimb, (int, float)) else None
+        if rimb_val is not None:
+            bucket_imbalance_vals.append(rimb_val)
+
+        rshare = tuning.get("recentMaxBucketShareAvg")
+        rshare_val = float(rshare) if isinstance(rshare, (int, float)) else None
+        if rshare_val is not None:
+            bucket_share_vals.append(rshare_val)
+
         runtime_seq.append({
             "expansionConfidence": ec_val,
             "recentTimeoutRate": rt_val,
             "recentSymbolCoverageRate": rsc_val,
             "recentSymbolDiversityRatio": rsd_val,
             "recentSymbolConcentration": rcon_val,
+            "recentBucketCoverageImbalance": rimb_val,
+            "recentMaxBucketShareAvg": rshare_val,
         })
 
     if support < 10:
@@ -2642,6 +2656,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_symbol_cov = statistics.fmean(symbol_cov_vals) if symbol_cov_vals else None
     avg_recent_symbol_div = statistics.fmean(diversity_vals) if diversity_vals else None
     avg_recent_symbol_conc = statistics.fmean(concentration_vals) if concentration_vals else None
+    avg_recent_bucket_imbalance = statistics.fmean(bucket_imbalance_vals) if bucket_imbalance_vals else None
+    avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
 
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
@@ -2659,12 +2675,20 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_symbol_conc, (int, float)) and avg_recent_symbol_conc > 0.19:
         scale = clamp((float(avg_recent_symbol_conc) - 0.19) / 0.10, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if isinstance(avg_recent_bucket_imbalance, (int, float)) and avg_recent_bucket_imbalance > 0.24:
+        scale = clamp((float(avg_recent_bucket_imbalance) - 0.24) / 0.16, 0.0, 1.0)
+        factor *= (1.0 - (0.07 * scale))
+    if isinstance(avg_recent_bucket_share, (int, float)) and avg_recent_bucket_share > 0.53:
+        scale = clamp((float(avg_recent_bucket_share) - 0.53) / 0.10, 0.0, 1.0)
+        factor *= (1.0 - (0.07 * scale))
 
     drift_timeout = None
     drift_symbol_cov = None
     drift_symbol_div = None
     drift_symbol_conc = None
     drift_exp_conf = None
+    drift_bucket_imbalance = None
+    drift_bucket_share = None
     if len(runtime_seq) >= 12:
         split = max(6, len(runtime_seq) // 2)
         older = runtime_seq[:split]
@@ -2684,6 +2708,10 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_conc = _avg_metric(newer, "recentSymbolConcentration")
         old_ec = _avg_metric(older, "expansionConfidence")
         new_ec = _avg_metric(newer, "expansionConfidence")
+        old_imb = _avg_metric(older, "recentBucketCoverageImbalance")
+        new_imb = _avg_metric(newer, "recentBucketCoverageImbalance")
+        old_share = _avg_metric(older, "recentMaxBucketShareAvg")
+        new_share = _avg_metric(newer, "recentMaxBucketShareAvg")
 
         if isinstance(old_timeout, (int, float)) and isinstance(new_timeout, (int, float)):
             drift_timeout = float(new_timeout) - float(old_timeout)
@@ -2705,6 +2733,16 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_symbol_conc > 0.03:
                 scale = clamp((drift_symbol_conc - 0.03) / 0.12, 0.0, 1.0)
                 factor *= (1.0 - (0.06 * scale))
+        if isinstance(old_imb, (int, float)) and isinstance(new_imb, (int, float)):
+            drift_bucket_imbalance = float(new_imb) - float(old_imb)
+            if drift_bucket_imbalance > 0.03:
+                scale = clamp((drift_bucket_imbalance - 0.03) / 0.14, 0.0, 1.0)
+                factor *= (1.0 - (0.06 * scale))
+        if isinstance(old_share, (int, float)) and isinstance(new_share, (int, float)):
+            drift_bucket_share = float(new_share) - float(old_share)
+            if drift_bucket_share > 0.03:
+                scale = clamp((drift_bucket_share - 0.03) / 0.12, 0.0, 1.0)
+                factor *= (1.0 - (0.05 * scale))
         if isinstance(old_ec, (int, float)) and isinstance(new_ec, (int, float)):
             drift_exp_conf = float(new_ec) - float(old_ec)
             if drift_exp_conf < -0.05:
@@ -2721,10 +2759,14 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSymbolCoverageRate": round(avg_recent_symbol_cov, 3) if isinstance(avg_recent_symbol_cov, (int, float)) else None,
         "recentSymbolDiversityRatio": round(avg_recent_symbol_div, 3) if isinstance(avg_recent_symbol_div, (int, float)) else None,
         "recentSymbolConcentration": round(avg_recent_symbol_conc, 3) if isinstance(avg_recent_symbol_conc, (int, float)) else None,
+        "recentBucketCoverageImbalance": round(avg_recent_bucket_imbalance, 3) if isinstance(avg_recent_bucket_imbalance, (int, float)) else None,
+        "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
         "driftSymbolDiversity": round(drift_symbol_div, 3) if isinstance(drift_symbol_div, (int, float)) else None,
         "driftSymbolConcentration": round(drift_symbol_conc, 3) if isinstance(drift_symbol_conc, (int, float)) else None,
+        "driftBucketCoverageImbalance": round(drift_bucket_imbalance, 3) if isinstance(drift_bucket_imbalance, (int, float)) else None,
+        "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
         "driftExpansionConfidence": round(drift_exp_conf, 3) if isinstance(drift_exp_conf, (int, float)) else None,
     }
 
@@ -4169,14 +4211,29 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     # Keep bucket-level symbol rotation balanced before timeout pressure rises.
     if timeout_rate <= 0.20 and isinstance(recent_bucket_coverage_imbalance, (int, float)):
+        healthy_recovery = (
+            timeout_rate <= 0.08
+            and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.10)
+            and processed_ratio >= 0.72
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.70)
+            and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.78)
+            and (not isinstance(recent_symbol_concentration, (int, float)) or recent_symbol_concentration <= 0.20)
+        )
         if recent_bucket_coverage_imbalance >= 0.32:
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
             soft_budget_util = min(soft_budget_util, 0.80)
-            target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.6) if avg_attempted > 0 else target - 1))
+            if healthy_recovery:
+                # Keep enough breadth attempts in healthy low-timeout regimes so
+                # imbalanced buckets can catch up without reintroducing timeout risk.
+                target = max(target, min(ceiling, 8))
+            else:
+                target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.6) if avg_attempted > 0 else target - 1))
             min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
         elif recent_bucket_coverage_imbalance >= 0.24:
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
             soft_budget_util = min(soft_budget_util, 0.83)
+            if healthy_recovery:
+                target = max(target, min(ceiling, 8))
 
     # If recent bucket-level symbol rotation is imbalanced, trim throughput slightly
     # so interleaving can recover breadth without drifting into timeout-heavy scans.

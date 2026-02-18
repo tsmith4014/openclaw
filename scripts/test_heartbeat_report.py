@@ -1070,6 +1070,47 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertGreater(meta.get("driftTimeoutRate", 0.0), 0.05)
         self.assertLess(meta.get("driftSymbolCoverage", 0.0), -0.04)
 
+    def test_recent_runtime_tuning_quality_factor_tracks_bucket_imbalance_and_share_drift(self):
+        rows = []
+        for _ in range(40):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.70,
+                    "recentTimeoutRate": 0.06,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.83,
+                    "recentSymbolConcentration": 0.13,
+                    "recentBucketCoverageImbalance": 0.20,
+                    "recentMaxBucketShareAvg": 0.49,
+                },
+            })
+        for _ in range(40):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.60,
+                    "recentTimeoutRate": 0.12,
+                    "recentSymbolCoverageRate": 0.70,
+                    "recentSymbolDiversityRatio": 0.75,
+                    "recentSymbolConcentration": 0.19,
+                    "recentBucketCoverageImbalance": 0.34,
+                    "recentMaxBucketShareAvg": 0.57,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("driftBucketCoverageImbalance", 0.0), 0.05)
+        self.assertGreater(meta.get("driftMaxBucketShare", 0.0), 0.05)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
