@@ -254,6 +254,22 @@ class RotatingBatchTests(unittest.TestCase):
         self.assertEqual(len(b), 9)
         self.assertEqual(b[0][0], "NDX")
 
+    def test_strong_coverage_bias_gets_two_slot_rescue_floor(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 8,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 0,
+            "universeTimeoutStreak": 0,
+            "universeCoverageBias": {"SPX": -2, "NDX": 2, "R3K": 0},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertGreaterEqual(counts["NDX"], 2)
+        self.assertEqual(sum(counts.values()), 8)
+
     def test_rotating_batch_respects_target_size(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -785,6 +801,47 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertIsNotNone(meta.get("effectiveBrier"))
         self.assertTrue(0.18 <= meta.get("effectiveBrier") <= 0.28)
         self.assertTrue(40 <= adjusted <= 85)
+
+    def test_alert_only_pressure_factor_damps_when_alert_only_history_is_heavy(self):
+        rows = []
+        for i in range(80):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+        for i in range(25):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 3 == 0 else 0,
+                "critical": 0,
+                "should_alert": 1,
+            })
+
+        factor, meta = hr.alert_only_pressure_factor(rows)
+        self.assertLess(factor, 0.85)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_calibration_alert_only_pressure_factor_marks_weak_signal(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.04,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "alertOnlyPressureFactor": 0.64,
+            "alertOnlyPressureMeta": {"status": "ok", "support": 40},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertEqual(meta.get("calAlertOnlyPressureFactor"), 0.64)
+        self.assertLessEqual(adjusted, 68)
 
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []

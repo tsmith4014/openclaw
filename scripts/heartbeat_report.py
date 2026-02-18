@@ -101,6 +101,12 @@ CALIBRATION_HI_CONF_STRICT_BRIER_GOOD = 0.22
 CALIBRATION_HI_CONF_STRICT_BRIER_WEAK = 0.31
 CALIBRATION_STRICT_SHARE_DRIFT_FREE = -0.03
 CALIBRATION_STRICT_SHARE_DRIFT_MAX = -0.18
+CALIBRATION_ALERT_ONLY_PRESSURE_START = 0.42
+CALIBRATION_ALERT_ONLY_PRESSURE_MAX = 0.78
+CALIBRATION_ALERT_ONLY_PRESSURE_MAX_DAMP = 0.22
+CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_START = 0.50
+CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX = 0.86
+CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX_DAMP = 0.16
 
 RUNTIME_FALLBACK_THIN_SAMPLE_RUNS = 14
 RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
@@ -683,6 +689,25 @@ def build_rotating_batch(state):
                 donor = donors[0]
                 alloc[donor] -= 1
                 alloc[b] += 1
+
+    # Coverage-bias rescue floor: in calm regimes, ensure strongly under-rotated
+    # buckets receive at least two slots so broader symbol coverage can recover
+    # without increasing total batch size.
+    if timeout_streak < 2 and budget_pressure < 3 and target_batch >= (len(bucket_names) * UNIVERSE_MIN_ATTEMPTS_PER_BUCKET):
+        for rescue_bucket in [b for b in bucket_names if int(cov_bias.get(b, 0)) >= 2 and alloc.get(b, 0) < 2]:
+            while alloc.get(rescue_bucket, 0) < 2:
+                donors = sorted(
+                    (
+                        b for b in bucket_names
+                        if b != rescue_bucket and alloc.get(b, 0) > 1
+                    ),
+                    key=lambda b: (int(cov_bias.get(b, 0)), -alloc.get(b, 0)),
+                )
+                if not donors:
+                    break
+                donor = donors[0]
+                alloc[donor] -= 1
+                alloc[rescue_bucket] += 1
 
     fail_streak = state.get("universeBucketFailStreak", {})
     healthy = [b for b in bucket_names if int(fail_streak.get(b, 0)) < UNIVERSE_BUCKET_FAIL_STREAK_COOLDOWN]
@@ -1728,6 +1753,64 @@ def strict_recent_outcome_volatility_factor(rows, recent_window=120):
     }
 
 
+def alert_only_pressure_factor(rows, hi_conf_threshold=64):
+    if not rows or len(rows) < 24:
+        return 1.0, {
+            "status": "insufficient-history",
+            "support": len(rows) if rows else 0,
+            "hiConfSupport": 0,
+        }
+
+    alert_rows = [r for r in rows if (r.get("should_alert", 0) or 0) == 1]
+    support = len(alert_rows)
+    if support < 10:
+        return 1.0, {
+            "status": "insufficient-alert-support",
+            "support": support,
+            "hiConfSupport": 0,
+        }
+
+    alert_only = [r for r in alert_rows if strict_calibration_outcome(r) <= 0.0]
+    alert_only_share = (len(alert_only) / float(support)) if support > 0 else 0.0
+
+    hi_rows = [r for r in alert_rows if isinstance(r.get("confidence"), (int, float)) and float(r.get("confidence")) >= hi_conf_threshold]
+    hi_support = len(hi_rows)
+    hi_alert_only_share = None
+    if hi_support > 0:
+        hi_alert_only = [r for r in hi_rows if strict_calibration_outcome(r) <= 0.0]
+        hi_alert_only_share = len(hi_alert_only) / float(hi_support)
+
+    base_penalty_scale = clamp(
+        (alert_only_share - CALIBRATION_ALERT_ONLY_PRESSURE_START)
+        / max(1e-9, (CALIBRATION_ALERT_ONLY_PRESSURE_MAX - CALIBRATION_ALERT_ONLY_PRESSURE_START)),
+        0.0,
+        1.0,
+    )
+    factor = 1.0 - (CALIBRATION_ALERT_ONLY_PRESSURE_MAX_DAMP * base_penalty_scale)
+
+    hi_penalty_scale = 0.0
+    if isinstance(hi_alert_only_share, (int, float)) and hi_support >= 8:
+        hi_penalty_scale = clamp(
+            (float(hi_alert_only_share) - CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_START)
+            / max(1e-9, (CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX - CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_START)),
+            0.0,
+            1.0,
+        )
+        factor -= (CALIBRATION_HI_CONF_ALERT_ONLY_PRESSURE_MAX_DAMP * hi_penalty_scale)
+
+    factor = clamp(factor, 0.62, 1.0)
+    return factor, {
+        "status": "ok",
+        "support": support,
+        "alertOnlyShare": round(alert_only_share, 3),
+        "hiConfSupport": hi_support,
+        "hiConfThreshold": hi_conf_threshold,
+        "hiConfAlertOnlyShare": round(float(hi_alert_only_share), 3) if isinstance(hi_alert_only_share, (int, float)) else None,
+        "basePenalty": round(base_penalty_scale, 3),
+        "hiPenalty": round(hi_penalty_scale, 3),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1786,6 +1869,7 @@ def load_confidence_calibration(conn, lookback=260):
     hi_conf_strict_brier_factor, hi_conf_strict_brier_meta = strict_high_confidence_brier_factor(recent_rows)
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
+    alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
 
     # SQLite confidence-bin coverage checks:
     # - recent window guards against short-regime overfit
@@ -1890,6 +1974,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # If recent SQLite alerts are mostly alert-only (without trigger/critical follow-through),
+        # keep confidence calibration conservative to improve realized signal quality.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(alert_only_factor), 0.62, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1926,6 +2018,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
         cal["strictRecentOutcomeVolatilityMeta"] = strict_recent_volatility_meta
+        cal["alertOnlyPressureFactor"] = round(alert_only_factor, 3)
+        cal["alertOnlyPressureMeta"] = alert_only_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
@@ -4296,6 +4390,11 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Loader-level strict drift gate is useful when row history isn't available at apply time.
         fit_factor *= clamp(float(cal_strict_recent_outcome_drift_factor), 0.72, 1.0)
 
+    cal_alert_only_pressure_factor = cal.get("alertOnlyPressureFactor")
+    if isinstance(cal_alert_only_pressure_factor, (int, float)):
+        # Loader-level SQLite alert-only pressure guard for confidence quality.
+        fit_factor *= clamp(float(cal_alert_only_pressure_factor), 0.62, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -4382,6 +4481,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_evidence_factor < 0.58
         or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
         or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
+        or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -4525,6 +4625,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentStrictBrierPenaltyBrier": cal.get("recentStrictBrierPenaltyBrier") if isinstance(cal, dict) else None,
         "calStrictRecentOutcomeDriftFactor": round(cal_strict_recent_outcome_drift_factor, 3) if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)) else None,
         "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
+        "calAlertOnlyPressureFactor": round(cal_alert_only_pressure_factor, 3) if isinstance(cal_alert_only_pressure_factor, (int, float)) else None,
+        "calAlertOnlyPressureMeta": cal.get("alertOnlyPressureMeta") if isinstance(cal, dict) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),
