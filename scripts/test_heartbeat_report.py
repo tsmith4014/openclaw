@@ -1895,6 +1895,34 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLess(meta.get("calStrictShareDriftFactor", 1.0), 1.0)
         self.assertLessEqual(adjusted, 67)
 
+    def test_load_confidence_calibration_high_conf_strict_share_factor_damps_alert_only_pockets(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Build enough high-confidence support, but keep strict share weak.
+        for i in range(180):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (66 + (i % 3), 1 if i % 6 == 0 else 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=180)
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("recentHighConfidenceStrictShare", 1.0), 0.30)
+        self.assertLess(cal.get("recentHighConfidenceStrictShareFactor", 1.0), 0.8)
+
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")
         cur = conn.cursor()
@@ -2198,6 +2226,39 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertLess(tuning.get("timeoutRate", 1.0), 0.15)
         self.assertGreaterEqual(tuning.get("recentBucketCoverageImbalance", 0.0), 0.34)
         self.assertLessEqual(tuning.get("recommendedBatchSize", 10), 9)
+
+    def test_runtime_tuning_joint_timeout_and_bucket_imbalance_guardrail_tightens_share(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-16T11:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 10,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 6, "NDX": 1, "R3K": 1},
+                    "bucketHits": {"SPX": 4, "NDX": 1, "R3K": 1},
+                    "timedOut": True if i % 4 == 0 else False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.7,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            spx_names = ["JPM", "XOM", "UNH", "JNJ", "LLY", "HD", "PG", "V"]
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, spx_names[i % len(spx_names)], 0.4, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.2, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.2, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertGreaterEqual(tuning.get("recentTimeoutRate", 0.0), 0.10)
+        self.assertGreaterEqual(tuning.get("recentBucketCoverageImbalance", 0.0), 0.30)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.43)
 
     def test_runtime_tuning_boosts_undercovered_bucket_when_budget_is_healthy(self):
         conn = hr.sqlite3.connect(":memory:")

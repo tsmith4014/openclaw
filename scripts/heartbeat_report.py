@@ -1933,6 +1933,14 @@ def load_confidence_calibration(conn, lookback=260):
         and ((r.get("trigger_count", 0) or 0) > 0 or int(r.get("critical", 0) or 0) == 1)
     )
     recent_high_conf_strict_support_factor = clamp(recent_high_conf_strict_support / 12.0, 0.58, 1.0)
+    # Absolute support can look adequate in larger windows while strict quality share
+    # is still weak; add a share gate so high-confidence calibration tracks realized quality.
+    recent_high_conf_strict_share = (
+        (recent_high_conf_strict_support / float(recent_high_conf_support))
+        if recent_high_conf_support > 0
+        else 0.0
+    )
+    recent_high_conf_strict_share_factor = clamp((recent_high_conf_strict_share - 0.20) / 0.50, 0.56, 1.0)
 
     global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
@@ -2080,6 +2088,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Share-based gate: even with enough absolute rows, a weak strict share in
+        # high-confidence history should damp fit influence.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_high_conf_strict_share_factor), 0.56, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2116,6 +2132,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
         cal["recentHighConfidenceStrictSupportFactor"] = round(recent_high_conf_strict_support_factor, 3)
+        cal["recentHighConfidenceStrictShare"] = round(recent_high_conf_strict_share, 3)
+        cal["recentHighConfidenceStrictShareFactor"] = round(recent_high_conf_strict_share_factor, 3)
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -3055,6 +3073,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
             ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
         elif recent_bucket_coverage_imbalance >= 0.26:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.6) if avg_attempted > 0 else target - 1))
+
+    # Joint stress guardrail: when recent bucket imbalance remains elevated and
+    # recent timeout drift is non-trivial, keep per-bucket share tighter and
+    # slow expansion to protect runtime while breadth recovers.
+    if (
+        isinstance(recent_bucket_coverage_imbalance, (int, float))
+        and recent_bucket_coverage_imbalance >= 0.30
+        and isinstance(recent_timeout_rate, (int, float))
+        and recent_timeout_rate >= 0.10
+    ):
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.43)
+        soft_budget_util = min(soft_budget_util, 0.79)
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_processed - 0.8) if avg_processed > 0 else target - 1))
 
     total_attempts = sum(attempts.values())
     coverage_bias = {}
