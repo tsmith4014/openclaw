@@ -3128,7 +3128,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
         and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
         and processed_ratio >= 0.70
     ):
-        recommended_batch_size = max(recommended_batch_size, min(ceiling, max(7, int(round(avg_attempted)))))
+        coverage_floor = 7
+        # When global symbol coverage is still lagging but runtime remains healthy,
+        # keep one extra slot so interleaving can rotate into previously unseen names
+        # without loosening timeout guardrails.
+        if (
+            isinstance(symbol_coverage_rate, (int, float))
+            and symbol_coverage_rate < 0.78
+            and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.80)
+            and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.08)
+        ):
+            coverage_floor = 8
+        recommended_batch_size = max(recommended_batch_size, min(ceiling, max(coverage_floor, int(round(avg_attempted)))))
         deepen_cap = min(deepen_cap, max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
         recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
         soft_budget_util = min(soft_budget_util, 0.82)
@@ -4835,6 +4846,28 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
             "baseBlendWeight": round(base_w, 3),
         }
 
+    # Weight-aware strict support gate: if blended calibration leans heavily on
+    # the recent window but newest high-confidence strict evidence is thin, damp
+    # fit influence to reduce optimistic drift.
+    weighted_strict_support_factor = 1.0
+    weighted_strict_support_meta = {"status": "n/a"}
+    recent_window_strict_support = cal.get("recentWindowHighConfidenceStrictSupport")
+    if (
+        cal.get("mode") == "blended-base-recent"
+        and isinstance(recent_window_strict_support, (int, float))
+    ):
+        recent_w = float(blend_weights.get("recent", 0.5))
+        if recent_w >= 0.40:
+            support_floor = 7.0 + (7.0 * clamp((recent_w - 0.40) / 0.60, 0.0, 1.0))
+            weighted_strict_support_factor = clamp(float(recent_window_strict_support) / support_floor, 0.62, 1.0)
+            fit_factor *= weighted_strict_support_factor
+            weighted_strict_support_meta = {
+                "status": "ok",
+                "recentWindowHighConfidenceStrictSupport": int(recent_window_strict_support),
+                "recentBlendWeight": round(recent_w, 3),
+                "supportFloor": round(support_floor, 2),
+            }
+
     status = "ok"
     if (
         cal.get("slope", 0.0) <= 0
@@ -4869,6 +4902,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_empirical_factor < 0.58
         or recent_regime_quality_factor < 0.58
         or window_support_factor < 0.58
+        or weighted_strict_support_factor < 0.64
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
         status = "weak-signal"
@@ -4964,6 +4998,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "stabilityFactor": round(stability_factor, 3),
         "windowSupportFactor": round(window_support_factor, 3),
         "windowSupportMeta": window_support_meta,
+        "weightedStrictSupportFactor": round(weighted_strict_support_factor, 3),
+        "weightedStrictSupportMeta": weighted_strict_support_meta,
         "monotonicityFactor": round(monotonicity_factor, 3),
         "monotonicityMeta": monotonicity_meta,
         "binCoverageFactor": round(bin_coverage_factor, 3),

@@ -769,6 +769,30 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("windowSupportMeta", {}).get("status"), "ok")
         self.assertLessEqual(adjusted, 66)
 
+    def test_weighted_strict_support_factor_damps_thin_recent_strict_support(self):
+        cal = {
+            "slope": 0.08,
+            "intercept": 0.05,
+            "samples": 150,
+            "effectiveSamples": 95.0,
+            "baseEffectiveSamples": 130.0,
+            "recentEffectiveSamples": 26.0,
+            "observedRate": 0.56,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.11,
+            "brier": 0.19,
+            "recentBrier": 0.18,
+            "mode": "blended-base-recent",
+            "blendWeights": {"base": 0.35, "recent": 0.65},
+            "blendDiagnostics": {"slopeDelta": 0.01, "liftDelta": 0.02, "brierDelta": 0.01},
+            "recentWindowHighConfidenceStrictSupport": 5,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(67, cal, rows=[])
+        self.assertLess(meta.get("weightedStrictSupportFactor", 1.0), 0.8)
+        self.assertEqual(meta.get("weightedStrictSupportMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 67)
+
     def test_weak_or_inverted_fit_is_damped(self):
         cal = {
             "slope": -0.01,
@@ -4442,6 +4466,54 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertEqual(meta.get("calRecentWindowHighConfidenceSupportFactor"), 0.62)
         self.assertEqual(meta.get("calRecentWindowHighConfidenceStrictShareFactor"), 0.59)
         self.assertLessEqual(adjusted, 68)
+
+    def test_runtime_tuning_coverage_recovery_uses_higher_floor_when_global_coverage_lags(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute(
+            "CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)"
+        )
+
+        # Healthy runtime with low timeouts, but symbol rotation coverage remains low.
+        # Use stable repeated sampled names to keep global coverage under the recovery threshold.
+        repeated = [
+            {"ticker": "JPM", "bucket": "SPX", "r1": 0.4, "score": 1},
+            {"ticker": "XOM", "bucket": "SPX", "r1": 0.2, "score": 0},
+            {"ticker": "AAPL", "bucket": "NDX", "r1": 0.3, "score": 1},
+            {"ticker": "NVDA", "bucket": "NDX", "r1": 0.5, "score": 1},
+            {"ticker": "URI", "bucket": "R3K", "r1": -0.1, "score": 0},
+            {"ticker": "GDX", "bucket": "R3K", "r1": -0.2, "score": -1},
+        ]
+        for i in range(18):
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.1,
+                    "scanBudgetSec": 3.6,
+                },
+                "universeSampled": repeated,
+            }
+            ts = f"2026-02-18T0{i//6}:{i%60:02d}:00Z"
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for row in repeated:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, row["ticker"], row["r1"], row["score"], f"sample:{row['bucket']}"),
+                )
+
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.78)
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 8)
+        conn.close()
 
     def test_runtime_tuning_coverage_recovery_mode_limits_deepen_and_share(self):
         conn = hr.sqlite3.connect(":memory:")
