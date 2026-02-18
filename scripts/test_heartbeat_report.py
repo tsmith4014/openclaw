@@ -438,6 +438,44 @@ class RotatingBatchTests(unittest.TestCase):
             hr.time.monotonic = original_monotonic
             hr.build_rotating_batch = original_build_rotating_batch
 
+    def test_soft_stop_waits_for_min_hit_breadth_in_calm_regime(self):
+        original_parse_quote = hr.parse_quote
+        original_monotonic = hr.time.monotonic
+        try:
+            ndx_syms = set(hr.UNIVERSE_BUCKETS.get("NDX", {}).values())
+            r3k_syms = set(hr.UNIVERSE_BUCKETS.get("R3K", {}).values())
+
+            def flaky_quote(sym, timeout=2.5):
+                if sym in ndx_syms or sym in r3k_syms:
+                    return None
+                return {
+                    "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.4, "volume": 1000.0
+                }
+
+            hr.parse_quote = flaky_quote
+            ticks = {"n": 0}
+
+            def fake_monotonic():
+                ticks["n"] += 1
+                return ticks["n"] * 0.18
+
+            hr.time.monotonic = fake_monotonic
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 9,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeSoftBudgetUtilization": 0.45,
+            }
+            _, _, _, meta = hr.analyze_universe_batch(state)
+            self.assertFalse(meta.get("softBudgetStop"))
+            self.assertLess(sum(1 for v in meta.get("bucketHits", {}).values() if v > 0), 2)
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.time.monotonic = original_monotonic
+
     def test_stressed_low_reliability_bucket_cap_is_tighter(self):
         original_parse_quote = hr.parse_quote
         try:
@@ -1922,6 +1960,41 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertIsNotNone(cal)
         self.assertLess(cal.get("recentHighConfidenceStrictShare", 1.0), 0.30)
         self.assertLess(cal.get("recentHighConfidenceStrictShareFactor", 1.0), 0.8)
+
+    def test_load_confidence_calibration_recent_window_high_conf_strict_gates_damp_new_weak_regime(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER
+            )
+            """
+        )
+
+        # Older history: decent strict follow-through at high confidence.
+        for i in range(120):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (66 + (i % 3), 1 if i % 3 == 0 else 0, 0, 1),
+            )
+
+        # Newest window: mostly alert-only high-confidence rows.
+        for i in range(70):
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert) VALUES (?, ?, ?, ?)",
+                (67, 1 if i % 14 == 0 else 0, 0, 1),
+            )
+        conn.commit()
+
+        cal, _ = hr.load_confidence_calibration(conn, lookback=190)
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("recentWindowHighConfidenceSupportFactor", 1.0), 0.95)
+        self.assertLess(cal.get("recentWindowHighConfidenceStrictShareFactor", 1.0), 0.9)
 
     def test_runtime_tuning_fallback_prefers_recent_runs_when_budget_match_thin(self):
         conn = hr.sqlite3.connect(":memory:")

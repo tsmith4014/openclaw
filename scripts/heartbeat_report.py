@@ -964,7 +964,16 @@ def analyze_universe_batch(state):
         # Soft-stop before hard timeout once each active bucket has at least one look.
         # Use active-batch buckets rather than full universe so stress pre-caps don't block stops.
         bucket_coverage_ok = all(bucket_attempts.get(b, 0) >= required_attempts_by_bucket.get(b, 1) for b in required_buckets)
-        if bucket_coverage_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
+
+        # In calm regimes, avoid exiting too early when coverage has attempts but very few
+        # successful quotes. This keeps symbol rotation broader without relaxing timeout caps.
+        hit_bucket_count = sum(1 for b in required_buckets if bucket_hits.get(b, 0) > 0)
+        min_hit_buckets = max(1, int(math.ceil(len(required_buckets) * 0.67)))
+        coverage_quality_ok = (hit_bucket_count >= min_hit_buckets)
+        if pressure >= 1 or timeout_streak >= 1:
+            coverage_quality_ok = True
+
+        if bucket_coverage_ok and coverage_quality_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
 
@@ -1942,6 +1951,30 @@ def load_confidence_calibration(conn, lookback=260):
     )
     recent_high_conf_strict_share_factor = clamp((recent_high_conf_strict_share - 0.20) / 0.50, 0.56, 1.0)
 
+    # Extra recency gate from SQLite history: even when total support is adequate,
+    # thin strict follow-through in the newest high-confidence rows should keep
+    # calibration conservative until quality improves.
+    recent_hi_window_rows = recent_rows[-90:] if len(recent_rows) > 90 else recent_rows
+    recent_hi_window_support = sum(
+        1
+        for r in recent_hi_window_rows
+        if isinstance(r.get("confidence"), (int, float)) and float(r.get("confidence")) >= 64.0
+    )
+    recent_hi_window_strict_support = sum(
+        1
+        for r in recent_hi_window_rows
+        if isinstance(r.get("confidence"), (int, float))
+        and float(r.get("confidence")) >= 64.0
+        and ((r.get("trigger_count", 0) or 0) > 0 or int(r.get("critical", 0) or 0) == 1)
+    )
+    recent_hi_window_support_factor = clamp(recent_hi_window_strict_support / 12.0, 0.55, 1.0)
+    recent_hi_window_strict_share = (
+        (recent_hi_window_strict_support / float(recent_hi_window_support))
+        if recent_hi_window_support > 0
+        else 0.0
+    )
+    recent_hi_window_strict_share_factor = clamp((recent_hi_window_strict_share - 0.18) / 0.52, 0.55, 1.0)
+
     global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     strict_share_drift = recent_strict_share - global_strict_share
@@ -2096,6 +2129,19 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Newest high-confidence rows get an extra strict-support gate so stale
+        # history cannot mask recent quality decay in SQLite calibration.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_hi_window_support_factor), 0.55, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_hi_window_strict_share_factor), 0.55, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2134,6 +2180,11 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentHighConfidenceStrictSupportFactor"] = round(recent_high_conf_strict_support_factor, 3)
         cal["recentHighConfidenceStrictShare"] = round(recent_high_conf_strict_share, 3)
         cal["recentHighConfidenceStrictShareFactor"] = round(recent_high_conf_strict_share_factor, 3)
+        cal["recentWindowHighConfidenceSupport"] = int(recent_hi_window_support)
+        cal["recentWindowHighConfidenceStrictSupport"] = int(recent_hi_window_strict_support)
+        cal["recentWindowHighConfidenceStrictShare"] = round(recent_hi_window_strict_share, 3)
+        cal["recentWindowHighConfidenceSupportFactor"] = round(recent_hi_window_support_factor, 3)
+        cal["recentWindowHighConfidenceStrictShareFactor"] = round(recent_hi_window_strict_share_factor, 3)
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
