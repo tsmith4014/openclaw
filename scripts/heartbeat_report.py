@@ -1923,6 +1923,17 @@ def load_confidence_calibration(conn, lookback=260):
     recent_high_conf_support = sum(1 for r in recent_rows if isinstance(r.get("confidence"), (int, float)) and float(r.get("confidence")) >= 64.0)
     recent_high_conf_support_factor = clamp(recent_high_conf_support / 24.0, 0.62, 1.0)
 
+    # Quality-first gate: high-confidence rows should include adequate strict
+    # trigger/critical evidence, not just alert-only marks.
+    recent_high_conf_strict_support = sum(
+        1
+        for r in recent_rows
+        if isinstance(r.get("confidence"), (int, float))
+        and float(r.get("confidence")) >= 64.0
+        and ((r.get("trigger_count", 0) or 0) > 0 or int(r.get("critical", 0) or 0) == 1)
+    )
+    recent_high_conf_strict_support_factor = clamp(recent_high_conf_strict_support / 12.0, 0.58, 1.0)
+
     global_strict_share = strict_signal_share(norm)
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     strict_share_drift = recent_strict_share - global_strict_share
@@ -2061,6 +2072,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Additional strict-support gate for high-confidence rows: if few high-confidence
+        # points are backed by trigger/critical evidence, keep fit conservative.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_high_conf_strict_support_factor), 0.58, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -2095,6 +2114,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictBrierMeta"] = hi_conf_strict_brier_meta
         cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
+        cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
+        cal["recentHighConfidenceStrictSupportFactor"] = round(recent_high_conf_strict_support_factor, 3)
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -2362,7 +2383,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # aggressively when budget-matched evidence is still thin.
     expansion_sample_factor = clamp(run_count / 18.0, 0.55, 1.0)
     expansion_budget_factor = clamp(0.70 + (0.30 * budget_match_ratio), 0.70, 1.0)
-    expansion_confidence = clamp(expansion_sample_factor * expansion_budget_factor, 0.50, 1.0)
+
+    # Runtime-quality factor: broadening rotation should stay conservative when
+    # timeout pressure is already elevated in SQLite history.
+    expansion_runtime_factor = clamp(1.0 - max(0.0, timeout_rate - 0.08) * 1.25, 0.62, 1.0)
+
+    expansion_confidence = clamp(expansion_sample_factor * expansion_budget_factor * expansion_runtime_factor, 0.50, 1.0)
 
     # React faster when timeout pressure rises in the most recent slice of history.
     recent_window = min(10, run_count)
@@ -2827,6 +2853,21 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif recent_symbol_concentration >= 0.16:
             target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, (avg_attempted - 0.4) if avg_attempted > 0 else target - 1))
 
+    # Expansion confidence should also reflect rotation quality in recent SQLite history.
+    if isinstance(avg_elapsed_ratio, (int, float)):
+        elapsed_expansion_factor = clamp(1.0 - max(0.0, float(avg_elapsed_ratio) - 0.80) * 1.35, 0.72, 1.0)
+        expansion_runtime_factor *= elapsed_expansion_factor
+        expansion_confidence *= elapsed_expansion_factor
+    if isinstance(recent_symbol_concentration, (int, float)):
+        concentration_expansion_factor = clamp(1.0 - max(0.0, float(recent_symbol_concentration) - 0.17) * 2.0, 0.74, 1.0)
+        expansion_runtime_factor *= concentration_expansion_factor
+        expansion_confidence *= concentration_expansion_factor
+    if isinstance(recent_symbol_diversity_ratio, (int, float)):
+        diversity_expansion_factor = clamp(0.86 + (float(recent_symbol_diversity_ratio) * 0.20), 0.78, 1.0)
+        expansion_runtime_factor *= diversity_expansion_factor
+        expansion_confidence *= diversity_expansion_factor
+    expansion_confidence = clamp(expansion_confidence, 0.50, 1.0)
+
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
     # before timeout rates spike so breadth can recover without hard budget failures.
     symbol_rotation_soft_stress = False
@@ -3158,6 +3199,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "budgetMatchRatio": round(budget_match_ratio, 3),
         "budgetMatchMode": budget_match_mode,
         "expansionConfidence": round(expansion_confidence, 3),
+        "expansionRuntimeFactor": round(clamp(expansion_runtime_factor, 0.50, 1.0), 3),
         "scanBudgetSec": round(current_budget, 3),
     }
 
@@ -4504,6 +4546,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # Loader-level drift guard: if recent alert-only share worsened vs baseline,
         # taper fit influence to reduce false precision in changing regimes.
         fit_factor *= clamp(float(cal_alert_only_drift_factor), 0.82, 1.0)
+
+    cal_recent_hi_conf_strict_support_factor = cal.get("recentHighConfidenceStrictSupportFactor")
+    if isinstance(cal_recent_hi_conf_strict_support_factor, (int, float)):
+        # Loader-level strict support gate: high-confidence fit should be limited
+        # when nearby strict trigger/critical support is thin.
+        fit_factor *= clamp(float(cal_recent_hi_conf_strict_support_factor), 0.58, 1.0)
 
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
