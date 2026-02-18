@@ -49,6 +49,40 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertLess(drifted, 0.9)
         self.assertGreaterEqual(drifted, 0.78)
 
+    def test_strict_recent_outcome_volatility_factor_damps_when_recent_strict_history_is_noisy_and_weak(self):
+        rows = []
+        for i in range(140):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        for i in range(80):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 10 in (0, 4) else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        factor, meta = hr.strict_recent_outcome_volatility_factor(rows, recent_window=120)
+        self.assertLess(factor, 0.99)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_strict_recent_outcome_volatility_factor_stays_neutral_when_recent_quality_is_strong(self):
+        rows = []
+        for i in range(180):
+            rows.append({
+                "confidence": 66,
+                "trigger_count": 1 if i % 2 == 0 else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        factor, meta = hr.strict_recent_outcome_volatility_factor(rows, recent_window=120)
+        self.assertEqual(factor, 1.0)
+        self.assertEqual(meta.get("status"), "ok")
+
 
 class RotatingBatchTests(unittest.TestCase):
     def test_stressed_pressure_caps_bucket_attempts(self):

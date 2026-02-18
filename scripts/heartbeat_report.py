@@ -94,6 +94,8 @@ COVERAGE_EXPANSION_MAX_BUCKET_SHARE_TREND = 0.05
 
 CALIBRATION_RECENT_BRIER_DRIFT_FREE = 0.02
 CALIBRATION_RECENT_BRIER_DRIFT_MAX = 0.08
+CALIBRATION_RECENT_STRICT_VOLATILITY_BASE = 0.26
+CALIBRATION_RECENT_STRICT_VOLATILITY_MAX = 0.42
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -1512,6 +1514,49 @@ def strict_recent_outcome_drift_factor(rows, recent_window=120):
     }
 
 
+def strict_recent_outcome_volatility_factor(rows, recent_window=120):
+    if not rows or len(rows) < 70:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    vals = []
+    for i in range(len(recent) - 1):
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is not None:
+            vals.append(float(out))
+    if len(vals) < 20:
+        return 1.0, {"status": "insufficient-support", "support": len(vals), "window": len(recent)}
+
+    recent_mean = statistics.fmean(vals)
+    recent_std = statistics.pstdev(vals) if len(vals) > 1 else 0.0
+    # If strict follow-through becomes highly unstable while mean quality is weak,
+    # taper fit influence so confidence tracks realized signal quality.
+    if recent_std <= CALIBRATION_RECENT_STRICT_VOLATILITY_BASE or recent_mean >= 0.44:
+        return 1.0, {
+            "status": "ok",
+            "recentStrictMean": round(recent_mean, 3),
+            "recentStrictStd": round(recent_std, 3),
+            "support": len(vals),
+            "window": len(recent),
+        }
+
+    excess = (recent_std - CALIBRATION_RECENT_STRICT_VOLATILITY_BASE) / max(
+        1e-9,
+        (CALIBRATION_RECENT_STRICT_VOLATILITY_MAX - CALIBRATION_RECENT_STRICT_VOLATILITY_BASE),
+    )
+    mean_penalty = clamp((0.44 - recent_mean) / 0.24, 0.0, 1.0)
+    penalty = clamp(excess, 0.0, 1.0) * mean_penalty
+    factor = clamp(1.0 - (0.20 * penalty), 0.80, 1.0)
+    return factor, {
+        "status": "ok",
+        "recentStrictMean": round(recent_mean, 3),
+        "recentStrictStd": round(recent_std, 3),
+        "support": len(vals),
+        "window": len(recent),
+        "volatilityPenalty": round(penalty, 3),
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     cur.execute(
@@ -1565,6 +1610,7 @@ def load_confidence_calibration(conn, lookback=260):
     global_strict_factor, global_strict_meta = strict_evidence_factor_from_rows(norm, recent_window=len(recent_rows))
     hi_conf_strict_factor, hi_conf_strict_meta = strict_high_confidence_evidence_factor(recent_rows)
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
+    strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
 
     # SQLite confidence-bin coverage checks:
     # - recent window guards against short-regime overfit
@@ -1644,6 +1690,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Volatile strict outcomes in recent history (especially when mean quality is weak)
+        # should temper calibration fit influence to reduce false precision.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(strict_recent_volatility_factor), 0.80, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -1673,6 +1727,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictEvidenceMeta"] = hi_conf_strict_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
+        cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
+        cal["strictRecentOutcomeVolatilityMeta"] = strict_recent_volatility_meta
         if recent_cal and isinstance(recent_cal.get("strictBrierPenaltyFactor"), (int, float)):
             cal["recentStrictBrierPenaltyFactor"] = recent_cal.get("strictBrierPenaltyFactor")
             cal["recentStrictBrierPenaltyBrier"] = recent_cal.get("strictBrierPenaltyBrier")
@@ -2280,6 +2336,20 @@ def load_universe_runtime_tuning(conn, lookback=36):
         if budget_match_mode == "recent-fallback" and (
             (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.12)
             or (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.80)
+        ):
+            expansion_cap = 0
+
+        # If recent symbol coverage is stagnant/declining while runtime is near budget,
+        # skip expansion to avoid timeout regressions from broadening too aggressively.
+        if (
+            isinstance(recent_symbol_coverage_rate, (int, float))
+            and isinstance(symbol_coverage_rate, (int, float))
+            and recent_symbol_coverage_rate <= (symbol_coverage_rate + 0.01)
+            and (
+                (isinstance(avg_elapsed_ratio, (int, float)) and avg_elapsed_ratio >= 0.78)
+                or (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.70)
+                or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.10)
+            )
         ):
             expansion_cap = 0
 
