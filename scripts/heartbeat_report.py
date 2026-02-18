@@ -2971,6 +2971,22 @@ def load_universe_runtime_tuning(conn, lookback=36):
         recommended_batch_size = max(recommended_batch_size, min(ceiling, 7))
         deepen_cap = max(deepen_cap, 3)
 
+    # Coverage-recovery mode: when symbol rotation stalls but timeout pressure stays low,
+    # prioritize breadth safely by trimming deepens and tightening share/soft-stop guardrails.
+    if (
+        isinstance(recent_symbol_coverage_rate, (int, float))
+        and recent_symbol_coverage_rate <= 0.72
+        and recent_symbol_coverage_rate <= (symbol_coverage_rate + 0.01)
+        and timeout_rate <= 0.08
+        and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.10)
+        and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.74)
+        and processed_ratio >= 0.70
+    ):
+        recommended_batch_size = max(recommended_batch_size, min(ceiling, max(7, int(round(avg_attempted)))))
+        deepen_cap = min(deepen_cap, max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+        soft_budget_util = min(soft_budget_util, 0.82)
+
     min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
     if timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.72:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL
@@ -4584,6 +4600,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # when nearby strict trigger/critical support is thin.
         fit_factor *= clamp(float(cal_recent_hi_conf_strict_support_factor), 0.58, 1.0)
 
+    cal_recent_hi_conf_strict_share_factor = cal.get("recentHighConfidenceStrictShareFactor")
+    if isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)):
+        # Even with enough absolute rows, a weak strict share in high-confidence
+        # SQLite history should damp fit influence to improve realized signal quality.
+        fit_factor *= clamp(float(cal_recent_hi_conf_strict_share_factor), 0.56, 1.0)
+
     strict_recent_trend_factor, strict_recent_trend_meta = confidence_strict_recent_trend_factor(rows or [], raw_conf)
     fit_factor *= strict_recent_trend_factor
 
@@ -4672,6 +4694,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
+        or (isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) and cal_recent_hi_conf_strict_share_factor < 0.60)
         or strict_recent_trend_factor < 0.58
         or empirical_support_factor < 0.52
         or recent_bucket_alignment_factor < 0.56
@@ -4819,6 +4842,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calAlertOnlyPressureMeta": cal.get("alertOnlyPressureMeta") if isinstance(cal, dict) else None,
         "calAlertOnlyPressureDriftFactor": round(cal_alert_only_drift_factor, 3) if isinstance(cal_alert_only_drift_factor, (int, float)) else None,
         "calAlertOnlyPressureDriftMeta": cal.get("alertOnlyPressureDriftMeta") if isinstance(cal, dict) else None,
+        "calRecentHighConfidenceStrictShareFactor": round(cal_recent_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) else None,
         "strictRecentTrendFactor": round(strict_recent_trend_factor, 3),
         "strictRecentTrendMeta": strict_recent_trend_meta,
         "modelEmpiricalAgreementFactor": round(model_empirical_agreement_factor, 3),

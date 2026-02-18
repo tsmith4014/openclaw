@@ -4284,5 +4284,76 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
         self.assertLess(tuning.get("expansionRuntimeFactor", 1.0), 1.0)
 
 
+class IncrementalHeartbeatTuningTests(unittest.TestCase):
+    def test_apply_confidence_calibration_uses_high_conf_strict_share_factor(self):
+        cal = {
+            "slope": 0.10,
+            "intercept": 0.05,
+            "samples": 180,
+            "effectiveSamples": 140.0,
+            "observedRate": 0.52,
+            "r2": 0.72,
+            "lift": 0.12,
+            "recentLift": 0.09,
+            "brier": 0.18,
+            "recentBrier": 0.19,
+            "recentHighConfidenceStrictShareFactor": 0.57,
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("status"), "weak-signal")
+        self.assertEqual(meta.get("calRecentHighConfidenceStrictShareFactor"), 0.57)
+        self.assertLessEqual(adjusted, 68)
+
+    def test_runtime_tuning_coverage_recovery_mode_limits_deepen_and_share(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute(
+            "CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)"
+        )
+
+        # Healthy runtime, but symbol rotation stalls in recent slice (same few names repeated).
+        for i in range(18):
+            sampled = [
+                {"ticker": "JPM", "bucket": "SPX", "r1": 0.4, "score": 1},
+                {"ticker": "XOM", "bucket": "SPX", "r1": 0.2, "score": 0},
+                {"ticker": "AAPL", "bucket": "NDX", "r1": 0.3, "score": 1},
+                {"ticker": "NVDA", "bucket": "NDX", "r1": 0.5, "score": 1},
+                {"ticker": "URI", "bucket": "R3K", "r1": -0.1, "score": 0},
+                {"ticker": "GDX", "bucket": "R3K", "r1": -0.2, "score": -1},
+            ]
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.2,
+                    "scanBudgetSec": 3.6,
+                },
+                "universeSampled": sampled,
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)",
+                (f"2026-02-18T0{i//6}:{i%60:02d}:00Z", json.dumps(payload)),
+            )
+            for row in sampled:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (f"2026-02-18T0{i//6}:{i%60:02d}:00Z", row["ticker"], row["r1"], row["score"], f"sample:{row['bucket']}"),
+                )
+
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        self.assertLessEqual(tuning.get("deepenCap", 99), hr.UNIVERSE_DAILY_DEEPEN_LIMIT - 1)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
