@@ -2612,6 +2612,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     bucket_imbalance_vals = []
     bucket_share_vals = []
     effective_breadth_vals = []
+    processed_ratio_vals = []
 
     # Preserve per-run ordering so calibration can react to runtime drift,
     # not just absolute averages from SQLite history.
@@ -2663,6 +2664,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if reb_val is not None:
             effective_breadth_vals.append(reb_val)
 
+        rpr = tuning.get("recentProcessedRatio")
+        rpr_val = float(rpr) if isinstance(rpr, (int, float)) else None
+        if rpr_val is not None:
+            processed_ratio_vals.append(rpr_val)
+
         runtime_seq.append({
             "expansionConfidence": ec_val,
             "recentTimeoutRate": rt_val,
@@ -2672,6 +2678,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             "recentBucketCoverageImbalance": rimb_val,
             "recentMaxBucketShareAvg": rshare_val,
             "recentEffectiveBreadth": reb_val,
+            "recentProcessedRatio": rpr_val,
         })
 
     if support < 10:
@@ -2685,6 +2692,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_bucket_imbalance = statistics.fmean(bucket_imbalance_vals) if bucket_imbalance_vals else None
     avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
     avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
+    avg_recent_processed_ratio = statistics.fmean(processed_ratio_vals) if processed_ratio_vals else None
 
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
@@ -2721,6 +2729,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_effective_breadth, (int, float)) and avg_recent_effective_breadth < 0.66:
         scale = clamp((0.66 - float(avg_recent_effective_breadth)) / 0.22, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if isinstance(avg_recent_processed_ratio, (int, float)) and avg_recent_processed_ratio < 0.68:
+        scale = clamp((0.68 - float(avg_recent_processed_ratio)) / 0.20, 0.0, 1.0)
+        factor *= (1.0 - (0.09 * scale))
 
     drift_timeout = None
     drift_symbol_cov = None
@@ -2730,6 +2741,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     drift_bucket_imbalance = None
     drift_bucket_share = None
     drift_effective_breadth = None
+    drift_processed_ratio = None
     if len(runtime_seq) >= 12:
         split = max(6, len(runtime_seq) // 2)
         older = runtime_seq[:split]
@@ -2755,6 +2767,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_share = _avg_metric(newer, "recentMaxBucketShareAvg")
         old_eff_breadth = _avg_metric(older, "recentEffectiveBreadth")
         new_eff_breadth = _avg_metric(newer, "recentEffectiveBreadth")
+        old_processed = _avg_metric(older, "recentProcessedRatio")
+        new_processed = _avg_metric(newer, "recentProcessedRatio")
 
         if isinstance(old_timeout, (int, float)) and isinstance(new_timeout, (int, float)):
             drift_timeout = float(new_timeout) - float(old_timeout)
@@ -2796,6 +2810,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_exp_conf < -0.05:
                 scale = clamp((abs(drift_exp_conf) - 0.05) / 0.18, 0.0, 1.0)
                 factor *= (1.0 - (0.08 * scale))
+        if isinstance(old_processed, (int, float)) and isinstance(new_processed, (int, float)):
+            drift_processed_ratio = float(new_processed) - float(old_processed)
+            if drift_processed_ratio < -0.05:
+                scale = clamp((abs(drift_processed_ratio) - 0.05) / 0.20, 0.0, 1.0)
+                factor *= (1.0 - (0.07 * scale))
 
     factor = clamp(factor, 0.70, 1.0)
     return factor, {
@@ -2810,6 +2829,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentBucketCoverageImbalance": round(avg_recent_bucket_imbalance, 3) if isinstance(avg_recent_bucket_imbalance, (int, float)) else None,
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
+        "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
         "driftSymbolDiversity": round(drift_symbol_div, 3) if isinstance(drift_symbol_div, (int, float)) else None,
@@ -2817,6 +2837,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "driftBucketCoverageImbalance": round(drift_bucket_imbalance, 3) if isinstance(drift_bucket_imbalance, (int, float)) else None,
         "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
         "driftEffectiveBreadth": round(drift_effective_breadth, 3) if isinstance(drift_effective_breadth, (int, float)) else None,
+        "driftProcessedRatio": round(drift_processed_ratio, 3) if isinstance(drift_processed_ratio, (int, float)) else None,
         "driftExpansionConfidence": round(drift_exp_conf, 3) if isinstance(drift_exp_conf, (int, float)) else None,
     }
 

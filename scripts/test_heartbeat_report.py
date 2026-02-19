@@ -1180,6 +1180,45 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
         self.assertLess(meta.get("driftEffectiveBreadth", 0.0), -0.03)
 
+    def test_recent_runtime_tuning_quality_factor_damps_on_low_processed_ratio_and_drift(self):
+        rows = []
+        for _ in range(40):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.72,
+                    "recentTimeoutRate": 0.07,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.13,
+                    "recentProcessedRatio": 0.80,
+                },
+            })
+        for _ in range(40):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.61,
+                    "recentTimeoutRate": 0.11,
+                    "recentSymbolCoverageRate": 0.72,
+                    "recentSymbolDiversityRatio": 0.78,
+                    "recentSymbolConcentration": 0.18,
+                    "recentProcessedRatio": 0.54,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.92)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("recentProcessedRatio", 1.0), 0.70)
+        self.assertLess(meta.get("driftProcessedRatio", 0.0), -0.10)
+
     def test_recent_runtime_tuning_quality_factor_tracks_bucket_imbalance_and_share_drift(self):
         rows = []
         for _ in range(40):
