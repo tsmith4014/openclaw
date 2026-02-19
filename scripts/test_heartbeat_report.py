@@ -114,6 +114,47 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertEqual(meta.get("calHighConfidenceStrictBrierDriftMeta", {}).get("status"), "ok")
         self.assertLessEqual(adjusted, 68)
 
+    def test_high_confidence_strict_horizon_volatility_factor_damps_when_recent_hi_conf_is_weak_and_noisy(self):
+        rows = []
+        for _ in range(140):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+            })
+        for i in range(80):
+            rows.append({
+                "confidence": 68,
+                "trigger_count": 1 if (i % 10 in (0, 1)) else 0,
+                "critical": 0,
+                "should_alert": 0,
+            })
+
+        factor, meta = hr.high_confidence_strict_horizon_volatility_factor(rows, recent_window=90)
+        self.assertLess(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_apply_calibration_surfaces_hi_conf_strict_horizon_volatility_meta(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.06,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "highConfidenceStrictHorizonVolatilityFactor": 0.89,
+            "highConfidenceStrictHorizonVolatilityMeta": {"status": "ok", "recentSupport": 24},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("calHighConfidenceStrictHorizonVolatilityFactor"), 0.89)
+        self.assertEqual(meta.get("calHighConfidenceStrictHorizonVolatilityMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 68)
+
     def test_strict_recent_outcome_volatility_factor_damps_when_recent_strict_history_is_noisy_and_weak(self):
         rows = []
         for i in range(140):

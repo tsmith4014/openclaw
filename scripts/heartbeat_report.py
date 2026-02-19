@@ -2344,6 +2344,54 @@ def high_confidence_strict_horizon_drift_factor(rows, recent_window=120, baselin
     }
 
 
+def high_confidence_strict_horizon_volatility_factor(rows, recent_window=120, conf_floor=66.0):
+    if not rows or len(rows) < 70:
+        return 1.0, {"status": "insufficient-history"}
+
+    recent = rows[-recent_window:] if len(rows) > recent_window else rows
+    vals = []
+    hi_rows = 0
+    for i in range(len(recent) - 1):
+        conf = recent[i].get("confidence")
+        if not isinstance(conf, (int, float)) or float(conf) < conf_floor:
+            continue
+        hi_rows += 1
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is not None:
+            vals.append(float(out))
+
+    support = len(vals)
+    if support < 10:
+        return 1.0, {
+            "status": "insufficient-support",
+            "window": len(recent),
+            "confFloor": conf_floor,
+            "recentHighConfidenceRows": hi_rows,
+            "recentSupport": support,
+        }
+
+    mean_rate = statistics.fmean(vals)
+    vol = statistics.pstdev(vals) if support >= 2 else 0.0
+    if vol <= 0.30 or mean_rate >= 0.48:
+        factor = 1.0
+    else:
+        # When strict follow-through is both weak and noisy in recent SQLite history,
+        # keep confidence calibration conservative until stability returns.
+        vol_scale = clamp((vol - 0.30) / 0.20, 0.0, 1.0)
+        weak_scale = clamp((0.48 - mean_rate) / 0.24, 0.0, 1.0)
+        factor = clamp(1.0 - (0.12 * vol_scale * weak_scale), 0.88, 1.0)
+
+    return factor, {
+        "status": "ok",
+        "window": len(recent),
+        "confFloor": conf_floor,
+        "recentHighConfidenceRows": hi_rows,
+        "recentSupport": support,
+        "recentHighConfidenceStrictHorizonRate": round(mean_rate, 3),
+        "recentHighConfidenceStrictHorizonVolatility": round(vol, 3),
+    }
+
+
 def strict_recent_outcome_drift_factor(rows, recent_window=120):
     if not rows or len(rows) < 70:
         return 1.0, {"status": "insufficient-history"}
@@ -3090,6 +3138,7 @@ def load_confidence_calibration(conn, lookback=260):
     hi_conf_strict_brier_drift_factor, hi_conf_strict_brier_drift_meta = strict_high_confidence_brier_drift_factor(norm, recent_window=len(recent_rows))
     hi_conf_strict_rate_drift_factor, hi_conf_strict_rate_drift_meta = high_confidence_strict_rate_drift_factor(norm, recent_window=len(recent_rows))
     hi_conf_strict_horizon_drift_factor, hi_conf_strict_horizon_drift_meta = high_confidence_strict_horizon_drift_factor(norm, recent_window=len(recent_rows))
+    hi_conf_strict_horizon_vol_factor, hi_conf_strict_horizon_vol_meta = high_confidence_strict_horizon_volatility_factor(norm, recent_window=len(recent_rows))
     strict_recent_drift_factor, strict_recent_drift_meta = strict_recent_outcome_drift_factor(norm, recent_window=len(recent_rows))
     strict_recent_volatility_factor, strict_recent_volatility_meta = strict_recent_outcome_volatility_factor(norm, recent_window=len(recent_rows))
     alert_only_factor, alert_only_meta = alert_only_pressure_factor(recent_rows)
@@ -3207,6 +3256,14 @@ def load_confidence_calibration(conn, lookback=260):
         # keep fit influence conservative until quality recovers.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(hi_conf_strict_horizon_drift_factor), 0.86, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
+        # Newest high-confidence strict outcomes should also be stable; when
+        # follow-through is weak and noisy, taper calibration influence.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(hi_conf_strict_horizon_vol_factor), 0.88, 1.0),
             STRICT_RECENT_BLEND_MIN_FACTOR,
             1.0,
         )
@@ -3346,6 +3403,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["highConfidenceStrictRateDriftMeta"] = hi_conf_strict_rate_drift_meta
         cal["highConfidenceStrictHorizonDriftFactor"] = round(hi_conf_strict_horizon_drift_factor, 3)
         cal["highConfidenceStrictHorizonDriftMeta"] = hi_conf_strict_horizon_drift_meta
+        cal["highConfidenceStrictHorizonVolatilityFactor"] = round(hi_conf_strict_horizon_vol_factor, 3)
+        cal["highConfidenceStrictHorizonVolatilityMeta"] = hi_conf_strict_horizon_vol_meta
         cal["recentHighConfidenceSupport"] = int(recent_high_conf_support)
         cal["recentHighConfidenceSupportFactor"] = round(recent_high_conf_support_factor, 3)
         cal["recentHighConfidenceStrictSupport"] = int(recent_high_conf_strict_support)
@@ -6017,6 +6076,14 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # taper fit influence to keep confidence quality conservative.
         fit_factor *= clamp(float(cal_hi_conf_strict_brier_drift_factor), 0.82, 1.0)
 
+    cal_hi_conf_strict_horizon_drift_factor = cal.get("highConfidenceStrictHorizonDriftFactor")
+    if isinstance(cal_hi_conf_strict_horizon_drift_factor, (int, float)):
+        fit_factor *= clamp(float(cal_hi_conf_strict_horizon_drift_factor), 0.86, 1.0)
+
+    cal_hi_conf_strict_horizon_vol_factor = cal.get("highConfidenceStrictHorizonVolatilityFactor")
+    if isinstance(cal_hi_conf_strict_horizon_vol_factor, (int, float)):
+        fit_factor *= clamp(float(cal_hi_conf_strict_horizon_vol_factor), 0.88, 1.0)
+
     cal_strict_recent_outcome_drift_factor = cal.get("strictRecentOutcomeDriftFactor")
     if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)):
         # Loader-level strict drift gate is useful when row history isn't available at apply time.
@@ -6172,6 +6239,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_hi_conf_strict_factor, (int, float)) and cal_hi_conf_strict_factor < 0.60)
         or (isinstance(cal_recent_strict_brier_penalty_factor, (int, float)) and cal_recent_strict_brier_penalty_factor < 0.62)
         or (isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)) and cal_hi_conf_strict_brier_drift_factor < 0.86)
+        or (isinstance(cal_hi_conf_strict_horizon_drift_factor, (int, float)) and cal_hi_conf_strict_horizon_drift_factor < 0.88)
+        or (isinstance(cal_hi_conf_strict_horizon_vol_factor, (int, float)) and cal_hi_conf_strict_horizon_vol_factor < 0.90)
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
         or (isinstance(cal_recent_runtime_tuning_factor, (int, float)) and cal_recent_runtime_tuning_factor < 0.82)
@@ -6334,6 +6403,10 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calRecentStrictBrierPenaltyBrier": cal.get("recentStrictBrierPenaltyBrier") if isinstance(cal, dict) else None,
         "calHighConfidenceStrictBrierDriftFactor": round(cal_hi_conf_strict_brier_drift_factor, 3) if isinstance(cal_hi_conf_strict_brier_drift_factor, (int, float)) else None,
         "calHighConfidenceStrictBrierDriftMeta": cal.get("highConfidenceStrictBrierDriftMeta") if isinstance(cal, dict) else None,
+        "calHighConfidenceStrictHorizonDriftFactor": round(cal_hi_conf_strict_horizon_drift_factor, 3) if isinstance(cal_hi_conf_strict_horizon_drift_factor, (int, float)) else None,
+        "calHighConfidenceStrictHorizonDriftMeta": cal.get("highConfidenceStrictHorizonDriftMeta") if isinstance(cal, dict) else None,
+        "calHighConfidenceStrictHorizonVolatilityFactor": round(cal_hi_conf_strict_horizon_vol_factor, 3) if isinstance(cal_hi_conf_strict_horizon_vol_factor, (int, float)) else None,
+        "calHighConfidenceStrictHorizonVolatilityMeta": cal.get("highConfidenceStrictHorizonVolatilityMeta") if isinstance(cal, dict) else None,
         "calStrictRecentOutcomeDriftFactor": round(cal_strict_recent_outcome_drift_factor, 3) if isinstance(cal_strict_recent_outcome_drift_factor, (int, float)) else None,
         "calStrictRecentOutcomeDriftMeta": cal.get("strictRecentOutcomeDriftMeta") if isinstance(cal, dict) else None,
         "calAlertOnlyPressureFactor": round(cal_alert_only_pressure_factor, 3) if isinstance(cal_alert_only_pressure_factor, (int, float)) else None,
