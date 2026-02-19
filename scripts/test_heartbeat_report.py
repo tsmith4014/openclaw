@@ -5425,6 +5425,107 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 7)
         conn.close()
 
+    def test_runtime_tuning_healthy_low_timeout_recovery_can_open_nine_slot_floor(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute(
+            "CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)"
+        )
+
+        # Very healthy runtime profile with low timeout pressure and improving diversity,
+        # while total symbol coverage remains lagging.
+        seq = [
+            ["JPM", "XOM", "AAPL", "NVDA", "URI", "GDX"],
+            ["BAC", "CVX", "MSFT", "AMD", "TT", "SIL"],
+            ["UNH", "PG", "META", "ORCL", "PWR", "PAAS"],
+            ["HD", "PEP", "AVGO", "CRM", "JBL", "WPM"],
+        ]
+        for i in range(18):
+            tickers = seq[i % len(seq)]
+            sampled = [
+                {"ticker": tickers[0], "bucket": "SPX", "r1": 0.4, "score": 1},
+                {"ticker": tickers[1], "bucket": "SPX", "r1": 0.2, "score": 0},
+                {"ticker": tickers[2], "bucket": "NDX", "r1": 0.3, "score": 1},
+                {"ticker": tickers[3], "bucket": "NDX", "r1": 0.5, "score": 1},
+                {"ticker": tickers[4], "bucket": "R3K", "r1": -0.1, "score": 0},
+                {"ticker": tickers[5], "bucket": "R3K", "r1": -0.2, "score": -1},
+            ]
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.0,
+                    "scanBudgetSec": 3.6,
+                },
+                "universeSampled": sampled,
+            }
+            ts = f"2026-02-19T0{i//6}:{i%60:02d}:00Z"
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            for row in sampled:
+                cur.execute(
+                    "INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)",
+                    (ts, row["ticker"], row["r1"], row["score"], f"sample:{row['bucket']}"),
+                )
+
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        self.assertLess(tuning.get("timeoutRate", 1.0), 0.08)
+        self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.72)
+        self.assertGreaterEqual(tuning.get("recommendedBatchSize", 0), 9)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
+        conn.close()
+
+    def test_recent_runtime_tuning_quality_factor_surfaces_max_bucket_share_and_damps_under_recent_concentration(self):
+        rows = []
+        for _ in range(60):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.73,
+                    "recentTimeoutRate": 0.08,
+                    "broadCoverageRate": 0.78,
+                    "recentSymbolCoverageRate": 0.76,
+                    "recentSymbolDiversityRatio": 0.83,
+                    "recentSymbolConcentration": 0.14,
+                    "recentProcessedRatio": 0.76,
+                    "recentBucketCoverageImbalance": 0.22,
+                    "recentMaxBucketShareAvg": 0.48,
+                },
+            })
+        for _ in range(18):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.63,
+                    "recentTimeoutRate": 0.17,
+                    "broadCoverageRate": 0.63,
+                    "recentSymbolCoverageRate": 0.67,
+                    "recentSymbolDiversityRatio": 0.72,
+                    "recentSymbolConcentration": 0.24,
+                    "recentProcessedRatio": 0.61,
+                    "recentBucketCoverageImbalance": 0.31,
+                    "recentMaxBucketShareAvg": 0.61,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.86)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("recentSliceMaxBucketShare", 0.0), 0.55)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2791,6 +2791,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     rec_conc = [float(r.get("recentSymbolConcentration")) for r in recent_slice if isinstance(r.get("recentSymbolConcentration"), (int, float))]
     rec_proc = [float(r.get("recentProcessedRatio")) for r in recent_slice if isinstance(r.get("recentProcessedRatio"), (int, float))]
     rec_imb = [float(r.get("recentBucketCoverageImbalance")) for r in recent_slice if isinstance(r.get("recentBucketCoverageImbalance"), (int, float))]
+    rec_share = [float(r.get("recentMaxBucketShareAvg")) for r in recent_slice if isinstance(r.get("recentMaxBucketShareAvg"), (int, float))]
 
     recent_timeout_avg = statistics.fmean(rec_timeout) if rec_timeout else None
     recent_broad_avg = statistics.fmean(rec_broad) if rec_broad else None
@@ -2798,6 +2799,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     recent_conc_avg = statistics.fmean(rec_conc) if rec_conc else None
     recent_proc_avg = statistics.fmean(rec_proc) if rec_proc else None
     recent_imb_avg = statistics.fmean(rec_imb) if rec_imb else None
+    recent_share_avg = statistics.fmean(rec_share) if rec_share else None
 
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
@@ -2878,6 +2880,26 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(recent_imb_avg, (int, float)) and recent_imb_avg > 0.28:
         imb_scale = clamp((recent_imb_avg - 0.28) / 0.14, 0.0, 1.0)
         factor *= (1.0 - (0.05 * imb_scale))
+
+    # Recency concentration gate: when newest SQLite tuning rows show bucket-share
+    # concentration rising alongside weaker breadth/throughput, damp confidence fit
+    # even if full-window averages still look acceptable.
+    if (
+        isinstance(recent_share_avg, (int, float))
+        and recent_share_avg > 0.55
+        and isinstance(recent_broad_avg, (int, float))
+        and recent_broad_avg < 0.70
+    ):
+        share_scale = clamp((recent_share_avg - 0.55) / 0.12, 0.0, 1.0)
+        broad_scale = clamp((0.70 - recent_broad_avg) / 0.18, 0.0, 1.0)
+        proc_scale = 0.0
+        if isinstance(recent_proc_avg, (int, float)):
+            proc_scale = clamp((0.70 - recent_proc_avg) / 0.18, 0.0, 1.0)
+        timeout_scale = 0.0
+        if isinstance(recent_timeout_avg, (int, float)):
+            timeout_scale = clamp((recent_timeout_avg - 0.09) / 0.14, 0.0, 1.0)
+        stress_mix = (share_scale * 0.35) + (broad_scale * 0.30) + (proc_scale * 0.20) + (timeout_scale * 0.15)
+        factor *= (1.0 - (0.07 * stress_mix))
 
     drift_timeout = None
     drift_broad_cov = None
@@ -3000,6 +3022,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSliceSymbolConcentration": round(recent_conc_avg, 3) if isinstance(recent_conc_avg, (int, float)) else None,
         "recentSliceProcessedRatio": round(recent_proc_avg, 3) if isinstance(recent_proc_avg, (int, float)) else None,
         "recentSliceBucketImbalance": round(recent_imb_avg, 3) if isinstance(recent_imb_avg, (int, float)) else None,
+        "recentSliceMaxBucketShare": round(recent_share_avg, 3) if isinstance(recent_share_avg, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftBroadCoverage": round(drift_broad_cov, 3) if isinstance(drift_broad_cov, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
@@ -4481,6 +4504,27 @@ def load_universe_runtime_tuning(conn, lookback=36):
         deepen_cap = min(deepen_cap, max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
         recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
         soft_budget_util = min(soft_budget_util, 0.82)
+
+        # Healthy-runtime broadening carve-out: if timeout pressure is very low and
+        # recent rotation diversity is improving, allow one extra slot to accelerate
+        # symbol coverage recovery without relaxing timeout guardrails.
+        if (
+            ceiling >= 9
+            and timeout_rate <= 0.06
+            and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.08)
+            and (not isinstance(avg_elapsed_ratio, (int, float)) or avg_elapsed_ratio <= 0.68)
+            and processed_ratio >= 0.74
+            and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.72)
+            and isinstance(symbol_coverage_rate, (int, float)) and symbol_coverage_rate < 0.72
+            and (not isinstance(recent_symbol_coverage_rate, (int, float)) or recent_symbol_coverage_rate <= 0.70)
+            and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.82)
+            and (not isinstance(symbol_diversity_trend, (int, float)) or symbol_diversity_trend >= 0.02)
+            and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.66)
+        ):
+            recommended_batch_size = max(recommended_batch_size, min(ceiling, 9))
+            deepen_cap = min(deepen_cap, max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 2))
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.81)
 
     min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
     if timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.72:
