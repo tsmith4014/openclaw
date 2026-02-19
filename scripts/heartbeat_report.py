@@ -4534,7 +4534,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
 
     # If symbol-level rotation is lagging, keep per-bucket floors lighter so each run
     # can touch more unique tickers without expanding timeout risk.
-    if symbol_coverage_rate > 0 and symbol_coverage_rate < 0.82:
+    if symbol_coverage_rate > 0 and symbol_coverage_rate < 0.86:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
     if isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio < 0.80:
         min_attempts_per_bucket = UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
@@ -6260,6 +6260,23 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # protects confidence quality when universe expansion conditions deteriorate.
         fit_factor *= clamp(float(cal_recent_runtime_tuning_factor), 0.72, 1.0)
 
+    runtime_support_guard_factor = 1.0
+    runtime_support_guard_meta = {"status": "n/a"}
+    runtime_meta = cal.get("recentRuntimeTuningMeta") if isinstance(cal.get("recentRuntimeTuningMeta"), dict) else {}
+    if runtime_meta:
+        runtime_support = runtime_meta.get("support")
+        recent_w = float((cal.get("blendWeights") or {}).get("recent", 0.5)) if isinstance(cal.get("blendWeights"), dict) else 0.5
+        if isinstance(runtime_support, (int, float)) and recent_w >= 0.45:
+            support_floor = 11.0 + (7.0 * clamp((recent_w - 0.45) / 0.55, 0.0, 1.0))
+            runtime_support_guard_factor = clamp(float(runtime_support) / support_floor, 0.86, 1.0)
+            fit_factor *= runtime_support_guard_factor
+            runtime_support_guard_meta = {
+                "status": "ok",
+                "support": int(runtime_support),
+                "supportFloor": round(support_floor, 2),
+                "recentBlendWeight": round(recent_w, 3),
+            }
+
     cal_recent_quality_composite_factor = cal.get("recentQualityCompositeFactor")
     if isinstance(cal_recent_quality_composite_factor, (int, float)):
         # Cross-gate from SQLite strict horizon follow-through + runtime quality.
@@ -6520,6 +6537,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "stabilityFactor": round(stability_factor, 3),
         "windowSupportFactor": round(window_support_factor, 3),
         "windowSupportMeta": window_support_meta,
+        "runtimeSupportGuardFactor": round(runtime_support_guard_factor, 3),
+        "runtimeSupportGuardMeta": runtime_support_guard_meta,
         "weightedStrictSupportFactor": round(weighted_strict_support_factor, 3),
         "weightedStrictSupportMeta": weighted_strict_support_meta,
         "monotonicityFactor": round(monotonicity_factor, 3),
