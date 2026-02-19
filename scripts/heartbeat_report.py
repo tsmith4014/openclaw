@@ -89,6 +89,7 @@ UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY = 10
 UNIVERSE_BATCH_CEILING_TIMEOUT_MED = 11
 UNIVERSE_BUCKET_MAX_SHARE_NORMAL = 0.50
 UNIVERSE_BUCKET_MAX_SHARE_STRESSED = 0.60
+UNIVERSE_BUCKET_MAX_SHARE_HEAVY_STRESS = 0.52
 UNIVERSE_STARVATION_RELIABILITY_PENALTY = 0.65
 UNIVERSE_STARVATION_RESCUE_THRESHOLD = 0.88
 UNIVERSE_STARVATION_RESCUE_MIN_ALLOC = 2
@@ -1236,7 +1237,12 @@ def build_rotating_batch(state):
             break
 
     # Keep normal-regime batches broad: avoid one bucket consuming most of the scan.
-    max_share = UNIVERSE_BUCKET_MAX_SHARE_STRESSED if (timeout_streak >= 2 or budget_pressure >= 3) else UNIVERSE_BUCKET_MAX_SHARE_NORMAL
+    if timeout_streak >= 3 or budget_pressure >= 4:
+        max_share = UNIVERSE_BUCKET_MAX_SHARE_HEAVY_STRESS
+    elif timeout_streak >= 2 or budget_pressure >= 3:
+        max_share = UNIVERSE_BUCKET_MAX_SHARE_STRESSED
+    else:
+        max_share = UNIVERSE_BUCKET_MAX_SHARE_NORMAL
     runtime_max_share = state.get("universeBucketMaxShare")
     if isinstance(runtime_max_share, (int, float)):
         max_share = min(max_share, clamp(float(runtime_max_share), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
@@ -4619,6 +4625,95 @@ def confidence_high_bucket_precision_adjustment(rows, raw_conf, window=180):
     }
 
 
+def confidence_runtime_history_adjustment(rows, raw_conf, window=130):
+    # Use SQLite-backed runtime history (timeout/coverage quality) as a final
+    # confidence safety gate. This keeps high scores conservative when recent
+    # high-confidence runs were produced under degraded rotation quality.
+    if raw_conf < 63 or len(rows) < 70:
+        return 0, {"status": "insufficient-history"}
+
+    recent = rows[-window:] if len(rows) > window else rows
+    stressed_pairs = []
+    n = len(recent)
+
+    for i, row in enumerate(recent):
+        conf = row.get("confidence") if isinstance(row, dict) else None
+        if conf is None:
+            continue
+        conf_f = float(conf)
+        if conf_f < 64.0:
+            continue
+
+        out = strict_calibration_outcome_horizon(recent, i)
+        if out is None:
+            continue
+
+        scan = row.get("universeScan") if isinstance(row, dict) else None
+        if not isinstance(scan, dict) or not scan:
+            continue
+
+        timeout_flag = 1.0 if (scan.get("timedOut") or scan.get("budgetHit")) else 0.0
+        soft_flag = 1.0 if scan.get("softBudgetStop") else 0.0
+
+        batch = scan.get("batchSize")
+        processed = scan.get("processed")
+        processed_ratio = None
+        if isinstance(batch, (int, float)) and batch > 0 and isinstance(processed, (int, float)):
+            processed_ratio = float(processed) / float(batch)
+
+        breadth_ratio = None
+        bucket_attempts = scan.get("bucketAttempts") or {}
+        if isinstance(bucket_attempts, dict) and bucket_attempts:
+            active = sum(1 for b in UNIVERSE_BUCKETS.keys() if float(bucket_attempts.get(b, 0) or 0) > 0)
+            breadth_ratio = active / max(1, len(UNIVERSE_BUCKETS))
+
+        runtime_stress = timeout_flag
+        if soft_flag > 0.0 and (processed_ratio is None or processed_ratio < 0.74):
+            runtime_stress = max(runtime_stress, 0.8)
+        if isinstance(breadth_ratio, (int, float)) and breadth_ratio < 0.67:
+            runtime_stress = max(runtime_stress, 0.7)
+
+        if runtime_stress < 0.65:
+            continue
+
+        recency = 0.989 ** (n - 2 - i)
+        confidence_proximity = clamp(1.0 - (abs(conf_f - float(raw_conf)) / 10.0), 0.45, 1.0)
+        w = recency * confidence_proximity * clamp(runtime_stress, 0.65, 1.0)
+        stressed_pairs.append((float(out), confidence_to_prob(conf_f), w, runtime_stress))
+
+    if len(stressed_pairs) < 10:
+        return 0, {"status": "insufficient-support", "n": len(stressed_pairs)}
+
+    w_sum = sum(x[2] for x in stressed_pairs)
+    if w_sum < 6.5:
+        return 0, {"status": "insufficient-support", "n": len(stressed_pairs), "weightedSupport": round(w_sum, 2)}
+
+    observed = sum(x[0] * x[2] for x in stressed_pairs) / w_sum
+    expected = sum(x[1] * x[2] for x in stressed_pairs) / w_sum
+    avg_stress = sum(x[3] * x[2] for x in stressed_pairs) / w_sum
+    gap = observed - expected
+
+    adj = 0
+    if raw_conf >= 69 and avg_stress >= 0.82 and gap <= -0.13:
+        adj = -2
+    elif raw_conf >= 65 and avg_stress >= 0.75 and gap <= -0.08:
+        adj = -1
+
+    if w_sum < 9.0:
+        adj = int(clamp(adj, -1, 0))
+
+    return adj, {
+        "status": "ok",
+        "n": len(stressed_pairs),
+        "weightedSupport": round(w_sum, 2),
+        "observed": round(observed, 3),
+        "expected": round(expected, 3),
+        "gap": round(gap, 3),
+        "avgStress": round(avg_stress, 3),
+        "window": len(recent),
+    }
+
+
 def confidence_local_residual_adjustment(rows, raw_conf, window=160, band=4.0):
     if len(rows) < 60:
         return 0, {"status": "insufficient-history"}
@@ -6015,6 +6110,14 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         if status == "weak-signal":
             adj = int(clamp(adj, -2, 2))
 
+    runtime_hist_adj, runtime_hist_meta = confidence_runtime_history_adjustment(rows or [], raw_conf)
+    if isinstance(runtime_hist_adj, int) and runtime_hist_adj < 0:
+        # SQLite runtime stress gate: damp confidence when high-confidence rows underperform
+        # during timeout / low-breadth regimes.
+        adj = int(clamp(adj + runtime_hist_adj, -6, 5))
+        if status == "weak-signal":
+            adj = int(clamp(adj, -2, 2))
+
     strict_emp_penalty, strict_emp_meta = confidence_strict_empirical_penalty(rows or [], raw_conf)
     if isinstance(strict_emp_penalty, int) and strict_emp_penalty < 0:
         # Nearby strict empirical underperformance in SQLite history should directly damp confidence.
@@ -6045,6 +6148,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "alertPrecisionMeta": alert_precision_meta,
         "highBucketPrecisionAdjustment": high_bucket_adj,
         "highBucketPrecisionMeta": high_bucket_meta,
+        "runtimeHistoryAdjustment": runtime_hist_adj,
+        "runtimeHistoryMeta": runtime_hist_meta,
         "strictEmpiricalPenalty": strict_emp_penalty,
         "strictEmpiricalMeta": strict_emp_meta,
         "adjustment": int(adj),

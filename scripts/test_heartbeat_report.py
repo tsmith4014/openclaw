@@ -2845,6 +2845,22 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(counts["NDX"], 2)
         self.assertGreaterEqual(counts["R3K"], 2)
 
+    def test_heavy_stress_share_cap_limits_bucket_dominance(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 11,
+            "universeBucketCursor": 0,
+            "universeCoverageBias": {"SPX": -3, "NDX": 3, "R3K": 0},
+            "universeTimeoutStreak": 3,
+            "universeBudgetPressure": 4,
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertLessEqual(counts["NDX"], 6)
+        self.assertEqual(sum(counts.values()), len(b))
+        self.assertGreaterEqual(len(b), 9)
 
     def test_runtime_tuning_tracks_breadth_ratio_and_trend(self):
         conn = hr.sqlite3.connect(":memory:")
@@ -3266,6 +3282,54 @@ class CalibrationRegimeTests(unittest.TestCase):
         adjusted, meta = hr.apply_confidence_calibration(69, cal, rows)
         self.assertIn("overconfidencePenalty", meta)
         self.assertIn("overconfidenceMeta", meta)
+        self.assertLessEqual(adjusted, 69)
+
+    def test_runtime_history_adjustment_penalizes_stressed_high_confidence_underperformance(self):
+        rows = []
+        for i in range(130):
+            stressed = i >= 70
+            rows.append({
+                "confidence": 70 if stressed else 57,
+                "trigger_count": 0 if stressed else 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeScan": {
+                    "timedOut": bool(stressed),
+                    "budgetHit": False,
+                    "softBudgetStop": bool(stressed),
+                    "batchSize": 10,
+                    "processed": 6 if stressed else 9,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2 if stressed else 3, "R3K": 0 if stressed else 3},
+                },
+            })
+
+        adj, meta = hr.confidence_runtime_history_adjustment(rows, raw_conf=70)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
+
+    def test_apply_calibration_exposes_runtime_history_meta(self):
+        rows = []
+        for i in range(130):
+            stressed = i >= 75
+            rows.append({
+                "confidence": 69 if stressed else 56,
+                "trigger_count": 0 if stressed else 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeScan": {
+                    "timedOut": bool(stressed),
+                    "budgetHit": False,
+                    "softBudgetStop": bool(stressed),
+                    "batchSize": 9,
+                    "processed": 5 if stressed else 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2 if stressed else 3, "R3K": 0 if stressed else 2},
+                },
+            })
+
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        adjusted, meta = hr.apply_confidence_calibration(69, cal, rows)
+        self.assertIn("runtimeHistoryAdjustment", meta)
+        self.assertIn("runtimeHistoryMeta", meta)
         self.assertLessEqual(adjusted, 69)
 
     def test_local_residual_adjustment_penalizes_local_overprediction(self):
