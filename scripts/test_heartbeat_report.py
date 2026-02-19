@@ -191,6 +191,52 @@ class HeartbeatCalibrationTests(unittest.TestCase):
 
 
 class RotatingBatchTests(unittest.TestCase):
+    def test_calm_soft_stop_requires_min_processed_ratio(self):
+        original_parse_quote = hr.parse_quote
+        original_build_batch = hr.build_rotating_batch
+        original_monotonic = hr.time.monotonic
+        try:
+            batch = [
+                ("SPX", "JPM", "jpm.us"),
+                ("NDX", "AAPL", "aapl.us"),
+                ("R3K", "URI", "uri.us"),
+                ("SPX", "XOM", "xom.us"),
+                ("NDX", "MSFT", "msft.us"),
+                ("R3K", "FANG", "fang.us"),
+            ]
+            hr.build_rotating_batch = lambda state: list(batch)
+
+            calls = {"n": 0}
+            def fake_quote(sym, timeout=2.5):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {
+                        "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.6, "volume": 1200.0
+                    }
+                return None
+            hr.parse_quote = fake_quote
+
+            ticks = iter([0.0, 0.4, 0.9, 1.4, 1.9, 2.6, 3.2, 3.45, 3.7, 3.9, 4.1, 4.3])
+            hr.time.monotonic = lambda: next(ticks, 4.5)
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 6,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeLastAlloc": {"SPX": 2, "NDX": 2, "R3K": 2},
+                "universeBucketFailStreak": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeStableRuns": 0,
+            }
+
+            _, _, _, meta = hr.analyze_universe_batch(state)
+            self.assertFalse(meta.get("softBudgetStop"))
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.build_rotating_batch = original_build_batch
+            hr.time.monotonic = original_monotonic
+
     def test_stressed_pressure_caps_bucket_attempts(self):
         original_parse_quote = hr.parse_quote
         try:
@@ -3766,6 +3812,31 @@ class CalibrationRegimeTests(unittest.TestCase):
         adj, meta = hr.confidence_runtime_history_adjustment(rows, raw_conf=70)
         self.assertLessEqual(adj, -1)
         self.assertEqual(meta.get("status"), "ok")
+
+    def test_runtime_history_adjustment_respects_recent_stress_decay(self):
+        rows = []
+        for i in range(150):
+            stressed = i >= 90
+            rows.append({
+                "confidence": 68 if stressed else 56,
+                "trigger_count": 0 if stressed else 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeScan": {
+                    "timedOut": bool(stressed),
+                    "budgetHit": False,
+                    "softBudgetStop": bool(stressed),
+                    "batchSize": 10,
+                    "processed": 5 if stressed else 9,
+                    "bucketAttempts": {"SPX": 4, "NDX": 2 if stressed else 3, "R3K": 0 if stressed else 3},
+                },
+            })
+
+        adj, meta = hr.confidence_runtime_history_adjustment(rows, raw_conf=68)
+        self.assertLessEqual(adj, -1)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreaterEqual(meta.get("recentShare", 0), hr.RUNTIME_CONF_STRESS_RECENT_SHARE_MIN)
+        self.assertLessEqual(meta.get("recentGap", 1), hr.RUNTIME_CONF_STRESS_RECENT_GAP_MAX)
 
     def test_apply_calibration_exposes_runtime_history_meta(self):
         rows = []

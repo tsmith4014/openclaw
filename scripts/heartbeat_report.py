@@ -135,6 +135,10 @@ CALIBRATION_ALERT_ONLY_DRIFT_MAX_DAMP = 0.18
 RUNTIME_FALLBACK_THIN_SAMPLE_RUNS = 14
 RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
 
+UNIVERSE_SOFT_STOP_MIN_PROCESSED_RATIO_CALM = 0.38
+RUNTIME_CONF_STRESS_RECENT_SHARE_MIN = 0.40
+RUNTIME_CONF_STRESS_RECENT_GAP_MAX = -0.09
+
 UNIVERSE_BUCKETS = {
     "SPX": {
         "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us", "LLY": "lly.us",
@@ -1458,7 +1462,14 @@ def analyze_universe_batch(state):
         if pressure >= 1 or timeout_streak >= 1:
             coverage_quality_ok = True
 
-        if bucket_coverage_ok and coverage_quality_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
+        processed_success_ratio = (len(coarse) / attempted) if attempted > 0 else 0.0
+        processed_quality_ok = True
+        if pressure == 0 and timeout_streak == 0:
+            # In calm regimes, avoid soft-stopping when too many attempts are misses.
+            # This preserves broader rotating symbol coverage without relaxing hard budget caps.
+            processed_quality_ok = processed_success_ratio >= UNIVERSE_SOFT_STOP_MIN_PROCESSED_RATIO_CALM
+
+        if bucket_coverage_ok and coverage_quality_ok and processed_quality_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
 
@@ -5194,11 +5205,31 @@ def confidence_runtime_history_adjustment(rows, raw_conf, window=130):
     avg_stress = sum(x[3] * x[2] for x in stressed_pairs) / w_sum
     gap = observed - expected
 
+    recent_cut = min(24, len(stressed_pairs))
+    recent_pairs = stressed_pairs[-recent_cut:] if recent_cut > 0 else []
+    recent_w_sum = sum(x[2] for x in recent_pairs)
+    recent_share = (recent_w_sum / w_sum) if w_sum > 0 else 0.0
+    recent_gap = None
+    if recent_w_sum >= 2.5:
+        recent_obs = sum(x[0] * x[2] for x in recent_pairs) / recent_w_sum
+        recent_exp = sum(x[1] * x[2] for x in recent_pairs) / recent_w_sum
+        recent_gap = recent_obs - recent_exp
+
     adj = 0
     if raw_conf >= 69 and avg_stress >= 0.82 and gap <= -0.13:
         adj = -2
     elif raw_conf >= 65 and avg_stress >= 0.75 and gap <= -0.08:
         adj = -1
+
+    # Recent SQLite runtime stress should weigh slightly more than distant history
+    # when stressed high-confidence calibration quality is decaying.
+    if (
+        raw_conf >= 66
+        and isinstance(recent_gap, (int, float))
+        and recent_share >= RUNTIME_CONF_STRESS_RECENT_SHARE_MIN
+        and recent_gap <= RUNTIME_CONF_STRESS_RECENT_GAP_MAX
+    ):
+        adj = min(adj, -1)
 
     if w_sum < 9.0:
         adj = int(clamp(adj, -1, 0))
@@ -5211,6 +5242,8 @@ def confidence_runtime_history_adjustment(rows, raw_conf, window=130):
         "expected": round(expected, 3),
         "gap": round(gap, 3),
         "avgStress": round(avg_stress, 3),
+        "recentShare": round(recent_share, 3),
+        "recentGap": round(recent_gap, 3) if isinstance(recent_gap, (int, float)) else None,
         "window": len(recent),
     }
 
