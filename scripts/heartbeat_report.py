@@ -3193,6 +3193,34 @@ def load_confidence_calibration(conn, lookback=260):
     recent_universe_factor, recent_universe_meta = recent_universe_health_factor(recent_rows)
     recent_runtime_factor, recent_runtime_meta = recent_runtime_tuning_quality_factor(recent_rows)
 
+    # Composite SQLite quality gate: combine strict horizon follow-through with
+    # runtime rotation quality so confidence fit stays conservative during
+    # low-quality + weak-coverage regimes.
+    recent_quality_composite_factor = 1.0
+    recent_quality_composite_meta = {
+        "status": "ok",
+        "strictHorizonRate": round(strict_horizon_rate, 3) if isinstance(strict_horizon_rate, (int, float)) else None,
+        "runtimeFactor": round(recent_runtime_factor, 3),
+        "universeFactor": round(recent_universe_factor, 3),
+    }
+    if isinstance(strict_horizon_rate, (int, float)):
+        strict_horizon_quality = clamp((float(strict_horizon_rate) - 0.16) / 0.34, 0.62, 1.0)
+        recent_quality_composite_factor *= strict_horizon_quality
+        recent_quality_composite_meta["strictHorizonQualityFactor"] = round(strict_horizon_quality, 3)
+    if isinstance(recent_runtime_factor, (int, float)) and isinstance(recent_universe_factor, (int, float)):
+        runtime_universe_blend = clamp((float(recent_runtime_factor) * 0.65) + (float(recent_universe_factor) * 0.35), 0.70, 1.0)
+        recent_quality_composite_factor *= runtime_universe_blend
+        recent_quality_composite_meta["runtimeUniverseBlend"] = round(runtime_universe_blend, 3)
+
+    # If recent strict high-confidence support is thin, tighten this composite gate
+    # so SQLite calibration remains quality-first until support recovers.
+    if recent_high_conf_support < 10 and recent_strict_share < 0.22:
+        recent_quality_composite_factor = clamp(recent_quality_composite_factor * 0.93, 0.58, 1.0)
+        recent_quality_composite_meta["thinHighConfidenceSupportGuard"] = True
+    else:
+        recent_quality_composite_meta["thinHighConfidenceSupportGuard"] = False
+    recent_quality_composite_factor = clamp(recent_quality_composite_factor, 0.58, 1.0)
+
     recent_strict_factor = 1.0
     if recent_cal is not None:
         # Guard against alert-only dominated windows over-influencing SQLite calibration blending.
@@ -3404,6 +3432,13 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Composite strict+runtime quality gate from SQLite history.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(recent_quality_composite_factor), 0.58, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         if recent_strict_factor < 0.999:
             if isinstance(recent_cal.get("effectiveSamples"), (int, float)):
                 recent_cal["effectiveSamples"] = round(float(recent_cal["effectiveSamples"]) * recent_strict_factor, 1)
@@ -3464,6 +3499,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentUniverseHealthMeta"] = recent_universe_meta
         cal["recentRuntimeTuningFactor"] = round(recent_runtime_factor, 3)
         cal["recentRuntimeTuningMeta"] = recent_runtime_meta
+        cal["recentQualityCompositeFactor"] = round(recent_quality_composite_factor, 3)
+        cal["recentQualityCompositeMeta"] = recent_quality_composite_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
         cal["strictRecentOutcomeDriftMeta"] = strict_recent_drift_meta
         cal["strictRecentOutcomeVolatilityFactor"] = round(strict_recent_volatility_factor, 3)
@@ -4028,6 +4065,25 @@ def load_universe_runtime_tuning(conn, lookback=36):
         target = min(target, timeout_safe)
     elif timeout_rate <= 0.10 and broad_coverage_rate >= 0.75 and processed_ratio >= 0.78:
         target = target + 1
+
+    # Early friction guard: if recent symbol rotation is weakening while throughput
+    # is soft, trim expansion pressure before hard timeout rates rise.
+    rotation_friction_guard = (
+        isinstance(recent_symbol_coverage_rate, (int, float))
+        and isinstance(symbol_coverage_trend, (int, float))
+        and recent_symbol_coverage_rate < 0.70
+        and symbol_coverage_trend <= -0.04
+        and (
+            (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.70)
+            or (isinstance(recent_soft_stop_rate, (int, float)) and recent_soft_stop_rate >= 0.62)
+        )
+    )
+    if rotation_friction_guard:
+        ceiling = min(ceiling, UNIVERSE_BATCH_CEILING_TIMEOUT_MED)
+        soften_target = avg_attempted if avg_attempted > 0 else target
+        target = min(target, max(UNIVERSE_BATCH_MIN_STRESSED, soften_target))
+        recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
+        soft_budget_util = min(soft_budget_util, 0.82)
 
     # Broader rotating universe coverage recovery (symbol-level, not just bucket-level).
     coverage_expansion_ok = coverage_expansion_allowed(
@@ -4685,6 +4741,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "symbolCoverageTrend": round(symbol_coverage_trend, 3) if isinstance(symbol_coverage_trend, (int, float)) else None,
         "symbolRotationSoftStress": symbol_rotation_soft_stress,
         "symbolRotationRecoveryOverride": symbol_rotation_recovery_override,
+        "rotationFrictionGuard": rotation_friction_guard,
         "avgSymbolDiversityRatio": round(avg_symbol_diversity_ratio, 3) if isinstance(avg_symbol_diversity_ratio, (int, float)) else None,
         "recentSymbolDiversityRatio": round(recent_symbol_diversity_ratio, 3) if isinstance(recent_symbol_diversity_ratio, (int, float)) else None,
         "symbolDiversityTrend": round(symbol_diversity_trend, 3) if isinstance(symbol_diversity_trend, (int, float)) else None,
@@ -6158,6 +6215,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # SQLite runtime tuning quality gate (coverage/diversity/timeout health)
         # protects confidence quality when universe expansion conditions deteriorate.
         fit_factor *= clamp(float(cal_recent_runtime_tuning_factor), 0.72, 1.0)
+
+    cal_recent_quality_composite_factor = cal.get("recentQualityCompositeFactor")
+    if isinstance(cal_recent_quality_composite_factor, (int, float)):
+        # Cross-gate from SQLite strict horizon follow-through + runtime quality.
+        # Keeps confidence influence conservative in low-quality/high-friction regimes.
+        fit_factor *= clamp(float(cal_recent_quality_composite_factor), 0.58, 1.0)
 
     cal_recent_hi_conf_strict_support_factor = cal.get("recentHighConfidenceStrictSupportFactor")
     if isinstance(cal_recent_hi_conf_strict_support_factor, (int, float)):
