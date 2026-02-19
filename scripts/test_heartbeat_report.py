@@ -1075,6 +1075,7 @@ class CalibrationQualityTests(unittest.TestCase):
                 "universeRuntimeTuning": {
                     "expansionConfidence": 0.74,
                     "recentTimeoutRate": 0.08,
+                    "broadCoverageRate": 0.78,
                     "recentSymbolCoverageRate": 0.67,
                     "recentSymbolDiversityRatio": 0.95,
                     "recentSymbolConcentration": 0.12,
@@ -1084,6 +1085,29 @@ class CalibrationQualityTests(unittest.TestCase):
         factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
         self.assertGreater(factor, 0.95)
         self.assertEqual(meta.get("status"), "ok")
+
+    def test_recent_runtime_tuning_quality_factor_damps_on_low_broad_coverage(self):
+        rows = []
+        for _ in range(80):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.69,
+                    "recentTimeoutRate": 0.10,
+                    "broadCoverageRate": 0.56,
+                    "recentSymbolCoverageRate": 0.74,
+                    "recentSymbolDiversityRatio": 0.82,
+                    "recentSymbolConcentration": 0.14,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("broadCoverageRate", 1.0), 0.65)
 
     def test_apply_calibration_surfaces_recent_runtime_tuning_factor(self):
         cal = {
@@ -1116,6 +1140,7 @@ class CalibrationQualityTests(unittest.TestCase):
                 "universeRuntimeTuning": {
                     "expansionConfidence": 0.72,
                     "recentTimeoutRate": 0.06,
+                    "broadCoverageRate": 0.80,
                     "recentSymbolCoverageRate": 0.78,
                     "recentSymbolDiversityRatio": 0.83,
                     "recentSymbolConcentration": 0.13,
@@ -1130,6 +1155,7 @@ class CalibrationQualityTests(unittest.TestCase):
                 "universeRuntimeTuning": {
                     "expansionConfidence": 0.55,
                     "recentTimeoutRate": 0.20,
+                    "broadCoverageRate": 0.62,
                     "recentSymbolCoverageRate": 0.62,
                     "recentSymbolDiversityRatio": 0.71,
                     "recentSymbolConcentration": 0.23,
@@ -1140,6 +1166,7 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(factor, 0.9)
         self.assertEqual(meta.get("status"), "ok")
         self.assertGreater(meta.get("driftTimeoutRate", 0.0), 0.05)
+        self.assertLess(meta.get("driftBroadCoverage", 0.0), -0.05)
         self.assertLess(meta.get("driftSymbolCoverage", 0.0), -0.04)
 
     def test_recent_runtime_tuning_quality_factor_damps_on_effective_breadth_decay(self):

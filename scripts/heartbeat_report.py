@@ -1474,6 +1474,14 @@ def analyze_universe_batch(state):
             uncovered_ratio = uncovered_buckets / max(1, len(required_buckets))
             timeout_mult *= (1.0 - (0.14 * uncovered_ratio))
 
+        # In-run miss control: if a bucket has repeated misses and other buckets
+        # still need coverage, trim timeout slightly to preserve broad rotation
+        # and avoid end-of-budget hard timeouts.
+        miss_count = max(0, int(bucket_attempts.get(bucket_name, 0)) - int(bucket_hits.get(bucket_name, 0)))
+        if uncovered_buckets > 0 and miss_count >= 2:
+            miss_scale = clamp((miss_count - 1) / 3.0, 0.0, 1.0)
+            timeout_mult *= (1.0 - (0.12 * miss_scale))
+
         per_quote_timeout = clamp((remaining / max(1, len(batch) - idx)) * timeout_mult, timeout_floor, timeout_cap)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
@@ -2606,6 +2614,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     support = 0
     exp_conf = []
     timeout_vals = []
+    broad_cov_vals = []
     symbol_cov_vals = []
     diversity_vals = []
     concentration_vals = []
@@ -2634,6 +2643,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         rt_val = float(rt) if isinstance(rt, (int, float)) else None
         if rt_val is not None:
             timeout_vals.append(rt_val)
+
+        bcov = tuning.get("broadCoverageRate")
+        bcov_val = float(bcov) if isinstance(bcov, (int, float)) else None
+        if bcov_val is not None:
+            broad_cov_vals.append(bcov_val)
 
         rsc = tuning.get("recentSymbolCoverageRate")
         rsc_val = float(rsc) if isinstance(rsc, (int, float)) else None
@@ -2678,6 +2692,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         runtime_seq.append({
             "expansionConfidence": ec_val,
             "recentTimeoutRate": rt_val,
+            "broadCoverageRate": bcov_val,
             "recentSymbolCoverageRate": rsc_val,
             "recentSymbolDiversityRatio": rsd_val,
             "recentSymbolConcentration": rcon_val,
@@ -2693,6 +2708,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
 
     avg_exp_conf = statistics.fmean(exp_conf) if exp_conf else None
     avg_recent_timeout = statistics.fmean(timeout_vals) if timeout_vals else None
+    avg_broad_cov = statistics.fmean(broad_cov_vals) if broad_cov_vals else None
     avg_recent_symbol_cov = statistics.fmean(symbol_cov_vals) if symbol_cov_vals else None
     avg_recent_symbol_div = statistics.fmean(diversity_vals) if diversity_vals else None
     avg_recent_symbol_conc = statistics.fmean(concentration_vals) if concentration_vals else None
@@ -2709,6 +2725,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_timeout, (int, float)) and avg_recent_timeout > 0.12:
         scale = clamp((float(avg_recent_timeout) - 0.12) / 0.16, 0.0, 1.0)
         factor *= (1.0 - (0.11 * scale))
+    if isinstance(avg_broad_cov, (int, float)) and avg_broad_cov < 0.74:
+        scale = clamp((0.74 - float(avg_broad_cov)) / 0.22, 0.0, 1.0)
+        factor *= (1.0 - (0.08 * scale))
     if isinstance(avg_recent_symbol_cov, (int, float)) and avg_recent_symbol_cov < 0.72:
         scale = clamp((0.72 - float(avg_recent_symbol_cov)) / 0.22, 0.0, 1.0)
         cov_penalty = 0.10 * scale
@@ -2745,6 +2764,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         factor *= (1.0 - (0.09 * scale))
 
     drift_timeout = None
+    drift_broad_cov = None
     drift_symbol_cov = None
     drift_symbol_div = None
     drift_symbol_conc = None
@@ -2765,6 +2785,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
 
         old_timeout = _avg_metric(older, "recentTimeoutRate")
         new_timeout = _avg_metric(newer, "recentTimeoutRate")
+        old_broad_cov = _avg_metric(older, "broadCoverageRate")
+        new_broad_cov = _avg_metric(newer, "broadCoverageRate")
         old_cov = _avg_metric(older, "recentSymbolCoverageRate")
         new_cov = _avg_metric(newer, "recentSymbolCoverageRate")
         old_div = _avg_metric(older, "recentSymbolDiversityRatio")
@@ -2789,6 +2811,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_timeout > 0.05:
                 scale = clamp((drift_timeout - 0.05) / 0.18, 0.0, 1.0)
                 factor *= (1.0 - (0.08 * scale))
+        if isinstance(old_broad_cov, (int, float)) and isinstance(new_broad_cov, (int, float)):
+            drift_broad_cov = float(new_broad_cov) - float(old_broad_cov)
+            if drift_broad_cov < -0.05:
+                scale = clamp((abs(drift_broad_cov) - 0.05) / 0.20, 0.0, 1.0)
+                factor *= (1.0 - (0.07 * scale))
         if isinstance(old_cov, (int, float)) and isinstance(new_cov, (int, float)):
             drift_symbol_cov = float(new_cov) - float(old_cov)
             if drift_symbol_cov < -0.04:
@@ -2842,6 +2869,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "support": support,
         "expansionConfidence": round(avg_exp_conf, 3) if isinstance(avg_exp_conf, (int, float)) else None,
         "recentTimeoutRate": round(avg_recent_timeout, 3) if isinstance(avg_recent_timeout, (int, float)) else None,
+        "broadCoverageRate": round(avg_broad_cov, 3) if isinstance(avg_broad_cov, (int, float)) else None,
         "recentSymbolCoverageRate": round(avg_recent_symbol_cov, 3) if isinstance(avg_recent_symbol_cov, (int, float)) else None,
         "recentSymbolDiversityRatio": round(avg_recent_symbol_div, 3) if isinstance(avg_recent_symbol_div, (int, float)) else None,
         "recentSymbolConcentration": round(avg_recent_symbol_conc, 3) if isinstance(avg_recent_symbol_conc, (int, float)) else None,
@@ -2851,6 +2879,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
+        "driftBroadCoverage": round(drift_broad_cov, 3) if isinstance(drift_broad_cov, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
         "driftSymbolDiversity": round(drift_symbol_div, 3) if isinstance(drift_symbol_div, (int, float)) else None,
         "driftSymbolConcentration": round(drift_symbol_conc, 3) if isinstance(drift_symbol_conc, (int, float)) else None,
