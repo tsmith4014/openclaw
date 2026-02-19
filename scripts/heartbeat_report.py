@@ -3152,7 +3152,18 @@ def load_confidence_calibration(conn, lookback=260):
             strict_horizon_vals.append(float(out))
     strict_horizon_support = len(strict_horizon_vals)
     strict_horizon_rate = statistics.fmean(strict_horizon_vals) if strict_horizon_vals else None
-    strict_horizon_support_factor = clamp(strict_horizon_support / 18.0, 0.58, 1.0)
+    strict_horizon_support_floor = 0.58
+    strict_horizon_support_target = 18.0
+    # If recent high-confidence support is thin and strict share is weak,
+    # damp horizon-based fit influence more aggressively until SQLite evidence improves.
+    if recent_high_conf_support < 10 and recent_strict_share < 0.22:
+        strict_horizon_support_floor = 0.50
+        strict_horizon_support_target = 22.0
+    strict_horizon_support_factor = clamp(strict_horizon_support / strict_horizon_support_target, strict_horizon_support_floor, 1.0)
+    strict_horizon_hi_conf_guard = 1.0
+    if recent_high_conf_support < 10 and recent_strict_share < 0.22:
+        strict_horizon_hi_conf_guard = clamp(recent_high_conf_support / 12.0, 0.50, 1.0)
+        strict_horizon_support_factor = clamp(strict_horizon_support_factor * strict_horizon_hi_conf_guard, 0.50, 1.0)
     strict_horizon_rate_factor = 1.0
     if isinstance(strict_horizon_rate, (int, float)):
         strict_horizon_rate_factor = clamp((float(strict_horizon_rate) - 0.14) / 0.44, 0.60, 1.0)
@@ -3447,6 +3458,7 @@ def load_confidence_calibration(conn, lookback=260):
         cal["strictHorizonRecentSupport"] = int(strict_horizon_support)
         cal["strictHorizonRecentRate"] = round(strict_horizon_rate, 3) if isinstance(strict_horizon_rate, (int, float)) else None
         cal["strictHorizonRecentSupportFactor"] = round(strict_horizon_support_factor, 3)
+        cal["strictHorizonRecentHiConfGuard"] = round(strict_horizon_hi_conf_guard, 3)
         cal["strictHorizonRecentRateFactor"] = round(strict_horizon_rate_factor, 3)
         cal["recentUniverseHealthFactor"] = round(recent_universe_factor, 3)
         cal["recentUniverseHealthMeta"] = recent_universe_meta
@@ -3756,6 +3768,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
         timeout_trend_stressed = (recent_timeout_rate >= 0.28 and timeout_trend >= 0.08)
         if recent_processed_rows:
             recent_processed_ratio = statistics.fmean(recent_processed_rows)
+
+    # Trend-aware expansion damping: when recent timeout pressure is rising faster
+    # than long-run history, keep coverage expansion confidence conservative so
+    # broader rotation improvements do not reintroduce timeout regressions.
+    recent_timeout_expansion_factor = 1.0
+    if recent_window >= 6:
+        timeout_pressure = max(0.0, recent_timeout_rate - 0.10)
+        timeout_drift = max(0.0, timeout_trend)
+        recent_timeout_expansion_factor = clamp(1.0 - (timeout_pressure * 0.90) - (timeout_drift * 0.80), 0.58, 1.0)
 
     if timeout_rate >= 0.35:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
@@ -4254,6 +4275,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         processed_expansion_factor = clamp(0.72 + (float(recent_processed_ratio) * 0.35), 0.72, 1.0)
         expansion_runtime_factor *= processed_expansion_factor
         expansion_confidence *= processed_expansion_factor
+    if isinstance(recent_timeout_expansion_factor, (int, float)) and recent_timeout_expansion_factor < 0.999:
+        expansion_runtime_factor *= recent_timeout_expansion_factor
+        expansion_confidence *= recent_timeout_expansion_factor
     expansion_confidence = clamp(expansion_confidence, 0.50, 1.0)
 
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
@@ -4678,6 +4702,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "budgetMatchMode": budget_match_mode,
         "expansionConfidence": round(expansion_confidence, 3),
         "expansionRuntimeFactor": round(clamp(expansion_runtime_factor, 0.50, 1.0), 3),
+        "recentTimeoutExpansionFactor": round(recent_timeout_expansion_factor, 3) if recent_window >= 6 else None,
         "scanBudgetSec": round(current_budget, 3),
     }
 
