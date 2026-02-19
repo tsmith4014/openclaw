@@ -2718,6 +2718,22 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
     avg_recent_processed_ratio = statistics.fmean(processed_ratio_vals) if processed_ratio_vals else None
 
+    # Recency stress composite from SQLite runtime rows: sustained timeout +
+    # concentration + weak throughput should damp confidence even when global
+    # averages still look acceptable.
+    recent_slice = runtime_seq[-min(18, len(runtime_seq)):] if runtime_seq else []
+    rec_timeout = [float(r.get("recentTimeoutRate")) for r in recent_slice if isinstance(r.get("recentTimeoutRate"), (int, float))]
+    rec_div = [float(r.get("recentSymbolDiversityRatio")) for r in recent_slice if isinstance(r.get("recentSymbolDiversityRatio"), (int, float))]
+    rec_conc = [float(r.get("recentSymbolConcentration")) for r in recent_slice if isinstance(r.get("recentSymbolConcentration"), (int, float))]
+    rec_proc = [float(r.get("recentProcessedRatio")) for r in recent_slice if isinstance(r.get("recentProcessedRatio"), (int, float))]
+    rec_imb = [float(r.get("recentBucketCoverageImbalance")) for r in recent_slice if isinstance(r.get("recentBucketCoverageImbalance"), (int, float))]
+
+    recent_timeout_avg = statistics.fmean(rec_timeout) if rec_timeout else None
+    recent_div_avg = statistics.fmean(rec_div) if rec_div else None
+    recent_conc_avg = statistics.fmean(rec_conc) if rec_conc else None
+    recent_proc_avg = statistics.fmean(rec_proc) if rec_proc else None
+    recent_imb_avg = statistics.fmean(rec_imb) if rec_imb else None
+
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
         scale = clamp((0.64 - float(avg_exp_conf)) / 0.20, 0.0, 1.0)
@@ -2762,6 +2778,31 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_processed_ratio, (int, float)) and avg_recent_processed_ratio < 0.68:
         scale = clamp((0.68 - float(avg_recent_processed_ratio)) / 0.20, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+
+    # Additional recency-pressure gate from SQLite history.
+    if (
+        isinstance(recent_timeout_avg, (int, float))
+        and recent_timeout_avg > 0.11
+        and isinstance(recent_div_avg, (int, float))
+        and recent_div_avg < 0.76
+    ):
+        rec_scale = clamp((recent_timeout_avg - 0.11) / 0.16, 0.0, 1.0)
+        div_scale = clamp((0.76 - recent_div_avg) / 0.18, 0.0, 1.0)
+        factor *= (1.0 - (0.08 * ((rec_scale * 0.6) + (div_scale * 0.4))))
+
+    if (
+        isinstance(recent_conc_avg, (int, float))
+        and recent_conc_avg > 0.20
+        and isinstance(recent_proc_avg, (int, float))
+        and recent_proc_avg < 0.66
+    ):
+        conc_scale = clamp((recent_conc_avg - 0.20) / 0.10, 0.0, 1.0)
+        proc_scale = clamp((0.66 - recent_proc_avg) / 0.20, 0.0, 1.0)
+        factor *= (1.0 - (0.07 * ((conc_scale * 0.55) + (proc_scale * 0.45))))
+
+    if isinstance(recent_imb_avg, (int, float)) and recent_imb_avg > 0.28:
+        imb_scale = clamp((recent_imb_avg - 0.28) / 0.14, 0.0, 1.0)
+        factor *= (1.0 - (0.05 * imb_scale))
 
     drift_timeout = None
     drift_broad_cov = None
@@ -2878,6 +2919,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
+        "recentSliceTimeoutRate": round(recent_timeout_avg, 3) if isinstance(recent_timeout_avg, (int, float)) else None,
+        "recentSliceSymbolDiversity": round(recent_div_avg, 3) if isinstance(recent_div_avg, (int, float)) else None,
+        "recentSliceSymbolConcentration": round(recent_conc_avg, 3) if isinstance(recent_conc_avg, (int, float)) else None,
+        "recentSliceProcessedRatio": round(recent_proc_avg, 3) if isinstance(recent_proc_avg, (int, float)) else None,
+        "recentSliceBucketImbalance": round(recent_imb_avg, 3) if isinstance(recent_imb_avg, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftBroadCoverage": round(drift_broad_cov, 3) if isinstance(drift_broad_cov, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
@@ -3950,7 +3996,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
             or (isinstance(recent_symbol_diversity_ratio, (int, float)) and recent_symbol_diversity_ratio <= 0.76)
             or (isinstance(symbol_diversity_trend, (int, float)) and symbol_diversity_trend <= -0.08)
         )
-        if concentration_guard:
+        imbalance_guard = (
+            isinstance(recent_max_bucket_share_avg, (int, float))
+            and recent_max_bucket_share_avg >= 0.56
+            and (
+                (isinstance(recent_processed_ratio, (int, float)) and recent_processed_ratio < 0.68)
+                or (isinstance(processed_ratio_trend, (int, float)) and processed_ratio_trend <= -0.08)
+                or (isinstance(recent_timeout_rate, (int, float)) and recent_timeout_rate >= 0.10)
+            )
+        )
+        if concentration_guard or imbalance_guard:
             expansion_cap = 0
 
         # Recovery carve-out: allow one cautious expansion slot when concentration
@@ -3987,6 +4042,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         # is improving, allow a single expansion step for coverage catch-up.
         if (
             expansion_cap == 0
+            and (not imbalance_guard)
             and isinstance(recent_symbol_diversity_ratio, (int, float))
             and recent_symbol_diversity_ratio <= 0.76
             and isinstance(symbol_diversity_trend, (int, float))

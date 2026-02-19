@@ -1129,6 +1129,75 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("calRecentRuntimeTuningMeta", {}).get("status"), "ok")
         self.assertLessEqual(adjusted, 68)
 
+    def test_recent_runtime_tuning_quality_factor_recency_stress_penalty_surfaces_slice_metrics(self):
+        rows = []
+        for _ in range(55):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.72,
+                    "recentTimeoutRate": 0.08,
+                    "broadCoverageRate": 0.79,
+                    "recentSymbolCoverageRate": 0.77,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.14,
+                    "recentProcessedRatio": 0.77,
+                    "recentBucketCoverageImbalance": 0.22,
+                },
+            })
+        for _ in range(20):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.59,
+                    "recentTimeoutRate": 0.20,
+                    "broadCoverageRate": 0.66,
+                    "recentSymbolCoverageRate": 0.69,
+                    "recentSymbolDiversityRatio": 0.71,
+                    "recentSymbolConcentration": 0.24,
+                    "recentProcessedRatio": 0.59,
+                    "recentBucketCoverageImbalance": 0.34,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.88)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("recentSliceTimeoutRate", 0.0), 0.12)
+        self.assertLess(meta.get("recentSliceSymbolDiversity", 1.0), 0.78)
+        self.assertGreater(meta.get("recentSliceBucketImbalance", 0.0), 0.28)
+
+    def test_recent_runtime_tuning_quality_factor_neutral_when_recent_slice_healthy(self):
+        rows = []
+        for _ in range(75):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.75,
+                    "recentTimeoutRate": 0.06,
+                    "broadCoverageRate": 0.80,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.88,
+                    "recentSymbolConcentration": 0.12,
+                    "recentProcessedRatio": 0.79,
+                    "recentBucketCoverageImbalance": 0.20,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertGreaterEqual(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("recentSliceTimeoutRate", 1.0), 0.10)
+
     def test_recent_runtime_tuning_quality_factor_damps_when_runtime_drift_worsens(self):
         rows = []
         for i in range(36):
