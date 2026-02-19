@@ -1239,6 +1239,47 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
         self.assertLess(meta.get("recentSliceTimeoutRate", 1.0), 0.10)
 
+    def test_recent_runtime_tuning_quality_factor_damps_when_recent_slice_broad_coverage_drops_with_timeout_pressure(self):
+        rows = []
+        for _ in range(55):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.74,
+                    "recentTimeoutRate": 0.07,
+                    "broadCoverageRate": 0.80,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.86,
+                    "recentSymbolConcentration": 0.13,
+                    "recentProcessedRatio": 0.78,
+                },
+            })
+        for _ in range(18):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.61,
+                    "recentTimeoutRate": 0.19,
+                    "broadCoverageRate": 0.62,
+                    "recentSymbolCoverageRate": 0.69,
+                    "recentSymbolDiversityRatio": 0.74,
+                    "recentSymbolConcentration": 0.21,
+                    "recentProcessedRatio": 0.63,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.9)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("recentSliceBroadCoverage", 1.0), 0.68)
+        self.assertGreater(meta.get("recentSliceTimeoutRate", 0.0), 0.10)
+
     def test_recent_runtime_tuning_quality_factor_damps_when_runtime_drift_worsens(self):
         rows = []
         for i in range(36):
@@ -2293,6 +2334,25 @@ class RuntimeTuningTests(unittest.TestCase):
                 recent_effective_breadth=0.72,
                 recent_symbol_diversity=0.81,
                 symbol_diversity_trend=-0.04,
+            )
+        )
+
+    def test_coverage_expansion_gate_allows_fast_diversity_recovery_when_timeout_pressure_is_low(self):
+        self.assertTrue(
+            hr.coverage_expansion_allowed(
+                timeout_rate=0.05,
+                broad_coverage_rate=0.83,
+                avg_elapsed_ratio=0.67,
+                timeout_trend_stressed=False,
+                soft_stop_rate=0.32,
+                recent_timeout_rate=0.05,
+                processed_ratio=0.79,
+                recent_effective_breadth=0.68,
+                recent_symbol_diversity=0.67,
+                symbol_diversity_trend=0.06,
+                symbol_coverage_trend=0.01,
+                recent_bucket_share=0.49,
+                bucket_share_trend=0.01,
             )
         )
 

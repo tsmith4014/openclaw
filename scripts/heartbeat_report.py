@@ -106,6 +106,7 @@ COVERAGE_EXPANSION_MIN_PROCESSED_RATIO = 0.62
 COVERAGE_EXPANSION_MIN_EFFECTIVE_BREADTH = 0.58
 COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY = 0.74
 COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_RECOVERY = 0.70
+COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_FAST_RECOVERY = 0.66
 COVERAGE_EXPANSION_MAX_RECENT_BUCKET_SHARE = 0.54
 COVERAGE_EXPANSION_MAX_BUCKET_SHARE_TREND = 0.05
 
@@ -253,7 +254,21 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
             and isinstance(symbol_coverage_trend, (int, float))
             and symbol_coverage_trend >= -0.02
         )
-        if diversity_recovery_ok:
+        fast_diversity_recovery_ok = (
+            isinstance(recent_timeout_rate, (int, float))
+            and recent_timeout_rate <= 0.06
+            and isinstance(recent_effective_breadth, (int, float))
+            and recent_effective_breadth >= 0.66
+            and isinstance(symbol_diversity_trend, (int, float))
+            and symbol_diversity_trend >= 0.05
+            and isinstance(symbol_coverage_trend, (int, float))
+            and symbol_coverage_trend >= 0.00
+            and isinstance(recent_bucket_share, (int, float))
+            and recent_bucket_share <= 0.50
+        )
+        if fast_diversity_recovery_ok:
+            diversity_floor = COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_FAST_RECOVERY
+        elif diversity_recovery_ok:
             diversity_floor = COVERAGE_EXPANSION_MIN_SYMBOL_DIVERSITY_RECOVERY
         if recent_symbol_diversity < diversity_floor:
             return False
@@ -2771,12 +2786,14 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     # averages still look acceptable.
     recent_slice = runtime_seq[-min(18, len(runtime_seq)):] if runtime_seq else []
     rec_timeout = [float(r.get("recentTimeoutRate")) for r in recent_slice if isinstance(r.get("recentTimeoutRate"), (int, float))]
+    rec_broad = [float(r.get("broadCoverageRate")) for r in recent_slice if isinstance(r.get("broadCoverageRate"), (int, float))]
     rec_div = [float(r.get("recentSymbolDiversityRatio")) for r in recent_slice if isinstance(r.get("recentSymbolDiversityRatio"), (int, float))]
     rec_conc = [float(r.get("recentSymbolConcentration")) for r in recent_slice if isinstance(r.get("recentSymbolConcentration"), (int, float))]
     rec_proc = [float(r.get("recentProcessedRatio")) for r in recent_slice if isinstance(r.get("recentProcessedRatio"), (int, float))]
     rec_imb = [float(r.get("recentBucketCoverageImbalance")) for r in recent_slice if isinstance(r.get("recentBucketCoverageImbalance"), (int, float))]
 
     recent_timeout_avg = statistics.fmean(rec_timeout) if rec_timeout else None
+    recent_broad_avg = statistics.fmean(rec_broad) if rec_broad else None
     recent_div_avg = statistics.fmean(rec_div) if rec_div else None
     recent_conc_avg = statistics.fmean(rec_conc) if rec_conc else None
     recent_proc_avg = statistics.fmean(rec_proc) if rec_proc else None
@@ -2837,6 +2854,16 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         rec_scale = clamp((recent_timeout_avg - 0.11) / 0.16, 0.0, 1.0)
         div_scale = clamp((0.76 - recent_div_avg) / 0.18, 0.0, 1.0)
         factor *= (1.0 - (0.08 * ((rec_scale * 0.6) + (div_scale * 0.4))))
+
+    if (
+        isinstance(recent_broad_avg, (int, float))
+        and recent_broad_avg < 0.68
+        and isinstance(recent_timeout_avg, (int, float))
+        and recent_timeout_avg > 0.10
+    ):
+        broad_scale = clamp((0.68 - recent_broad_avg) / 0.18, 0.0, 1.0)
+        timeout_scale = clamp((recent_timeout_avg - 0.10) / 0.16, 0.0, 1.0)
+        factor *= (1.0 - (0.06 * ((broad_scale * 0.55) + (timeout_scale * 0.45))))
 
     if (
         isinstance(recent_conc_avg, (int, float))
@@ -2968,6 +2995,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
         "recentSliceTimeoutRate": round(recent_timeout_avg, 3) if isinstance(recent_timeout_avg, (int, float)) else None,
+        "recentSliceBroadCoverage": round(recent_broad_avg, 3) if isinstance(recent_broad_avg, (int, float)) else None,
         "recentSliceSymbolDiversity": round(recent_div_avg, 3) if isinstance(recent_div_avg, (int, float)) else None,
         "recentSliceSymbolConcentration": round(recent_conc_avg, 3) if isinstance(recent_conc_avg, (int, float)) else None,
         "recentSliceProcessedRatio": round(recent_proc_avg, 3) if isinstance(recent_proc_avg, (int, float)) else None,
