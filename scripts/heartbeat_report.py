@@ -3216,6 +3216,39 @@ def load_confidence_calibration(conn, lookback=260):
     recent_universe_factor, recent_universe_meta = recent_universe_health_factor(recent_rows)
     recent_runtime_factor, recent_runtime_meta = recent_runtime_tuning_quality_factor(recent_rows)
 
+    # Additional SQLite runtime-regime drift gate: when recent symbol coverage is
+    # slipping while timeout pressure rises, damp confidence fit influence even if
+    # aggregate runtime quality has not fully degraded yet.
+    runtime_regime_drift_factor = 1.0
+    runtime_regime_drift_meta = {"status": "n/a"}
+    if isinstance(recent_runtime_meta, dict) and recent_runtime_meta.get("status") == "ok":
+        rr_timeout = recent_runtime_meta.get("recentTimeoutRate")
+        rr_cov = recent_runtime_meta.get("recentSymbolCoverageRate")
+        rr_div = recent_runtime_meta.get("recentSymbolDiversityRatio")
+        rr_imb = recent_runtime_meta.get("recentBucketCoverageImbalance")
+        rr_cov_drift = recent_runtime_meta.get("driftSymbolCoverage")
+        pressure = 0.0
+        if isinstance(rr_timeout, (int, float)) and isinstance(rr_cov, (int, float)):
+            if rr_timeout >= 0.14 and rr_cov <= 0.70:
+                pressure += clamp((rr_timeout - 0.14) / 0.12, 0.0, 1.0) * 0.45
+                pressure += clamp((0.70 - rr_cov) / 0.18, 0.0, 1.0) * 0.30
+        if isinstance(rr_cov_drift, (int, float)) and rr_cov_drift <= -0.05:
+            pressure += clamp((abs(rr_cov_drift) - 0.05) / 0.12, 0.0, 1.0) * 0.18
+        if isinstance(rr_div, (int, float)) and rr_div < 0.76:
+            pressure += clamp((0.76 - rr_div) / 0.14, 0.0, 1.0) * 0.12
+        if isinstance(rr_imb, (int, float)) and rr_imb > 0.30:
+            pressure += clamp((rr_imb - 0.30) / 0.20, 0.0, 1.0) * 0.14
+        runtime_regime_drift_factor = clamp(1.0 - pressure, 0.84, 1.0)
+        runtime_regime_drift_meta = {
+            "status": "ok",
+            "pressure": round(pressure, 3),
+            "recentTimeoutRate": round(rr_timeout, 3) if isinstance(rr_timeout, (int, float)) else None,
+            "recentSymbolCoverageRate": round(rr_cov, 3) if isinstance(rr_cov, (int, float)) else None,
+            "driftSymbolCoverage": round(rr_cov_drift, 3) if isinstance(rr_cov_drift, (int, float)) else None,
+            "recentSymbolDiversityRatio": round(rr_div, 3) if isinstance(rr_div, (int, float)) else None,
+            "recentBucketCoverageImbalance": round(rr_imb, 3) if isinstance(rr_imb, (int, float)) else None,
+        }
+
     # Composite SQLite quality gate: combine strict horizon follow-through with
     # runtime rotation quality so confidence fit stays conservative during
     # low-quality + weak-coverage regimes.
@@ -3455,6 +3488,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Runtime-regime drift guard: when coverage deteriorates while timeout
+        # pressure rises, taper fit influence before quality metrics fully roll over.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(runtime_regime_drift_factor), 0.84, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         # Composite strict+runtime quality gate from SQLite history.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(recent_quality_composite_factor), 0.58, 1.0),
@@ -3522,6 +3563,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentUniverseHealthMeta"] = recent_universe_meta
         cal["recentRuntimeTuningFactor"] = round(recent_runtime_factor, 3)
         cal["recentRuntimeTuningMeta"] = recent_runtime_meta
+        cal["runtimeRegimeDriftFactor"] = round(runtime_regime_drift_factor, 3)
+        cal["runtimeRegimeDriftMeta"] = runtime_regime_drift_meta
         cal["recentQualityCompositeFactor"] = round(recent_quality_composite_factor, 3)
         cal["recentQualityCompositeMeta"] = recent_quality_composite_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
@@ -4712,6 +4755,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
                 ):
                     # Severe recent under-rotation with healthy quotes: push stronger rebalance
                     # only while timeout/coverage pressure is controlled.
+                    coverage_bias[b] = max(coverage_bias[b], 2)
+                elif (
+                    b_recent_cov > 0
+                    and b_recent_cov < 0.28
+                    and hit_rate >= 0.30
+                    and isinstance(symbol_coverage_rate, (int, float))
+                    and symbol_coverage_rate < 0.84
+                    and timeout_rate <= 0.10
+                    and (not isinstance(recent_timeout_rate, (int, float)) or recent_timeout_rate <= 0.12)
+                    and (not isinstance(recent_symbol_diversity_ratio, (int, float)) or recent_symbol_diversity_ratio >= 0.80)
+                ):
+                    # Moderate under-rotation in otherwise healthy runtime: give a mild
+                    # extra catch-up nudge to broaden symbol coverage without raising batch size.
                     coverage_bias[b] = max(coverage_bias[b], 2)
                 elif b_recent_cov > 0 and b_recent_cov < 0.34:
                     coverage_bias[b] = max(coverage_bias[b], 1)
@@ -6260,6 +6316,12 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # protects confidence quality when universe expansion conditions deteriorate.
         fit_factor *= clamp(float(cal_recent_runtime_tuning_factor), 0.72, 1.0)
 
+    cal_runtime_regime_drift_factor = cal.get("runtimeRegimeDriftFactor")
+    if isinstance(cal_runtime_regime_drift_factor, (int, float)):
+        # SQLite drift gate: catches early runtime degradation (coverage slip + timeout pressure)
+        # before broader calibration metrics fully deteriorate.
+        fit_factor *= clamp(float(cal_runtime_regime_drift_factor), 0.84, 1.0)
+
     runtime_support_guard_factor = 1.0
     runtime_support_guard_meta = {"status": "n/a"}
     runtime_meta = cal.get("recentRuntimeTuningMeta") if isinstance(cal.get("recentRuntimeTuningMeta"), dict) else {}
@@ -6421,6 +6483,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or (isinstance(cal_alert_only_pressure_factor, (int, float)) and cal_alert_only_pressure_factor < 0.66)
         or (isinstance(cal_alert_only_drift_factor, (int, float)) and cal_alert_only_drift_factor < 0.88)
         or (isinstance(cal_recent_runtime_tuning_factor, (int, float)) and cal_recent_runtime_tuning_factor < 0.82)
+        or (isinstance(cal_runtime_regime_drift_factor, (int, float)) and cal_runtime_regime_drift_factor < 0.88)
         or (isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) and cal_recent_hi_conf_strict_share_factor < 0.60)
         or (isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) and cal_recent_window_hi_conf_support_factor < 0.64)
         or (isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) and cal_recent_window_hi_conf_strict_share_factor < 0.60)
@@ -6594,6 +6657,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "calAlertOnlyPressureDriftMeta": cal.get("alertOnlyPressureDriftMeta") if isinstance(cal, dict) else None,
         "calRecentRuntimeTuningFactor": round(cal_recent_runtime_tuning_factor, 3) if isinstance(cal_recent_runtime_tuning_factor, (int, float)) else None,
         "calRecentRuntimeTuningMeta": cal.get("recentRuntimeTuningMeta") if isinstance(cal, dict) else None,
+        "calRuntimeRegimeDriftFactor": round(cal_runtime_regime_drift_factor, 3) if isinstance(cal_runtime_regime_drift_factor, (int, float)) else None,
+        "calRuntimeRegimeDriftMeta": cal.get("runtimeRegimeDriftMeta") if isinstance(cal, dict) else None,
         "calRecentHighConfidenceStrictShareFactor": round(cal_recent_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_hi_conf_strict_share_factor, (int, float)) else None,
         "calRecentWindowHighConfidenceSupportFactor": round(cal_recent_window_hi_conf_support_factor, 3) if isinstance(cal_recent_window_hi_conf_support_factor, (int, float)) else None,
         "calRecentWindowHighConfidenceStrictShareFactor": round(cal_recent_window_hi_conf_strict_share_factor, 3) if isinstance(cal_recent_window_hi_conf_strict_share_factor, (int, float)) else None,

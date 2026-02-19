@@ -5526,6 +5526,68 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
         self.assertGreater(meta.get("recentSliceMaxBucketShare", 0.0), 0.55)
 
+    def test_apply_calibration_surfaces_runtime_regime_drift_meta(self):
+        cal = {
+            "slope": 0.09,
+            "intercept": 0.05,
+            "samples": 170,
+            "effectiveSamples": 130.0,
+            "observedRate": 0.50,
+            "r2": 0.70,
+            "lift": 0.12,
+            "recentLift": 0.08,
+            "brier": 0.19,
+            "recentBrier": 0.20,
+            "runtimeRegimeDriftFactor": 0.86,
+            "runtimeRegimeDriftMeta": {"status": "ok", "pressure": 0.19},
+        }
+        adjusted, meta = hr.apply_confidence_calibration(68, cal, rows=[])
+        self.assertEqual(meta.get("calRuntimeRegimeDriftFactor"), 0.86)
+        self.assertEqual(meta.get("calRuntimeRegimeDriftMeta", {}).get("status"), "ok")
+        self.assertLessEqual(adjusted, 68)
+
+    def test_runtime_tuning_low_timeout_can_boost_bias_for_underrotated_bucket(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        ndx_cycle = ["AAPL", "MSFT", "NVDA", "AMZN"]
+        # NDX should appear moderately under-rotated vs other buckets but runtime stays healthy.
+        for i in range(18):
+            ts = f"2026-02-19T02:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 8,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 2, "R3K": 3},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 3},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "elapsedSec": 2.2,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+
+            spx_tickers = ["JPM", "XOM", "UNH"]
+            r3k_tickers = ["URI", "GDX", "PAAS"]
+            for t in spx_tickers:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:SPX"))
+            for t in r3k_tickers:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:R3K"))
+            for t in [ndx_cycle[i % len(ndx_cycle)], ndx_cycle[(i + 1) % len(ndx_cycle)]]:
+                cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, t, 0.1, 0, "sample:NDX"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=18)
+        conn.close()
+
+        self.assertEqual(tuning.get("timeoutRate"), 0.0)
+        self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.84)
+        self.assertGreaterEqual((tuning.get("coverageBias") or {}).get("NDX", 0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
