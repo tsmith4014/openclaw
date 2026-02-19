@@ -4400,6 +4400,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if isinstance(recent_timeout_expansion_factor, (int, float)) and recent_timeout_expansion_factor < 0.999:
         expansion_runtime_factor *= recent_timeout_expansion_factor
         expansion_confidence *= recent_timeout_expansion_factor
+
+    # Trend-aware rotation guard: if symbol coverage is slipping, keep expansion
+    # conservative even when absolute timeout rate still looks healthy.
+    symbol_coverage_trend_expansion_factor = 1.0
+    if isinstance(symbol_coverage_trend, (int, float)):
+        if symbol_coverage_trend <= -0.08:
+            symbol_coverage_trend_expansion_factor = 0.74
+        elif symbol_coverage_trend <= -0.04:
+            symbol_coverage_trend_expansion_factor = 0.86
+    expansion_runtime_factor *= symbol_coverage_trend_expansion_factor
+    expansion_confidence *= symbol_coverage_trend_expansion_factor
+
     expansion_confidence = clamp(expansion_confidence, 0.50, 1.0)
 
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
@@ -4860,6 +4872,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "expansionConfidence": round(expansion_confidence, 3),
         "expansionRuntimeFactor": round(clamp(expansion_runtime_factor, 0.50, 1.0), 3),
         "recentTimeoutExpansionFactor": round(recent_timeout_expansion_factor, 3) if recent_window >= 6 else None,
+        "symbolCoverageTrendExpansionFactor": round(symbol_coverage_trend_expansion_factor, 3),
         "scanBudgetSec": round(current_budget, 3),
     }
 
@@ -6322,6 +6335,30 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         # before broader calibration metrics fully deteriorate.
         fit_factor *= clamp(float(cal_runtime_regime_drift_factor), 0.84, 1.0)
 
+    runtime_expansion_guard_factor = 1.0
+    runtime_expansion_guard_meta = {"status": "n/a"}
+    runtime_meta = cal.get("recentRuntimeTuningMeta") if isinstance(cal.get("recentRuntimeTuningMeta"), dict) else {}
+    if runtime_meta:
+        expansion_conf = runtime_meta.get("expansionConfidence")
+        trend_factor = runtime_meta.get("symbolCoverageTrendExpansionFactor")
+        recent_timeout = runtime_meta.get("recentTimeoutRate")
+        if isinstance(expansion_conf, (int, float)):
+            expansion_gate = clamp(0.76 + (0.24 * float(expansion_conf)), 0.76, 1.0)
+            runtime_expansion_guard_factor *= expansion_gate
+        if isinstance(trend_factor, (int, float)):
+            runtime_expansion_guard_factor *= clamp(float(trend_factor), 0.74, 1.0)
+        if isinstance(recent_timeout, (int, float)) and float(recent_timeout) >= 0.16:
+            timeout_pressure_gate = clamp(1.0 - ((float(recent_timeout) - 0.16) * 0.8), 0.84, 1.0)
+            runtime_expansion_guard_factor *= timeout_pressure_gate
+        runtime_expansion_guard_factor = clamp(runtime_expansion_guard_factor, 0.72, 1.0)
+        fit_factor *= runtime_expansion_guard_factor
+        runtime_expansion_guard_meta = {
+            "status": "ok",
+            "expansionConfidence": round(float(expansion_conf), 3) if isinstance(expansion_conf, (int, float)) else None,
+            "symbolCoverageTrendExpansionFactor": round(float(trend_factor), 3) if isinstance(trend_factor, (int, float)) else None,
+            "recentTimeoutRate": round(float(recent_timeout), 3) if isinstance(recent_timeout, (int, float)) else None,
+        }
+
     runtime_support_guard_factor = 1.0
     runtime_support_guard_meta = {"status": "n/a"}
     runtime_meta = cal.get("recentRuntimeTuningMeta") if isinstance(cal.get("recentRuntimeTuningMeta"), dict) else {}
@@ -6494,6 +6531,7 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         or strict_empirical_factor < 0.58
         or recent_regime_quality_factor < 0.58
         or window_support_factor < 0.58
+        or runtime_expansion_guard_factor < 0.76
         or weighted_strict_support_factor < 0.64
     ):
         # Inverted/flat fit, weak recent separation, or high error => weak calibration signal.
@@ -6600,6 +6638,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "stabilityFactor": round(stability_factor, 3),
         "windowSupportFactor": round(window_support_factor, 3),
         "windowSupportMeta": window_support_meta,
+        "runtimeExpansionGuardFactor": round(runtime_expansion_guard_factor, 3),
+        "runtimeExpansionGuardMeta": runtime_expansion_guard_meta,
         "runtimeSupportGuardFactor": round(runtime_support_guard_factor, 3),
         "runtimeSupportGuardMeta": runtime_support_guard_meta,
         "weightedStrictSupportFactor": round(weighted_strict_support_factor, 3),
