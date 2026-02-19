@@ -581,6 +581,57 @@ class RotatingBatchTests(unittest.TestCase):
             hr.parse_quote = original_parse_quote
 
 
+    def test_coverage_catchup_bias_shortens_timeout_for_already_covered_bucket(self):
+        original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
+        original_monotonic = hr.time.monotonic
+        original_build_rotating_batch = hr.build_rotating_batch
+        try:
+            seen_timeouts = []
+
+            def fake_quote(sym, timeout=2.5):
+                seen_timeouts.append((sym, timeout))
+                return {
+                    "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+                }
+
+            hr.parse_quote = fake_quote
+            hr.parse_daily = lambda sym, timeout=3.0: [{"close": 100.0 + i, "volume": 1000.0} for i in range(65)]
+            hr.build_rotating_batch = lambda state: [
+                ("SPX", "JPM", "jpm.us"),
+                ("SPX", "XOM", "xom.us"),
+                ("NDX", "MSFT", "msft.us"),
+            ]
+
+            ticks = {"n": 0}
+            def fake_monotonic():
+                ticks["n"] += 1
+                return ticks["n"] * 0.65
+            hr.time.monotonic = fake_monotonic
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 3,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeSoftBudgetUtilization": 0.95,
+                "universeMinAttemptsPerBucket": 1,
+                "universeBucketReliability": {"SPX": 0.6, "NDX": 0.6, "R3K": 0.6},
+            }
+            _, _, _, meta = hr.analyze_universe_batch(state)
+            self.assertGreaterEqual(meta.get("attempted", 0), 2)
+            self.assertGreaterEqual(len(seen_timeouts), 2)
+            # Second SPX attempt should be slightly shorter than the first because
+            # NDX is still uncovered at that point.
+            self.assertLess(seen_timeouts[1][1], seen_timeouts[0][1])
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
+            hr.time.monotonic = original_monotonic
+            hr.build_rotating_batch = original_build_rotating_batch
+
+
 class CalibrationQualityTests(unittest.TestCase):
     def test_blended_calibration_prefers_recent_high_quality_window(self):
         base = {
@@ -1090,6 +1141,44 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
         self.assertGreater(meta.get("driftTimeoutRate", 0.0), 0.05)
         self.assertLess(meta.get("driftSymbolCoverage", 0.0), -0.04)
+
+    def test_recent_runtime_tuning_quality_factor_damps_on_effective_breadth_decay(self):
+        rows = []
+        for _ in range(35):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.70,
+                    "recentTimeoutRate": 0.07,
+                    "recentSymbolCoverageRate": 0.79,
+                    "recentSymbolDiversityRatio": 0.85,
+                    "recentSymbolConcentration": 0.12,
+                    "recentEffectiveBreadth": 0.83,
+                },
+            })
+        for _ in range(35):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.62,
+                    "recentTimeoutRate": 0.11,
+                    "recentSymbolCoverageRate": 0.73,
+                    "recentSymbolDiversityRatio": 0.78,
+                    "recentSymbolConcentration": 0.18,
+                    "recentEffectiveBreadth": 0.56,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("driftEffectiveBreadth", 0.0), -0.03)
 
     def test_recent_runtime_tuning_quality_factor_tracks_bucket_imbalance_and_share_drift(self):
         rows = []

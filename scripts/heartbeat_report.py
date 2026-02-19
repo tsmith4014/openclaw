@@ -1455,6 +1455,19 @@ def analyze_universe_batch(state):
         reliability = float((state.get("universeBucketReliability", {}) or {}).get(bucket_name, 0.55))
         # Lower-reliability buckets get a slightly shorter timeout so broad rotation can continue.
         timeout_mult = clamp(0.75 + (reliability * 0.55), 0.70, 1.15)
+
+        # Coverage catch-up bias: when some active buckets still have not reached
+        # minimum attempts, trim per-quote timeout for already-covered buckets so
+        # we can rotate into uncovered buckets before budget exhaustion.
+        uncovered_buckets = sum(
+            1
+            for b in required_buckets
+            if bucket_attempts.get(b, 0) < required_attempts_by_bucket.get(b, 1)
+        )
+        if uncovered_buckets > 0 and bucket_attempts.get(bucket_name, 0) >= required_attempts_by_bucket.get(bucket_name, 1):
+            uncovered_ratio = uncovered_buckets / max(1, len(required_buckets))
+            timeout_mult *= (1.0 - (0.14 * uncovered_ratio))
+
         per_quote_timeout = clamp((remaining / max(1, len(batch) - idx)) * timeout_mult, timeout_floor, timeout_cap)
         try:
             q = parse_quote(sym, timeout=per_quote_timeout)
@@ -2592,6 +2605,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     concentration_vals = []
     bucket_imbalance_vals = []
     bucket_share_vals = []
+    effective_breadth_vals = []
 
     # Preserve per-run ordering so calibration can react to runtime drift,
     # not just absolute averages from SQLite history.
@@ -2638,6 +2652,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if rshare_val is not None:
             bucket_share_vals.append(rshare_val)
 
+        reb = tuning.get("recentEffectiveBreadth")
+        reb_val = float(reb) if isinstance(reb, (int, float)) else None
+        if reb_val is not None:
+            effective_breadth_vals.append(reb_val)
+
         runtime_seq.append({
             "expansionConfidence": ec_val,
             "recentTimeoutRate": rt_val,
@@ -2646,6 +2665,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             "recentSymbolConcentration": rcon_val,
             "recentBucketCoverageImbalance": rimb_val,
             "recentMaxBucketShareAvg": rshare_val,
+            "recentEffectiveBreadth": reb_val,
         })
 
     if support < 10:
@@ -2658,6 +2678,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_symbol_conc = statistics.fmean(concentration_vals) if concentration_vals else None
     avg_recent_bucket_imbalance = statistics.fmean(bucket_imbalance_vals) if bucket_imbalance_vals else None
     avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
+    avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
 
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
@@ -2691,6 +2712,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_bucket_share, (int, float)) and avg_recent_bucket_share > 0.53:
         scale = clamp((float(avg_recent_bucket_share) - 0.53) / 0.10, 0.0, 1.0)
         factor *= (1.0 - (0.07 * scale))
+    if isinstance(avg_recent_effective_breadth, (int, float)) and avg_recent_effective_breadth < 0.66:
+        scale = clamp((0.66 - float(avg_recent_effective_breadth)) / 0.22, 0.0, 1.0)
+        factor *= (1.0 - (0.09 * scale))
 
     drift_timeout = None
     drift_symbol_cov = None
@@ -2699,6 +2723,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     drift_exp_conf = None
     drift_bucket_imbalance = None
     drift_bucket_share = None
+    drift_effective_breadth = None
     if len(runtime_seq) >= 12:
         split = max(6, len(runtime_seq) // 2)
         older = runtime_seq[:split]
@@ -2722,6 +2747,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_imb = _avg_metric(newer, "recentBucketCoverageImbalance")
         old_share = _avg_metric(older, "recentMaxBucketShareAvg")
         new_share = _avg_metric(newer, "recentMaxBucketShareAvg")
+        old_eff_breadth = _avg_metric(older, "recentEffectiveBreadth")
+        new_eff_breadth = _avg_metric(newer, "recentEffectiveBreadth")
 
         if isinstance(old_timeout, (int, float)) and isinstance(new_timeout, (int, float)):
             drift_timeout = float(new_timeout) - float(old_timeout)
@@ -2753,6 +2780,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_bucket_share > 0.03:
                 scale = clamp((drift_bucket_share - 0.03) / 0.12, 0.0, 1.0)
                 factor *= (1.0 - (0.05 * scale))
+        if isinstance(old_eff_breadth, (int, float)) and isinstance(new_eff_breadth, (int, float)):
+            drift_effective_breadth = float(new_eff_breadth) - float(old_eff_breadth)
+            if drift_effective_breadth < -0.03:
+                scale = clamp((abs(drift_effective_breadth) - 0.03) / 0.15, 0.0, 1.0)
+                factor *= (1.0 - (0.06 * scale))
         if isinstance(old_ec, (int, float)) and isinstance(new_ec, (int, float)):
             drift_exp_conf = float(new_ec) - float(old_ec)
             if drift_exp_conf < -0.05:
@@ -2771,12 +2803,14 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSymbolConcentration": round(avg_recent_symbol_conc, 3) if isinstance(avg_recent_symbol_conc, (int, float)) else None,
         "recentBucketCoverageImbalance": round(avg_recent_bucket_imbalance, 3) if isinstance(avg_recent_bucket_imbalance, (int, float)) else None,
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
+        "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
         "driftSymbolDiversity": round(drift_symbol_div, 3) if isinstance(drift_symbol_div, (int, float)) else None,
         "driftSymbolConcentration": round(drift_symbol_conc, 3) if isinstance(drift_symbol_conc, (int, float)) else None,
         "driftBucketCoverageImbalance": round(drift_bucket_imbalance, 3) if isinstance(drift_bucket_imbalance, (int, float)) else None,
         "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
+        "driftEffectiveBreadth": round(drift_effective_breadth, 3) if isinstance(drift_effective_breadth, (int, float)) else None,
         "driftExpansionConfidence": round(drift_exp_conf, 3) if isinstance(drift_exp_conf, (int, float)) else None,
     }
 
