@@ -2609,6 +2609,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     symbol_cov_vals = []
     diversity_vals = []
     concentration_vals = []
+    starvation_vals = []
     bucket_imbalance_vals = []
     bucket_share_vals = []
     effective_breadth_vals = []
@@ -2649,6 +2650,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if rcon_val is not None:
             concentration_vals.append(rcon_val)
 
+        rst = tuning.get("recentStarvationRate")
+        rst_val = float(rst) if isinstance(rst, (int, float)) else None
+        if rst_val is not None:
+            starvation_vals.append(rst_val)
+
         rimb = tuning.get("recentBucketCoverageImbalance")
         rimb_val = float(rimb) if isinstance(rimb, (int, float)) else None
         if rimb_val is not None:
@@ -2675,6 +2681,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             "recentSymbolCoverageRate": rsc_val,
             "recentSymbolDiversityRatio": rsd_val,
             "recentSymbolConcentration": rcon_val,
+            "recentStarvationRate": rst_val,
             "recentBucketCoverageImbalance": rimb_val,
             "recentMaxBucketShareAvg": rshare_val,
             "recentEffectiveBreadth": reb_val,
@@ -2689,6 +2696,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_symbol_cov = statistics.fmean(symbol_cov_vals) if symbol_cov_vals else None
     avg_recent_symbol_div = statistics.fmean(diversity_vals) if diversity_vals else None
     avg_recent_symbol_conc = statistics.fmean(concentration_vals) if concentration_vals else None
+    avg_recent_starvation = statistics.fmean(starvation_vals) if starvation_vals else None
     avg_recent_bucket_imbalance = statistics.fmean(bucket_imbalance_vals) if bucket_imbalance_vals else None
     avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
     avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
@@ -2720,6 +2728,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_symbol_conc, (int, float)) and avg_recent_symbol_conc > 0.19:
         scale = clamp((float(avg_recent_symbol_conc) - 0.19) / 0.10, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if isinstance(avg_recent_starvation, (int, float)) and avg_recent_starvation > 0.24:
+        scale = clamp((float(avg_recent_starvation) - 0.24) / 0.24, 0.0, 1.0)
+        factor *= (1.0 - (0.08 * scale))
     if isinstance(avg_recent_bucket_imbalance, (int, float)) and avg_recent_bucket_imbalance > 0.24:
         scale = clamp((float(avg_recent_bucket_imbalance) - 0.24) / 0.16, 0.0, 1.0)
         factor *= (1.0 - (0.07 * scale))
@@ -2737,6 +2748,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     drift_symbol_cov = None
     drift_symbol_div = None
     drift_symbol_conc = None
+    drift_starvation = None
     drift_exp_conf = None
     drift_bucket_imbalance = None
     drift_bucket_share = None
@@ -2759,6 +2771,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_div = _avg_metric(newer, "recentSymbolDiversityRatio")
         old_conc = _avg_metric(older, "recentSymbolConcentration")
         new_conc = _avg_metric(newer, "recentSymbolConcentration")
+        old_starvation = _avg_metric(older, "recentStarvationRate")
+        new_starvation = _avg_metric(newer, "recentStarvationRate")
         old_ec = _avg_metric(older, "expansionConfidence")
         new_ec = _avg_metric(newer, "expansionConfidence")
         old_imb = _avg_metric(older, "recentBucketCoverageImbalance")
@@ -2789,6 +2803,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             drift_symbol_conc = float(new_conc) - float(old_conc)
             if drift_symbol_conc > 0.03:
                 scale = clamp((drift_symbol_conc - 0.03) / 0.12, 0.0, 1.0)
+                factor *= (1.0 - (0.06 * scale))
+        if isinstance(old_starvation, (int, float)) and isinstance(new_starvation, (int, float)):
+            drift_starvation = float(new_starvation) - float(old_starvation)
+            if drift_starvation > 0.04:
+                scale = clamp((drift_starvation - 0.04) / 0.20, 0.0, 1.0)
                 factor *= (1.0 - (0.06 * scale))
         if isinstance(old_imb, (int, float)) and isinstance(new_imb, (int, float)):
             drift_bucket_imbalance = float(new_imb) - float(old_imb)
@@ -2826,6 +2845,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSymbolCoverageRate": round(avg_recent_symbol_cov, 3) if isinstance(avg_recent_symbol_cov, (int, float)) else None,
         "recentSymbolDiversityRatio": round(avg_recent_symbol_div, 3) if isinstance(avg_recent_symbol_div, (int, float)) else None,
         "recentSymbolConcentration": round(avg_recent_symbol_conc, 3) if isinstance(avg_recent_symbol_conc, (int, float)) else None,
+        "recentStarvationRate": round(avg_recent_starvation, 3) if isinstance(avg_recent_starvation, (int, float)) else None,
         "recentBucketCoverageImbalance": round(avg_recent_bucket_imbalance, 3) if isinstance(avg_recent_bucket_imbalance, (int, float)) else None,
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
@@ -2834,6 +2854,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
         "driftSymbolDiversity": round(drift_symbol_div, 3) if isinstance(drift_symbol_div, (int, float)) else None,
         "driftSymbolConcentration": round(drift_symbol_conc, 3) if isinstance(drift_symbol_conc, (int, float)) else None,
+        "driftStarvationRate": round(drift_starvation, 3) if isinstance(drift_starvation, (int, float)) else None,
         "driftBucketCoverageImbalance": round(drift_bucket_imbalance, 3) if isinstance(drift_bucket_imbalance, (int, float)) else None,
         "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
         "driftEffectiveBreadth": round(drift_effective_breadth, 3) if isinstance(drift_effective_breadth, (int, float)) else None,

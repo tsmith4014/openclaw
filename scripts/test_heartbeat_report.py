@@ -1260,6 +1260,67 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertGreater(meta.get("driftBucketCoverageImbalance", 0.0), 0.05)
         self.assertGreater(meta.get("driftMaxBucketShare", 0.0), 0.05)
 
+    def test_recent_runtime_tuning_quality_factor_damps_on_starvation_pressure(self):
+        rows = []
+        for _ in range(80):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.63,
+                    "recentTimeoutRate": 0.10,
+                    "recentSymbolCoverageRate": 0.74,
+                    "recentSymbolDiversityRatio": 0.80,
+                    "recentSymbolConcentration": 0.17,
+                    "recentStarvationRate": 0.42,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.94)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("recentStarvationRate", 0.0), 0.30)
+
+    def test_recent_runtime_tuning_quality_factor_tracks_starvation_drift(self):
+        rows = []
+        for _ in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.71,
+                    "recentTimeoutRate": 0.07,
+                    "recentSymbolCoverageRate": 0.78,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.13,
+                    "recentStarvationRate": 0.12,
+                },
+            })
+        for _ in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.64,
+                    "recentTimeoutRate": 0.10,
+                    "recentSymbolCoverageRate": 0.73,
+                    "recentSymbolDiversityRatio": 0.79,
+                    "recentSymbolConcentration": 0.17,
+                    "recentStarvationRate": 0.30,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.95)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("driftStarvationRate", 0.0), 0.08)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
