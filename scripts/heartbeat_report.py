@@ -2697,6 +2697,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     bucket_share_vals = []
     effective_breadth_vals = []
     processed_ratio_vals = []
+    attempted_ratio_vals = []
     rotation_repeat_vals = []
 
     # Preserve per-run ordering so calibration can react to runtime drift,
@@ -2764,6 +2765,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if rpr_val is not None:
             processed_ratio_vals.append(rpr_val)
 
+        rar = tuning.get("recentAttemptedCoverageRatio")
+        rar_val = float(rar) if isinstance(rar, (int, float)) else None
+        if rar_val is not None:
+            attempted_ratio_vals.append(rar_val)
+
         rrr = tuning.get("recentRotationRepeatRate")
         rrr_val = float(rrr) if isinstance(rrr, (int, float)) else None
         if rrr_val is not None:
@@ -2781,6 +2787,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             "recentMaxBucketShareAvg": rshare_val,
             "recentEffectiveBreadth": reb_val,
             "recentProcessedRatio": rpr_val,
+            "recentAttemptedCoverageRatio": rar_val,
             "recentRotationRepeatRate": rrr_val,
         })
 
@@ -2798,6 +2805,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
     avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
     avg_recent_processed_ratio = statistics.fmean(processed_ratio_vals) if processed_ratio_vals else None
+    avg_recent_attempted_ratio = statistics.fmean(attempted_ratio_vals) if attempted_ratio_vals else None
     avg_rotation_repeat_rate = statistics.fmean(rotation_repeat_vals) if rotation_repeat_vals else None
 
     # Recency stress composite from SQLite runtime rows: sustained timeout +
@@ -2809,6 +2817,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     rec_div = [float(r.get("recentSymbolDiversityRatio")) for r in recent_slice if isinstance(r.get("recentSymbolDiversityRatio"), (int, float))]
     rec_conc = [float(r.get("recentSymbolConcentration")) for r in recent_slice if isinstance(r.get("recentSymbolConcentration"), (int, float))]
     rec_proc = [float(r.get("recentProcessedRatio")) for r in recent_slice if isinstance(r.get("recentProcessedRatio"), (int, float))]
+    rec_attempted = [float(r.get("recentAttemptedCoverageRatio")) for r in recent_slice if isinstance(r.get("recentAttemptedCoverageRatio"), (int, float))]
     rec_imb = [float(r.get("recentBucketCoverageImbalance")) for r in recent_slice if isinstance(r.get("recentBucketCoverageImbalance"), (int, float))]
     rec_share = [float(r.get("recentMaxBucketShareAvg")) for r in recent_slice if isinstance(r.get("recentMaxBucketShareAvg"), (int, float))]
     rec_repeat = [float(r.get("recentRotationRepeatRate")) for r in recent_slice if isinstance(r.get("recentRotationRepeatRate"), (int, float))]
@@ -2818,6 +2827,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     recent_div_avg = statistics.fmean(rec_div) if rec_div else None
     recent_conc_avg = statistics.fmean(rec_conc) if rec_conc else None
     recent_proc_avg = statistics.fmean(rec_proc) if rec_proc else None
+    recent_attempted_avg = statistics.fmean(rec_attempted) if rec_attempted else None
     recent_imb_avg = statistics.fmean(rec_imb) if rec_imb else None
     recent_share_avg = statistics.fmean(rec_share) if rec_share else None
     recent_repeat_avg = statistics.fmean(rec_repeat) if rec_repeat else None
@@ -2866,6 +2876,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_processed_ratio, (int, float)) and avg_recent_processed_ratio < 0.68:
         scale = clamp((0.68 - float(avg_recent_processed_ratio)) / 0.20, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if isinstance(avg_recent_attempted_ratio, (int, float)) and avg_recent_attempted_ratio < 0.72:
+        scale = clamp((0.72 - float(avg_recent_attempted_ratio)) / 0.22, 0.0, 1.0)
+        factor *= (1.0 - (0.07 * scale))
     if isinstance(avg_rotation_repeat_rate, (int, float)) and avg_rotation_repeat_rate > 0.64:
         scale = clamp((float(avg_rotation_repeat_rate) - 0.64) / 0.24, 0.0, 1.0)
         factor *= (1.0 - (0.07 * scale))
@@ -2900,6 +2913,16 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         conc_scale = clamp((recent_conc_avg - 0.20) / 0.10, 0.0, 1.0)
         proc_scale = clamp((0.66 - recent_proc_avg) / 0.20, 0.0, 1.0)
         factor *= (1.0 - (0.07 * ((conc_scale * 0.55) + (proc_scale * 0.45))))
+
+    if (
+        isinstance(recent_attempted_avg, (int, float))
+        and recent_attempted_avg < 0.70
+        and isinstance(recent_timeout_avg, (int, float))
+        and recent_timeout_avg > 0.09
+    ):
+        attempted_scale = clamp((0.70 - recent_attempted_avg) / 0.20, 0.0, 1.0)
+        timeout_scale = clamp((recent_timeout_avg - 0.09) / 0.16, 0.0, 1.0)
+        factor *= (1.0 - (0.06 * ((attempted_scale * 0.60) + (timeout_scale * 0.40))))
 
     if isinstance(recent_imb_avg, (int, float)) and recent_imb_avg > 0.28:
         imb_scale = clamp((recent_imb_avg - 0.28) / 0.14, 0.0, 1.0)
@@ -2946,6 +2969,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     drift_bucket_share = None
     drift_effective_breadth = None
     drift_processed_ratio = None
+    drift_attempted_ratio = None
     drift_rotation_repeat = None
     if len(runtime_seq) >= 12:
         split = max(6, len(runtime_seq) // 2)
@@ -2978,6 +3002,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_eff_breadth = _avg_metric(newer, "recentEffectiveBreadth")
         old_processed = _avg_metric(older, "recentProcessedRatio")
         new_processed = _avg_metric(newer, "recentProcessedRatio")
+        old_attempted = _avg_metric(older, "recentAttemptedCoverageRatio")
+        new_attempted = _avg_metric(newer, "recentAttemptedCoverageRatio")
         old_repeat = _avg_metric(older, "recentRotationRepeatRate")
         new_repeat = _avg_metric(newer, "recentRotationRepeatRate")
 
@@ -3036,6 +3062,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_processed_ratio < -0.05:
                 scale = clamp((abs(drift_processed_ratio) - 0.05) / 0.20, 0.0, 1.0)
                 factor *= (1.0 - (0.07 * scale))
+        if isinstance(old_attempted, (int, float)) and isinstance(new_attempted, (int, float)):
+            drift_attempted_ratio = float(new_attempted) - float(old_attempted)
+            if drift_attempted_ratio < -0.05:
+                scale = clamp((abs(drift_attempted_ratio) - 0.05) / 0.20, 0.0, 1.0)
+                factor *= (1.0 - (0.06 * scale))
         if isinstance(old_repeat, (int, float)) and isinstance(new_repeat, (int, float)):
             drift_rotation_repeat = float(new_repeat) - float(old_repeat)
             if drift_rotation_repeat > 0.04:
@@ -3058,12 +3089,14 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
+        "recentAttemptedCoverageRatio": round(avg_recent_attempted_ratio, 3) if isinstance(avg_recent_attempted_ratio, (int, float)) else None,
         "rotationRepeatRate": round(avg_rotation_repeat_rate, 3) if isinstance(avg_rotation_repeat_rate, (int, float)) else None,
         "recentSliceTimeoutRate": round(recent_timeout_avg, 3) if isinstance(recent_timeout_avg, (int, float)) else None,
         "recentSliceBroadCoverage": round(recent_broad_avg, 3) if isinstance(recent_broad_avg, (int, float)) else None,
         "recentSliceSymbolDiversity": round(recent_div_avg, 3) if isinstance(recent_div_avg, (int, float)) else None,
         "recentSliceSymbolConcentration": round(recent_conc_avg, 3) if isinstance(recent_conc_avg, (int, float)) else None,
         "recentSliceProcessedRatio": round(recent_proc_avg, 3) if isinstance(recent_proc_avg, (int, float)) else None,
+        "recentSliceAttemptedCoverage": round(recent_attempted_avg, 3) if isinstance(recent_attempted_avg, (int, float)) else None,
         "recentSliceBucketImbalance": round(recent_imb_avg, 3) if isinstance(recent_imb_avg, (int, float)) else None,
         "recentSliceMaxBucketShare": round(recent_share_avg, 3) if isinstance(recent_share_avg, (int, float)) else None,
         "recentSliceRotationRepeat": round(recent_repeat_avg, 3) if isinstance(recent_repeat_avg, (int, float)) else None,
@@ -3077,6 +3110,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
         "driftEffectiveBreadth": round(drift_effective_breadth, 3) if isinstance(drift_effective_breadth, (int, float)) else None,
         "driftProcessedRatio": round(drift_processed_ratio, 3) if isinstance(drift_processed_ratio, (int, float)) else None,
+        "driftAttemptedCoverage": round(drift_attempted_ratio, 3) if isinstance(drift_attempted_ratio, (int, float)) else None,
         "driftRotationRepeat": round(drift_rotation_repeat, 3) if isinstance(drift_rotation_repeat, (int, float)) else None,
         "driftExpansionConfidence": round(drift_exp_conf, 3) if isinstance(drift_exp_conf, (int, float)) else None,
     }
@@ -3936,13 +3970,16 @@ def load_universe_runtime_tuning(conn, lookback=36):
     timeout_trend = 0.0
     timeout_trend_stressed = False
     recent_processed_ratio = None
+    recent_attempted_coverage_ratio = None
     processed_ratio_trend = None
+    attempted_coverage_trend = None
     processed_trend_stressed = False
     if recent_window >= 6:
         recent_payloads = selected_payloads[:recent_window]
         recent_timeout_hits = 0
         recent_soft_stop_hits = 0
         recent_processed_rows = []
+        recent_attempted_rows = []
         for payload in recent_payloads:
             scan = payload.get("universeScan", {})
             if scan.get("timedOut") or scan.get("budgetHit"):
@@ -3950,15 +3987,21 @@ def load_universe_runtime_tuning(conn, lookback=36):
             if scan.get("softBudgetStop"):
                 recent_soft_stop_hits += 1
             bs = scan.get("batchSize")
+            at = scan.get("attempted")
             pr = scan.get("processed")
-            if isinstance(bs, (int, float)) and bs > 0 and isinstance(pr, (int, float)) and pr >= 0:
-                recent_processed_rows.append(float(pr) / float(bs))
+            if isinstance(bs, (int, float)) and bs > 0:
+                if isinstance(pr, (int, float)) and pr >= 0:
+                    recent_processed_rows.append(float(pr) / float(bs))
+                if isinstance(at, (int, float)) and at >= 0:
+                    recent_attempted_rows.append(float(at) / float(bs))
         recent_timeout_rate = recent_timeout_hits / recent_window
         recent_soft_stop_rate = recent_soft_stop_hits / recent_window
         timeout_trend = recent_timeout_rate - timeout_rate
         timeout_trend_stressed = (recent_timeout_rate >= 0.28 and timeout_trend >= 0.08)
         if recent_processed_rows:
             recent_processed_ratio = statistics.fmean(recent_processed_rows)
+        if recent_attempted_rows:
+            recent_attempted_coverage_ratio = statistics.fmean(recent_attempted_rows)
 
     # Trend-aware expansion damping: when recent timeout pressure is rising faster
     # than long-run history, keep coverage expansion confidence conservative so
@@ -3992,9 +4035,12 @@ def load_universe_runtime_tuning(conn, lookback=36):
     avg_processed = statistics.fmean(processed_counts) if processed_counts else 0.0
     avg_elapsed_ratio = statistics.fmean(elapsed_ratios) if elapsed_ratios else None
     processed_ratio = (avg_processed / avg_batch) if avg_batch > 0 else 0.0
+    attempted_coverage_ratio = (avg_attempted / avg_batch) if avg_batch > 0 else 0.0
     if isinstance(recent_processed_ratio, (int, float)):
         processed_ratio_trend = recent_processed_ratio - processed_ratio
         processed_trend_stressed = (recent_processed_ratio <= 0.62 and processed_ratio_trend <= -0.10)
+    if isinstance(recent_attempted_coverage_ratio, (int, float)):
+        attempted_coverage_trend = recent_attempted_coverage_ratio - attempted_coverage_ratio
     broad_coverage_rate = (broad_coverage_hits / run_count) if run_count > 0 else 0.0
     starvation_rates = {
         b: ((starvation_hits.get(b, 0) / run_count) if run_count > 0 else 0.0)
@@ -4081,6 +4127,8 @@ def load_universe_runtime_tuning(conn, lookback=36):
         if isinstance(recent_effective_breadth, (int, float)) and recent_effective_breadth <= 0.64:
             stress_score += 1
         if processed_trend_stressed:
+            stress_score += 1
+        if isinstance(recent_attempted_coverage_ratio, (int, float)) and recent_attempted_coverage_ratio <= 0.72:
             stress_score += 1
         coverage_timeout_stress = stress_score >= 2
 
@@ -4928,7 +4976,10 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "avgElapsedBudgetRatio": round(avg_elapsed_ratio, 3) if isinstance(avg_elapsed_ratio, (int, float)) else None,
         "processedRatio": round(processed_ratio, 3),
         "recentProcessedRatio": round(recent_processed_ratio, 3) if isinstance(recent_processed_ratio, (int, float)) else None,
+        "attemptedCoverageRatio": round(attempted_coverage_ratio, 3),
+        "recentAttemptedCoverageRatio": round(recent_attempted_coverage_ratio, 3) if isinstance(recent_attempted_coverage_ratio, (int, float)) else None,
         "processedRatioTrend": round(processed_ratio_trend, 3) if isinstance(processed_ratio_trend, (int, float)) else None,
+        "attemptedCoverageTrend": round(attempted_coverage_trend, 3) if isinstance(attempted_coverage_trend, (int, float)) else None,
         "broadCoverageRate": round(broad_coverage_rate, 3),
         "avgStarvationRate": round(avg_starvation_rate, 3),
         "recentStarvationRate": round(recent_starvation_rate, 3) if isinstance(recent_starvation_rate, (int, float)) else None,

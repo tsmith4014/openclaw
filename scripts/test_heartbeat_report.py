@@ -1232,6 +1232,7 @@ class CalibrationQualityTests(unittest.TestCase):
                     "recentSymbolDiversityRatio": 0.84,
                     "recentSymbolConcentration": 0.14,
                     "recentProcessedRatio": 0.77,
+                    "recentAttemptedCoverageRatio": 0.85,
                     "recentBucketCoverageImbalance": 0.22,
                 },
             })
@@ -1249,6 +1250,7 @@ class CalibrationQualityTests(unittest.TestCase):
                     "recentSymbolDiversityRatio": 0.71,
                     "recentSymbolConcentration": 0.24,
                     "recentProcessedRatio": 0.59,
+                    "recentAttemptedCoverageRatio": 0.60,
                     "recentBucketCoverageImbalance": 0.34,
                 },
             })
@@ -1259,6 +1261,32 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertGreater(meta.get("recentSliceTimeoutRate", 0.0), 0.12)
         self.assertLess(meta.get("recentSliceSymbolDiversity", 1.0), 0.78)
         self.assertGreater(meta.get("recentSliceBucketImbalance", 0.0), 0.28)
+        self.assertLess(meta.get("recentSliceAttemptedCoverage", 1.0), 0.70)
+
+    def test_recent_runtime_tuning_quality_factor_damps_when_attempted_coverage_collapses(self):
+        rows = []
+        for _ in range(70):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.71,
+                    "recentTimeoutRate": 0.16,
+                    "broadCoverageRate": 0.73,
+                    "recentSymbolCoverageRate": 0.72,
+                    "recentSymbolDiversityRatio": 0.80,
+                    "recentSymbolConcentration": 0.18,
+                    "recentProcessedRatio": 0.69,
+                    "recentAttemptedCoverageRatio": 0.58,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.93)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLess(meta.get("recentAttemptedCoverageRatio", 1.0), 0.65)
 
     def test_recent_runtime_tuning_quality_factor_neutral_when_recent_slice_healthy(self):
         rows = []
