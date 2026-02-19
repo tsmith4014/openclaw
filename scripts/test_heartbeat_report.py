@@ -1499,6 +1499,47 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertEqual(meta.get("status"), "ok")
         self.assertGreater(meta.get("driftStarvationRate", 0.0), 0.08)
 
+    def test_recent_runtime_tuning_quality_factor_damps_on_rotation_repeat_drift(self):
+        rows = []
+        for _ in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.72,
+                    "recentTimeoutRate": 0.08,
+                    "broadCoverageRate": 0.78,
+                    "recentSymbolCoverageRate": 0.76,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.14,
+                    "recentRotationRepeatRate": 0.52,
+                },
+            })
+        for _ in range(36):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.64,
+                    "recentTimeoutRate": 0.09,
+                    "broadCoverageRate": 0.70,
+                    "recentSymbolCoverageRate": 0.70,
+                    "recentSymbolDiversityRatio": 0.77,
+                    "recentSymbolConcentration": 0.19,
+                    "recentRotationRepeatRate": 0.79,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.94)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertGreater(meta.get("recentSliceRotationRepeat", 0.0), 0.68)
+        self.assertGreater(meta.get("driftRotationRepeat", 0.0), 0.04)
+
     def test_empirical_quality_blend_present_with_rows(self):
         rows = []
         for i in range(40):
@@ -2893,6 +2934,39 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
         self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 7)
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.45)
+
+    def test_runtime_tuning_tracks_rotation_repeat_rate_and_applies_guardrails(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        for i in range(12):
+            ts = f"2026-02-18T04:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 2, "NDX": 2, "R3K": 1},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.5,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            # Deliberately repeat the same sampled symbols every run to simulate poor rotation.
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "JPM", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "AAPL", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, "URI", 0.1, 0, "sample:R3K"))
+        conn.commit()
+
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=12)
+        self.assertGreater(tuning.get("recentRotationRepeatRate", 0.0), 0.74)
+        self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.44)
 
     def test_runtime_tuning_uses_widened_budget_window_before_recent_fallback(self):
         conn = hr.sqlite3.connect(":memory:")

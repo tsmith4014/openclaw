@@ -2686,6 +2686,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     bucket_share_vals = []
     effective_breadth_vals = []
     processed_ratio_vals = []
+    rotation_repeat_vals = []
 
     # Preserve per-run ordering so calibration can react to runtime drift,
     # not just absolute averages from SQLite history.
@@ -2752,6 +2753,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         if rpr_val is not None:
             processed_ratio_vals.append(rpr_val)
 
+        rrr = tuning.get("recentRotationRepeatRate")
+        rrr_val = float(rrr) if isinstance(rrr, (int, float)) else None
+        if rrr_val is not None:
+            rotation_repeat_vals.append(rrr_val)
+
         runtime_seq.append({
             "expansionConfidence": ec_val,
             "recentTimeoutRate": rt_val,
@@ -2764,6 +2770,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             "recentMaxBucketShareAvg": rshare_val,
             "recentEffectiveBreadth": reb_val,
             "recentProcessedRatio": rpr_val,
+            "recentRotationRepeatRate": rrr_val,
         })
 
     if support < 10:
@@ -2780,6 +2787,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     avg_recent_bucket_share = statistics.fmean(bucket_share_vals) if bucket_share_vals else None
     avg_recent_effective_breadth = statistics.fmean(effective_breadth_vals) if effective_breadth_vals else None
     avg_recent_processed_ratio = statistics.fmean(processed_ratio_vals) if processed_ratio_vals else None
+    avg_rotation_repeat_rate = statistics.fmean(rotation_repeat_vals) if rotation_repeat_vals else None
 
     # Recency stress composite from SQLite runtime rows: sustained timeout +
     # concentration + weak throughput should damp confidence even when global
@@ -2792,6 +2800,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     rec_proc = [float(r.get("recentProcessedRatio")) for r in recent_slice if isinstance(r.get("recentProcessedRatio"), (int, float))]
     rec_imb = [float(r.get("recentBucketCoverageImbalance")) for r in recent_slice if isinstance(r.get("recentBucketCoverageImbalance"), (int, float))]
     rec_share = [float(r.get("recentMaxBucketShareAvg")) for r in recent_slice if isinstance(r.get("recentMaxBucketShareAvg"), (int, float))]
+    rec_repeat = [float(r.get("recentRotationRepeatRate")) for r in recent_slice if isinstance(r.get("recentRotationRepeatRate"), (int, float))]
 
     recent_timeout_avg = statistics.fmean(rec_timeout) if rec_timeout else None
     recent_broad_avg = statistics.fmean(rec_broad) if rec_broad else None
@@ -2800,6 +2809,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     recent_proc_avg = statistics.fmean(rec_proc) if rec_proc else None
     recent_imb_avg = statistics.fmean(rec_imb) if rec_imb else None
     recent_share_avg = statistics.fmean(rec_share) if rec_share else None
+    recent_repeat_avg = statistics.fmean(rec_repeat) if rec_repeat else None
 
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
@@ -2845,6 +2855,9 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_processed_ratio, (int, float)) and avg_recent_processed_ratio < 0.68:
         scale = clamp((0.68 - float(avg_recent_processed_ratio)) / 0.20, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if isinstance(avg_rotation_repeat_rate, (int, float)) and avg_rotation_repeat_rate > 0.64:
+        scale = clamp((float(avg_rotation_repeat_rate) - 0.64) / 0.24, 0.0, 1.0)
+        factor *= (1.0 - (0.07 * scale))
 
     # Additional recency-pressure gate from SQLite history.
     if (
@@ -2881,6 +2894,16 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         imb_scale = clamp((recent_imb_avg - 0.28) / 0.14, 0.0, 1.0)
         factor *= (1.0 - (0.05 * imb_scale))
 
+    if (
+        isinstance(recent_repeat_avg, (int, float))
+        and recent_repeat_avg > 0.68
+        and isinstance(recent_broad_avg, (int, float))
+        and recent_broad_avg < 0.74
+    ):
+        repeat_scale = clamp((recent_repeat_avg - 0.68) / 0.22, 0.0, 1.0)
+        breadth_scale = clamp((0.74 - recent_broad_avg) / 0.18, 0.0, 1.0)
+        factor *= (1.0 - (0.06 * ((repeat_scale * 0.60) + (breadth_scale * 0.40))))
+
     # Recency concentration gate: when newest SQLite tuning rows show bucket-share
     # concentration rising alongside weaker breadth/throughput, damp confidence fit
     # even if full-window averages still look acceptable.
@@ -2912,6 +2935,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     drift_bucket_share = None
     drift_effective_breadth = None
     drift_processed_ratio = None
+    drift_rotation_repeat = None
     if len(runtime_seq) >= 12:
         split = max(6, len(runtime_seq) // 2)
         older = runtime_seq[:split]
@@ -2943,6 +2967,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         new_eff_breadth = _avg_metric(newer, "recentEffectiveBreadth")
         old_processed = _avg_metric(older, "recentProcessedRatio")
         new_processed = _avg_metric(newer, "recentProcessedRatio")
+        old_repeat = _avg_metric(older, "recentRotationRepeatRate")
+        new_repeat = _avg_metric(newer, "recentRotationRepeatRate")
 
         if isinstance(old_timeout, (int, float)) and isinstance(new_timeout, (int, float)):
             drift_timeout = float(new_timeout) - float(old_timeout)
@@ -2999,6 +3025,11 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
             if drift_processed_ratio < -0.05:
                 scale = clamp((abs(drift_processed_ratio) - 0.05) / 0.20, 0.0, 1.0)
                 factor *= (1.0 - (0.07 * scale))
+        if isinstance(old_repeat, (int, float)) and isinstance(new_repeat, (int, float)):
+            drift_rotation_repeat = float(new_repeat) - float(old_repeat)
+            if drift_rotation_repeat > 0.04:
+                scale = clamp((drift_rotation_repeat - 0.04) / 0.18, 0.0, 1.0)
+                factor *= (1.0 - (0.06 * scale))
 
     factor = clamp(factor, 0.70, 1.0)
     return factor, {
@@ -3016,6 +3047,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentMaxBucketShareAvg": round(avg_recent_bucket_share, 3) if isinstance(avg_recent_bucket_share, (int, float)) else None,
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
+        "rotationRepeatRate": round(avg_rotation_repeat_rate, 3) if isinstance(avg_rotation_repeat_rate, (int, float)) else None,
         "recentSliceTimeoutRate": round(recent_timeout_avg, 3) if isinstance(recent_timeout_avg, (int, float)) else None,
         "recentSliceBroadCoverage": round(recent_broad_avg, 3) if isinstance(recent_broad_avg, (int, float)) else None,
         "recentSliceSymbolDiversity": round(recent_div_avg, 3) if isinstance(recent_div_avg, (int, float)) else None,
@@ -3023,6 +3055,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSliceProcessedRatio": round(recent_proc_avg, 3) if isinstance(recent_proc_avg, (int, float)) else None,
         "recentSliceBucketImbalance": round(recent_imb_avg, 3) if isinstance(recent_imb_avg, (int, float)) else None,
         "recentSliceMaxBucketShare": round(recent_share_avg, 3) if isinstance(recent_share_avg, (int, float)) else None,
+        "recentSliceRotationRepeat": round(recent_repeat_avg, 3) if isinstance(recent_repeat_avg, (int, float)) else None,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftBroadCoverage": round(drift_broad_cov, 3) if isinstance(drift_broad_cov, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
@@ -3033,6 +3066,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "driftMaxBucketShare": round(drift_bucket_share, 3) if isinstance(drift_bucket_share, (int, float)) else None,
         "driftEffectiveBreadth": round(drift_effective_breadth, 3) if isinstance(drift_effective_breadth, (int, float)) else None,
         "driftProcessedRatio": round(drift_processed_ratio, 3) if isinstance(drift_processed_ratio, (int, float)) else None,
+        "driftRotationRepeat": round(drift_rotation_repeat, 3) if isinstance(drift_rotation_repeat, (int, float)) else None,
         "driftExpansionConfidence": round(drift_exp_conf, 3) if isinstance(drift_exp_conf, (int, float)) else None,
     }
 
@@ -3827,6 +3861,49 @@ def load_universe_runtime_tuning(conn, lookback=36):
             recent_symbol_concentration = None
             symbol_concentration_trend = None
 
+    rotation_repeat_rate = None
+    recent_rotation_repeat_rate = None
+    rotation_repeat_trend = None
+    if selected_ts:
+        try:
+            ph_rep = ",".join("?" for _ in selected_ts)
+            cur.execute(
+                f"""
+                SELECT run_ts_utc, ticker
+                FROM universe_signals
+                WHERE run_ts_utc IN ({ph_rep})
+                  AND bucket LIKE 'sample:%'
+                """,
+                selected_ts,
+            )
+            by_run = {}
+            for ts_utc, ticker in cur.fetchall():
+                if not ts_utc or not ticker:
+                    continue
+                by_run.setdefault(ts_utc, set()).add(ticker)
+
+            overlaps = []
+            ordered_ts = [ts for ts in selected_ts if ts in by_run]
+            for i in range(len(ordered_ts) - 1):
+                a = by_run.get(ordered_ts[i], set())
+                b = by_run.get(ordered_ts[i + 1], set())
+                union = a | b
+                if not union:
+                    continue
+                overlaps.append(len(a & b) / float(len(union)))
+
+            if overlaps:
+                rotation_repeat_rate = statistics.fmean(overlaps)
+                recent_n = min(8, len(overlaps))
+                recent_slice = overlaps[:recent_n]
+                recent_rotation_repeat_rate = statistics.fmean(recent_slice) if recent_slice else None
+                if isinstance(recent_rotation_repeat_rate, (int, float)):
+                    rotation_repeat_trend = recent_rotation_repeat_rate - rotation_repeat_rate
+        except Exception:
+            rotation_repeat_rate = None
+            recent_rotation_repeat_rate = None
+            rotation_repeat_trend = None
+
     timeout_rate = timeout_hits / run_count
     soft_stop_rate = soft_stop_hits / run_count
 
@@ -4039,6 +4116,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
         elif recent_max_bucket_share_avg >= 0.54:
             recommended_bucket_max_share = min(recommended_bucket_max_share, 0.45)
             soft_budget_util = min(soft_budget_util, 0.82)
+
+    # Rotation-repeat guard: if adjacent runs keep recycling the same symbols,
+    # tighten concentration/share limits slightly so broader interleaving can recover.
+    if isinstance(recent_rotation_repeat_rate, (int, float)):
+        if recent_rotation_repeat_rate >= 0.74 or (
+            isinstance(rotation_repeat_trend, (int, float)) and rotation_repeat_trend >= 0.08
+        ):
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.44)
+            soft_budget_util = min(soft_budget_util, 0.81)
+            deepen_cap = min(deepen_cap, max(1, UNIVERSE_DAILY_DEEPEN_LIMIT - 1))
+        elif recent_rotation_repeat_rate >= 0.66:
+            recommended_bucket_max_share = min(recommended_bucket_max_share, 0.46)
 
     # If buckets are frequently skipped despite low timeout rate, tighten share caps
     # and stop slightly earlier once minimum breadth is achieved.
@@ -4845,6 +4934,9 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "maxBucketShareAvg": round(max_bucket_share_avg, 3),
         "recentMaxBucketShareAvg": round(recent_max_bucket_share_avg, 3) if isinstance(recent_max_bucket_share_avg, (int, float)) else None,
         "maxBucketShareTrend": round(max_bucket_share_trend, 3) if isinstance(max_bucket_share_trend, (int, float)) else None,
+        "rotationRepeatRate": round(rotation_repeat_rate, 3) if isinstance(rotation_repeat_rate, (int, float)) else None,
+        "recentRotationRepeatRate": round(recent_rotation_repeat_rate, 3) if isinstance(recent_rotation_repeat_rate, (int, float)) else None,
+        "rotationRepeatTrend": round(rotation_repeat_trend, 3) if isinstance(rotation_repeat_trend, (int, float)) else None,
         "recommendedBucketMaxShare": round(clamp(recommended_bucket_max_share, 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED), 3),
         "recommendedBatchSize": recommended_batch_size,
         "minAttemptsPerBucket": min_attempts_per_bucket,
