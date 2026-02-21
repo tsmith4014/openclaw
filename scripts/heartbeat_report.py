@@ -3222,6 +3222,16 @@ def _derive_runtime_tuning_from_scan(scan):
 
     symbol_concentration_proxy = bucket_share if isinstance(bucket_share, (int, float)) else None
 
+    # Coverage proxy for legacy rows: broad bucket participation is useful, but
+    # it should be discounted when attempted coverage is shallow. This keeps
+    # SQLite confidence calibration from over-trusting sparse one-run snapshots.
+    symbol_coverage_proxy = None
+    if isinstance(broad_cov, (int, float)):
+        symbol_coverage_proxy = float(broad_cov)
+        if isinstance(attempted_ratio, (int, float)):
+            symbol_coverage_proxy *= (0.70 + (0.30 * float(attempted_ratio)))
+        symbol_coverage_proxy = clamp(symbol_coverage_proxy, 0.0, 1.0)
+
     return {
         "expansionConfidence": round(exp_conf, 3),
         "recentTimeoutRate": round(timeout_flag, 3),
@@ -3230,7 +3240,7 @@ def _derive_runtime_tuning_from_scan(scan):
         "recentAttemptedCoverageRatio": round(attempted_ratio, 3) if isinstance(attempted_ratio, (int, float)) else None,
         "recentBucketCoverageImbalance": round(bucket_imbalance, 3) if isinstance(bucket_imbalance, (int, float)) else None,
         "recentMaxBucketShareAvg": round(bucket_share, 3) if isinstance(bucket_share, (int, float)) else None,
-        "recentSymbolCoverageRate": round(broad_cov, 3) if isinstance(broad_cov, (int, float)) else None,
+        "recentSymbolCoverageRate": round(symbol_coverage_proxy, 3) if isinstance(symbol_coverage_proxy, (int, float)) else None,
         "recentSymbolDiversityRatio": round(symbol_diversity_proxy, 3) if isinstance(symbol_diversity_proxy, (int, float)) else None,
         "recentSymbolConcentration": round(symbol_concentration_proxy, 3) if isinstance(symbol_concentration_proxy, (int, float)) else None,
         "recentEffectiveBreadth": round(recent_effective_breadth, 3) if isinstance(recent_effective_breadth, (int, float)) else None,
@@ -3431,6 +3441,8 @@ def load_confidence_calibration(conn, lookback=260):
         rr_div = recent_runtime_meta.get("recentSymbolDiversityRatio")
         rr_imb = recent_runtime_meta.get("recentBucketCoverageImbalance")
         rr_cov_drift = recent_runtime_meta.get("driftSymbolCoverage")
+        rr_attempted_drift = recent_runtime_meta.get("driftAttemptedCoverage")
+        rr_eff_breadth_drift = recent_runtime_meta.get("driftEffectiveBreadth")
         pressure = 0.0
         if isinstance(rr_timeout, (int, float)) and isinstance(rr_cov, (int, float)):
             if rr_timeout >= 0.14 and rr_cov <= 0.70:
@@ -3438,6 +3450,12 @@ def load_confidence_calibration(conn, lookback=260):
                 pressure += clamp((0.70 - rr_cov) / 0.18, 0.0, 1.0) * 0.30
         if isinstance(rr_cov_drift, (int, float)) and rr_cov_drift <= -0.05:
             pressure += clamp((abs(rr_cov_drift) - 0.05) / 0.12, 0.0, 1.0) * 0.18
+        # Broader-universe guard: attempted and effective breadth drift often worsen
+        # before outright timeout spikes, so include them in regime pressure.
+        if isinstance(rr_attempted_drift, (int, float)) and rr_attempted_drift <= -0.06:
+            pressure += clamp((abs(rr_attempted_drift) - 0.06) / 0.14, 0.0, 1.0) * 0.12
+        if isinstance(rr_eff_breadth_drift, (int, float)) and rr_eff_breadth_drift <= -0.05:
+            pressure += clamp((abs(rr_eff_breadth_drift) - 0.05) / 0.14, 0.0, 1.0) * 0.10
         if isinstance(rr_div, (int, float)) and rr_div < 0.76:
             pressure += clamp((0.76 - rr_div) / 0.14, 0.0, 1.0) * 0.12
         if isinstance(rr_imb, (int, float)) and rr_imb > 0.30:
@@ -3449,6 +3467,8 @@ def load_confidence_calibration(conn, lookback=260):
             "recentTimeoutRate": round(rr_timeout, 3) if isinstance(rr_timeout, (int, float)) else None,
             "recentSymbolCoverageRate": round(rr_cov, 3) if isinstance(rr_cov, (int, float)) else None,
             "driftSymbolCoverage": round(rr_cov_drift, 3) if isinstance(rr_cov_drift, (int, float)) else None,
+            "driftAttemptedCoverage": round(rr_attempted_drift, 3) if isinstance(rr_attempted_drift, (int, float)) else None,
+            "driftEffectiveBreadth": round(rr_eff_breadth_drift, 3) if isinstance(rr_eff_breadth_drift, (int, float)) else None,
             "recentSymbolDiversityRatio": round(rr_div, 3) if isinstance(rr_div, (int, float)) else None,
             "recentBucketCoverageImbalance": round(rr_imb, 3) if isinstance(rr_imb, (int, float)) else None,
         }

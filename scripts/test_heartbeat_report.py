@@ -250,6 +250,78 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertGreater(tuning.get("recentSymbolCoverageRate", 0), 0.9)
         self.assertLess(tuning.get("recentSymbolDiversityRatio", 1), 1.0)
 
+    def test_derive_runtime_tuning_from_scan_discounts_symbol_coverage_when_attempted_is_thin(self):
+        scan = {
+            "batchSize": 12,
+            "attempted": 4,
+            "processed": 3,
+            "timedOut": False,
+            "budgetHit": False,
+            "bucketAttempts": {"SPX": 2, "NDX": 1, "R3K": 1},
+        }
+        tuning = hr._derive_runtime_tuning_from_scan(scan)
+        self.assertIsInstance(tuning, dict)
+        self.assertAlmostEqual(tuning.get("broadCoverageRate"), 1.0, places=3)
+        self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), tuning.get("broadCoverageRate", 1.0))
+        self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), 0.85)
+
+    def test_load_calibration_runtime_regime_drift_uses_attempted_and_effective_breadth_drifts(self):
+        conn = sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER,
+                payload_json TEXT
+            )
+            """
+        )
+
+        for i in range(72):
+            if i < 36:
+                tuning = {
+                    "expansionConfidence": 0.68,
+                    "recentTimeoutRate": 0.10,
+                    "broadCoverageRate": 0.78,
+                    "recentSymbolCoverageRate": 0.77,
+                    "recentSymbolDiversityRatio": 0.86,
+                    "recentSymbolConcentration": 0.18,
+                    "recentBucketCoverageImbalance": 0.22,
+                    "recentAttemptedCoverageRatio": 0.88,
+                    "recentEffectiveBreadth": 0.72,
+                }
+            else:
+                tuning = {
+                    "expansionConfidence": 0.65,
+                    "recentTimeoutRate": 0.11,
+                    "broadCoverageRate": 0.76,
+                    "recentSymbolCoverageRate": 0.75,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.19,
+                    "recentBucketCoverageImbalance": 0.23,
+                    "recentAttemptedCoverageRatio": 0.66,
+                    "recentEffectiveBreadth": 0.53,
+                }
+            payload = {"universeRuntimeTuning": tuning}
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert, payload_json) VALUES (?, ?, ?, ?, ?)",
+                (60 + (i % 8), 1 if i % 3 == 0 else 0, 0, 1, json.dumps(payload)),
+            )
+        conn.commit()
+
+        cal, _rows = hr.load_confidence_calibration(conn, lookback=90)
+        conn.close()
+
+        self.assertIsNotNone(cal)
+        self.assertLess(cal.get("runtimeRegimeDriftFactor", 1.0), 0.97)
+        meta = cal.get("runtimeRegimeDriftMeta", {})
+        self.assertLess(meta.get("driftAttemptedCoverage", 0.0), -0.06)
+        self.assertLess(meta.get("driftEffectiveBreadth", 0.0), -0.05)
+
 
 class RotatingBatchTests(unittest.TestCase):
     def test_calm_soft_stop_requires_min_processed_ratio(self):
