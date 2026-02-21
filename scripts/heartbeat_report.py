@@ -3123,6 +3123,61 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     }
 
 
+def _derive_runtime_tuning_from_scan(scan):
+    if not isinstance(scan, dict) or not scan:
+        return None
+
+    batch = scan.get("batchSize")
+    attempted = scan.get("attempted")
+    processed = scan.get("processed")
+    bucket_attempts = scan.get("bucketAttempts") or {}
+
+    processed_ratio = None
+    attempted_ratio = None
+    if isinstance(batch, (int, float)) and batch > 0:
+        if isinstance(processed, (int, float)) and processed >= 0:
+            processed_ratio = clamp(float(processed) / float(batch), 0.0, 1.0)
+        if isinstance(attempted, (int, float)) and attempted >= 0:
+            attempted_ratio = clamp(float(attempted) / float(batch), 0.0, 1.0)
+
+    timeout_flag = 1.0 if (scan.get("timedOut") or scan.get("budgetHit")) else 0.0
+
+    broad_cov = None
+    bucket_imbalance = None
+    bucket_share = None
+    if isinstance(bucket_attempts, dict) and bucket_attempts:
+        vals = [float(bucket_attempts.get(b, 0) or 0.0) for b in UNIVERSE_BUCKETS.keys()]
+        active = sum(1 for v in vals if v > 0)
+        broad_cov = active / max(1, len(UNIVERSE_BUCKETS))
+        total = sum(vals)
+        if total > 0:
+            shares = [v / total for v in vals]
+            bucket_share = max(shares)
+            bucket_imbalance = max(shares) - min(shares)
+
+    # Conservative one-run proxy so older SQLite rows (before runtime tuning payload)
+    # can still contribute to confidence calibration quality checks.
+    exp_conf = 0.62
+    if processed_ratio is not None:
+        exp_conf += (processed_ratio - 0.70) * 0.40
+    if attempted_ratio is not None:
+        exp_conf += (attempted_ratio - 0.75) * 0.20
+    if broad_cov is not None:
+        exp_conf += (broad_cov - 0.85) * 0.18
+    exp_conf -= timeout_flag * 0.20
+    exp_conf = clamp(exp_conf, 0.45, 0.90)
+
+    return {
+        "expansionConfidence": round(exp_conf, 3),
+        "recentTimeoutRate": round(timeout_flag, 3),
+        "broadCoverageRate": round(broad_cov, 3) if isinstance(broad_cov, (int, float)) else None,
+        "recentProcessedRatio": round(processed_ratio, 3) if isinstance(processed_ratio, (int, float)) else None,
+        "recentAttemptedCoverageRatio": round(attempted_ratio, 3) if isinstance(attempted_ratio, (int, float)) else None,
+        "recentBucketCoverageImbalance": round(bucket_imbalance, 3) if isinstance(bucket_imbalance, (int, float)) else None,
+        "recentMaxBucketShareAvg": round(bucket_share, 3) if isinstance(bucket_share, (int, float)) else None,
+    }
+
+
 def load_confidence_calibration(conn, lookback=260):
     cur = conn.cursor()
     try:
@@ -3164,6 +3219,10 @@ def load_confidence_calibration(conn, lookback=260):
                 tuning = payload.get("universeRuntimeTuning")
                 if isinstance(tuning, dict) and tuning:
                     row["universeRuntimeTuning"] = tuning
+                elif isinstance(scan, dict) and scan:
+                    derived_tuning = _derive_runtime_tuning_from_scan(scan)
+                    if isinstance(derived_tuning, dict) and derived_tuning:
+                        row["universeRuntimeTuning"] = derived_tuning
             except Exception:
                 pass
         norm.append(row)

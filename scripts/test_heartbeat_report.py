@@ -1,6 +1,7 @@
 import os
 import json
 import sys
+import sqlite3
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -188,6 +189,48 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         factor, meta = hr.strict_recent_outcome_volatility_factor(rows, recent_window=120)
         self.assertEqual(factor, 1.0)
         self.assertEqual(meta.get("status"), "ok")
+
+
+    def test_load_calibration_derives_runtime_tuning_from_universe_scan_when_missing(self):
+        conn = sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE heartbeat_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confidence INTEGER,
+                trigger_count INTEGER,
+                critical INTEGER,
+                should_alert INTEGER,
+                payload_json TEXT
+            )
+            """
+        )
+
+        for i in range(45):
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 9,
+                    "processed": 8 if i % 6 else 6,
+                    "timedOut": bool(i % 11 == 0),
+                    "budgetHit": False,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 3},
+                }
+            }
+            cur.execute(
+                "INSERT INTO heartbeat_runs (confidence, trigger_count, critical, should_alert, payload_json) VALUES (?, ?, ?, ?, ?)",
+                (60 + (i % 8), 1 if i % 3 == 0 else 0, 0, 1, json.dumps(payload)),
+            )
+        conn.commit()
+
+        cal, rows = hr.load_confidence_calibration(conn, lookback=60)
+        conn.close()
+
+        with_tuning = [r for r in rows if isinstance(r.get("universeRuntimeTuning"), dict)]
+        self.assertEqual(len(with_tuning), len(rows))
+        self.assertIsNotNone(cal)
+        self.assertIn("recentRuntimeTuningFactor", cal)
 
 
 class RotatingBatchTests(unittest.TestCase):
