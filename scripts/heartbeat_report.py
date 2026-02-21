@@ -1150,8 +1150,25 @@ def build_rotating_batch(state):
 
     # Distribute remainders across buckets in rotating order for broader coverage.
     alloc = {b: base for b in bucket_names}
+
+    # Calm-regime starvation-aware remainder distribution: if a bucket has been
+    # persistently under-rotated, let it consume spare slots first (without
+    # increasing total batch size). This improves breadth recovery while staying
+    # within the same timeout budget envelope.
+    starvation = state.get("universeBucketStarvation", {}) or {}
+    if remainder > 0 and timeout_streak < 2 and budget_pressure < 3 and starvation:
+        bucket_order = sorted(
+            bucket_names,
+            key=lambda b: (
+                -clamp(float(starvation.get(b, 0.0) or 0.0), 0.0, 1.0),
+                (bucket_names.index(b) - cursor) % len(bucket_names),
+            ),
+        )
+    else:
+        bucket_order = [bucket_names[(cursor + i) % len(bucket_names)] for i in range(len(bucket_names))]
+
     for i in range(remainder):
-        b = bucket_names[(cursor + i) % len(bucket_names)]
+        b = bucket_order[i % len(bucket_order)]
         alloc[b] += 1
 
     # Nudge allocation toward buckets with weaker recent coverage.
@@ -3190,6 +3207,21 @@ def _derive_runtime_tuning_from_scan(scan):
     exp_conf -= timeout_flag * 0.20
     exp_conf = clamp(exp_conf, 0.45, 0.90)
 
+    # Legacy-scan enrichment: map one-run scan features into the runtime-tuning
+    # shape used by SQLite-backed confidence calibration. These are intentionally
+    # conservative proxies (not exact equivalents), but they provide better signal
+    # than missing values for older rows.
+    recent_effective_breadth = None
+    if isinstance(broad_cov, (int, float)) and isinstance(processed_ratio, (int, float)):
+        recent_effective_breadth = clamp(float(broad_cov) * float(processed_ratio), 0.0, 1.0)
+
+    symbol_diversity_proxy = None
+    if isinstance(bucket_imbalance, (int, float)):
+        # bucket_imbalance = max_share - min_share, so invert for diversity proxy.
+        symbol_diversity_proxy = clamp(1.0 - float(bucket_imbalance), 0.0, 1.0)
+
+    symbol_concentration_proxy = bucket_share if isinstance(bucket_share, (int, float)) else None
+
     return {
         "expansionConfidence": round(exp_conf, 3),
         "recentTimeoutRate": round(timeout_flag, 3),
@@ -3198,6 +3230,10 @@ def _derive_runtime_tuning_from_scan(scan):
         "recentAttemptedCoverageRatio": round(attempted_ratio, 3) if isinstance(attempted_ratio, (int, float)) else None,
         "recentBucketCoverageImbalance": round(bucket_imbalance, 3) if isinstance(bucket_imbalance, (int, float)) else None,
         "recentMaxBucketShareAvg": round(bucket_share, 3) if isinstance(bucket_share, (int, float)) else None,
+        "recentSymbolCoverageRate": round(broad_cov, 3) if isinstance(broad_cov, (int, float)) else None,
+        "recentSymbolDiversityRatio": round(symbol_diversity_proxy, 3) if isinstance(symbol_diversity_proxy, (int, float)) else None,
+        "recentSymbolConcentration": round(symbol_concentration_proxy, 3) if isinstance(symbol_concentration_proxy, (int, float)) else None,
+        "recentEffectiveBreadth": round(recent_effective_breadth, 3) if isinstance(recent_effective_breadth, (int, float)) else None,
     }
 
 

@@ -232,6 +232,24 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertIsNotNone(cal)
         self.assertIn("recentRuntimeTuningFactor", cal)
 
+    def test_derive_runtime_tuning_from_scan_enriches_legacy_symbol_proxies(self):
+        scan = {
+            "batchSize": 10,
+            "attempted": 9,
+            "processed": 7,
+            "timedOut": False,
+            "budgetHit": False,
+            "bucketAttempts": {"SPX": 5, "NDX": 3, "R3K": 1},
+        }
+        tuning = hr._derive_runtime_tuning_from_scan(scan)
+        self.assertIsInstance(tuning, dict)
+        self.assertIn("recentSymbolCoverageRate", tuning)
+        self.assertIn("recentSymbolDiversityRatio", tuning)
+        self.assertIn("recentSymbolConcentration", tuning)
+        self.assertIn("recentEffectiveBreadth", tuning)
+        self.assertGreater(tuning.get("recentSymbolCoverageRate", 0), 0.9)
+        self.assertLess(tuning.get("recentSymbolDiversityRatio", 1), 1.0)
+
 
 class RotatingBatchTests(unittest.TestCase):
     def test_calm_soft_stop_requires_min_processed_ratio(self):
@@ -444,6 +462,22 @@ class RotatingBatchTests(unittest.TestCase):
             counts[bucket] += 1
         self.assertGreaterEqual(counts["NDX"], 2)
         self.assertEqual(sum(counts.values()), 8)
+
+    def test_starvation_aware_remainder_prefers_under_rotated_bucket_in_calm_regime(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 10,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 0,
+            "universeTimeoutStreak": 0,
+            "universeBucketStarvation": {"SPX": 0.05, "NDX": 0.95, "R3K": 0.10},
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertEqual(len(b), 10)
+        self.assertGreaterEqual(counts["NDX"], counts["SPX"])
 
     def test_rotating_batch_respects_target_size(self):
         state = {
