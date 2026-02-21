@@ -4762,6 +4762,63 @@ class RuntimeTuningHistoryTests(unittest.TestCase):
         self.assertLessEqual(tuning.get("recommendedBucketMaxShare", 1.0), 0.46)
 
 
+    def test_runtime_tuning_recent_fallback_sets_history_quality_factor_and_conservative_batch(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, payload_json TEXT)")
+
+        original_budget = hr.UNIVERSE_SCAN_TIME_BUDGET_SEC
+        try:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = 3.6
+            for _ in range(12):
+                payload = {
+                    "universeScan": {
+                        "scanBudgetSec": 2.2,
+                        "batchSize": 8,
+                        "attempted": 6,
+                        "processed": 5,
+                        "bucketAttempts": {"SPX": 2, "NDX": 2, "R3K": 2},
+                        "bucketHits": {"SPX": 1, "NDX": 1, "R3K": 1},
+                        "timedOut": False,
+                        "budgetHit": False,
+                    }
+                }
+                cur.execute("INSERT INTO heartbeat_runs (payload_json) VALUES (?)", (json.dumps(payload),))
+            conn.commit()
+
+            tuning = hr.load_universe_runtime_tuning(conn, lookback=20)
+        finally:
+            hr.UNIVERSE_SCAN_TIME_BUDGET_SEC = original_budget
+            conn.close()
+
+        self.assertEqual(tuning.get("budgetMatchMode"), "recent-fallback")
+        self.assertLessEqual(tuning.get("runtimeHistoryQualityFactor", 1.0), 0.90)
+        self.assertLessEqual(tuning.get("recommendedBatchSize", 99), 6)
+
+    def test_apply_confidence_calibration_uses_runtime_history_quality_guard(self):
+        rows = []
+        for i in range(80):
+            rows.append({
+                "confidence": 64 if i % 3 else 68,
+                "trigger_count": 2 if i % 4 else 0,
+                "critical": 1 if i % 10 == 0 else 0,
+                "should_alert": 1 if i % 3 == 0 else 0,
+            })
+
+        cal = hr.compute_calibration_from_rows(rows, min_samples=20)
+        self.assertIsNotNone(cal)
+        cal["recentRuntimeTuningMeta"] = {
+            "runtimeHistoryQualityFactor": 0.84,
+            "budgetMatchMode": "recent-fallback",
+            "budgetMatchRatio": 0.22,
+            "sampleRuns": 12,
+        }
+
+        _, meta = hr.apply_confidence_calibration(66, cal, rows=rows)
+        self.assertLess(meta.get("runtimeHistoryQualityGuardFactor", 1.0), 1.0)
+        self.assertEqual(meta.get("runtimeHistoryQualityGuardMeta", {}).get("status"), "ok")
+
+
 class CalibrationDriftTests(unittest.TestCase):
     def test_strict_recent_trend_factor_damps_when_strict_share_drops(self):
         rows = []

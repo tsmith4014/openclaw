@@ -141,6 +141,11 @@ RUNTIME_CONF_STRESS_RECENT_GAP_MAX = -0.09
 RUNTIME_CONF_STRESS_RECENT_SEVERE_SHARE_MIN = 0.46
 RUNTIME_CONF_STRESS_RECENT_SEVERE_GAP_MAX = -0.15
 
+RUNTIME_HISTORY_QUALITY_FLOOR = 0.82
+RUNTIME_HISTORY_QUALITY_RECENT_FALLBACK_DAMP = 0.10
+RUNTIME_HISTORY_QUALITY_WIDENED_DAMP = 0.05
+RUNTIME_HISTORY_QUALITY_BUDGET_MATCH_MIN = 0.55
+
 UNIVERSE_BUCKETS = {
     "SPX": {
         "JPM": "jpm.us", "XOM": "xom.us", "UNH": "unh.us", "JNJ": "jnj.us", "LLY": "lly.us",
@@ -3728,6 +3733,18 @@ def load_universe_runtime_tuning(conn, lookback=36):
     selected_payloads = [x[1] for x in selected]
     budget_match_ratio = (len(budget_matched) / len(parsed)) if parsed else 0.0
 
+    runtime_history_quality_factor = 1.0
+    if budget_match_mode == "recent-fallback":
+        runtime_history_quality_factor *= (1.0 - RUNTIME_HISTORY_QUALITY_RECENT_FALLBACK_DAMP)
+    elif budget_match_mode == "widened":
+        runtime_history_quality_factor *= (1.0 - RUNTIME_HISTORY_QUALITY_WIDENED_DAMP)
+    budget_match_support_factor = clamp(
+        budget_match_ratio / RUNTIME_HISTORY_QUALITY_BUDGET_MATCH_MIN,
+        RUNTIME_HISTORY_QUALITY_FLOOR,
+        1.0,
+    )
+    runtime_history_quality_factor *= budget_match_support_factor
+
     timeout_hits = 0
     soft_stop_hits = 0
     batch_sizes = []
@@ -3963,7 +3980,11 @@ def load_universe_runtime_tuning(conn, lookback=36):
     # timeout pressure is already elevated in SQLite history.
     expansion_runtime_factor = clamp(1.0 - max(0.0, timeout_rate - 0.08) * 1.25, 0.62, 1.0)
 
-    expansion_confidence = clamp(expansion_sample_factor * expansion_budget_factor * expansion_runtime_factor, 0.50, 1.0)
+    expansion_confidence = clamp(
+        expansion_sample_factor * expansion_budget_factor * expansion_runtime_factor * runtime_history_quality_factor,
+        0.50,
+        1.0,
+    )
 
     # React faster when timeout pressure rises in the most recent slice of history.
     recent_window = min(10, run_count)
@@ -4013,6 +4034,13 @@ def load_universe_runtime_tuning(conn, lookback=36):
         timeout_pressure = max(0.0, recent_timeout_rate - 0.10)
         timeout_drift = max(0.0, timeout_trend)
         recent_timeout_expansion_factor = clamp(1.0 - (timeout_pressure * 0.90) - (timeout_drift * 0.80), 0.58, 1.0)
+
+    run_support_factor = clamp(run_count / 18.0, RUNTIME_HISTORY_QUALITY_FLOOR, 1.0)
+    if budget_match_mode != "strict":
+        runtime_history_quality_factor *= run_support_factor
+    if recent_window >= 6 and recent_timeout_rate >= 0.16 and timeout_trend >= 0.04:
+        runtime_history_quality_factor *= 0.93
+    runtime_history_quality_factor = clamp(runtime_history_quality_factor, RUNTIME_HISTORY_QUALITY_FLOOR, 1.0)
 
     if timeout_rate >= 0.35:
         ceiling = UNIVERSE_BATCH_CEILING_TIMEOUT_HEAVY
@@ -4625,6 +4653,15 @@ def load_universe_runtime_tuning(conn, lookback=36):
     if timeout_rate <= 0.12 and broad_coverage_rate >= 0.80 and expansion_confidence >= 0.62:
         recommended_batch_size = max(recommended_batch_size, min(ceiling, UNIVERSE_BATCH_ANTI_SHRINK_FLOOR))
 
+    if budget_match_mode != "strict" and runtime_history_quality_factor < 0.94:
+        # Sparse/weakly matched SQLite runtime history should not drive aggressive
+        # broad-universe expansion; keep batch close to realized attempted throughput.
+        conservative_target = avg_attempted + (0.45 if runtime_history_quality_factor >= 0.88 else 0.20)
+        recommended_batch_size = min(
+            recommended_batch_size,
+            max(UNIVERSE_BATCH_MIN_STRESSED, int(round(conservative_target)) if avg_attempted > 0 else recommended_batch_size),
+        )
+
     if budget_match_mode == "recent-fallback" and run_count < RUNTIME_FALLBACK_THIN_SAMPLE_RUNS:
         # Thin fallback samples can look temporarily healthy but are fragile; keep
         # rotation recovery conservative until more budget-matched evidence accumulates.
@@ -5038,6 +5075,7 @@ def load_universe_runtime_tuning(conn, lookback=36):
         "budgetMatchedRuns": len(budget_matched),
         "budgetMatchRatio": round(budget_match_ratio, 3),
         "budgetMatchMode": budget_match_mode,
+        "runtimeHistoryQualityFactor": round(runtime_history_quality_factor, 3),
         "expansionConfidence": round(expansion_confidence, 3),
         "expansionRuntimeFactor": round(clamp(expansion_runtime_factor, 0.50, 1.0), 3),
         "recentTimeoutExpansionFactor": round(recent_timeout_expansion_factor, 3) if recent_window >= 6 else None,
@@ -6561,6 +6599,20 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
             "recentTimeoutRate": round(float(recent_timeout), 3) if isinstance(recent_timeout, (int, float)) else None,
         }
 
+    runtime_history_quality_guard_factor = 1.0
+    runtime_history_quality_guard_meta = {"status": "n/a"}
+    runtime_history_quality = runtime_meta.get("runtimeHistoryQualityFactor") if runtime_meta else None
+    if isinstance(runtime_history_quality, (int, float)):
+        runtime_history_quality_guard_factor = clamp(float(runtime_history_quality), RUNTIME_HISTORY_QUALITY_FLOOR, 1.0)
+        fit_factor *= runtime_history_quality_guard_factor
+        runtime_history_quality_guard_meta = {
+            "status": "ok",
+            "runtimeHistoryQualityFactor": round(float(runtime_history_quality), 3),
+            "budgetMatchMode": runtime_meta.get("budgetMatchMode"),
+            "budgetMatchRatio": runtime_meta.get("budgetMatchRatio"),
+            "sampleRuns": runtime_meta.get("sampleRuns"),
+        }
+
     runtime_support_guard_factor = 1.0
     runtime_support_guard_meta = {"status": "n/a"}
     runtime_meta = cal.get("recentRuntimeTuningMeta") if isinstance(cal.get("recentRuntimeTuningMeta"), dict) else {}
@@ -6842,6 +6894,8 @@ def apply_confidence_calibration(raw_conf, cal, rows=None):
         "windowSupportMeta": window_support_meta,
         "runtimeExpansionGuardFactor": round(runtime_expansion_guard_factor, 3),
         "runtimeExpansionGuardMeta": runtime_expansion_guard_meta,
+        "runtimeHistoryQualityGuardFactor": round(runtime_history_quality_guard_factor, 3),
+        "runtimeHistoryQualityGuardMeta": runtime_history_quality_guard_meta,
         "runtimeSupportGuardFactor": round(runtime_support_guard_factor, 3),
         "runtimeSupportGuardMeta": runtime_support_guard_meta,
         "weightedStrictSupportFactor": round(weighted_strict_support_factor, 3),
