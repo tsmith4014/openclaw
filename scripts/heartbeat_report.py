@@ -138,6 +138,8 @@ RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
 UNIVERSE_SOFT_STOP_MIN_PROCESSED_RATIO_CALM = 0.38
 RUNTIME_CONF_STRESS_RECENT_SHARE_MIN = 0.40
 RUNTIME_CONF_STRESS_RECENT_GAP_MAX = -0.09
+RUNTIME_CONF_STRESS_RECENT_SEVERE_SHARE_MIN = 0.46
+RUNTIME_CONF_STRESS_RECENT_SEVERE_GAP_MAX = -0.15
 
 UNIVERSE_BUCKETS = {
     "SPX": {
@@ -4560,6 +4562,19 @@ def load_universe_runtime_tuning(conn, lookback=36):
     expansion_runtime_factor *= symbol_coverage_trend_expansion_factor
     expansion_confidence *= symbol_coverage_trend_expansion_factor
 
+    # Healthy headroom recovery: when recent runtime is calm and broad enough,
+    # slightly loosen expansion confidence so rotation coverage can improve
+    # without waiting for perfect long-run history.
+    if (
+        isinstance(recent_timeout_rate, (int, float))
+        and recent_timeout_rate <= 0.04
+        and (not isinstance(recent_soft_stop_rate, (int, float)) or recent_soft_stop_rate <= 0.54)
+        and (not isinstance(recent_processed_ratio, (int, float)) or recent_processed_ratio >= 0.76)
+        and (not isinstance(recent_effective_breadth, (int, float)) or recent_effective_breadth >= 0.66)
+    ):
+        expansion_runtime_factor = clamp(expansion_runtime_factor * 1.03, 0.62, 1.0)
+        expansion_confidence = clamp(expansion_confidence * 1.03, 0.50, 1.0)
+
     expansion_confidence = clamp(expansion_confidence, 0.50, 1.0)
 
     # Coverage-first recovery: if recent symbol-level rotation is slipping, trim throughput
@@ -5281,6 +5296,17 @@ def confidence_runtime_history_adjustment(rows, raw_conf, window=130):
         and recent_gap <= RUNTIME_CONF_STRESS_RECENT_GAP_MAX
     ):
         adj = min(adj, -1)
+
+    # Stronger recency gate: when most stressed support is recent and that slice
+    # materially underperforms expectation, cap high-confidence output harder.
+    if (
+        raw_conf >= 70
+        and avg_stress >= 0.78
+        and isinstance(recent_gap, (int, float))
+        and recent_share >= RUNTIME_CONF_STRESS_RECENT_SEVERE_SHARE_MIN
+        and recent_gap <= RUNTIME_CONF_STRESS_RECENT_SEVERE_GAP_MAX
+    ):
+        adj = min(adj, -2)
 
     if w_sum < 9.0:
         adj = int(clamp(adj, -1, 0))

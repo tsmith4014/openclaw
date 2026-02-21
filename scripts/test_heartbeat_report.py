@@ -3866,6 +3866,30 @@ class CalibrationRegimeTests(unittest.TestCase):
         self.assertGreaterEqual(meta.get("recentShare", 0), hr.RUNTIME_CONF_STRESS_RECENT_SHARE_MIN)
         self.assertLessEqual(meta.get("recentGap", 1), hr.RUNTIME_CONF_STRESS_RECENT_GAP_MAX)
 
+    def test_runtime_history_adjustment_applies_stronger_penalty_on_severe_recent_decay(self):
+        rows = []
+        for i in range(140):
+            stressed = i >= 55
+            rows.append({
+                "confidence": 72 if stressed else 56,
+                "trigger_count": 0 if stressed else 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeScan": {
+                    "timedOut": bool(stressed),
+                    "budgetHit": False,
+                    "softBudgetStop": bool(stressed),
+                    "batchSize": 10,
+                    "processed": 5 if stressed else 9,
+                    "bucketAttempts": {"SPX": 4, "NDX": 2 if stressed else 3, "R3K": 0 if stressed else 3},
+                },
+            })
+
+        adj, meta = hr.confidence_runtime_history_adjustment(rows, raw_conf=72)
+        self.assertLessEqual(adj, -2)
+        self.assertEqual(meta.get("status"), "ok")
+        self.assertLessEqual(meta.get("recentGap", 1), hr.RUNTIME_CONF_STRESS_RECENT_SEVERE_GAP_MAX)
+
     def test_apply_calibration_exposes_runtime_history_meta(self):
         rows = []
         for i in range(130):
@@ -5457,6 +5481,63 @@ class UniverseCoverageRecoveryTests(unittest.TestCase):
 
         self.assertIn("expansionRuntimeFactor", tuning)
         self.assertLess(tuning.get("expansionRuntimeFactor", 1.0), 1.0)
+
+    def test_runtime_tuning_healthy_recent_headroom_boosts_expansion_confidence(self):
+        conn = hr.sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE heartbeat_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT, payload_json TEXT)")
+        cur.execute("CREATE TABLE universe_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts_utc TEXT, ticker TEXT, r1 REAL, score INTEGER, bucket TEXT)")
+
+        # Baseline history has decent but not perfect coverage confidence.
+        for i in range(18):
+            ts = f"2026-02-20T01:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 8,
+                    "processed": 7,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "bucketHits": {"SPX": 3, "NDX": 2, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.7,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"SPX{i%6}", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"NDX{i%6}", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"R3K{i%6}", 0.1, 0, "sample:R3K"))
+
+        # Most recent window: calm runtime with solid throughput and breadth.
+        for i in range(10):
+            ts = f"2026-02-20T02:{i:02d}:00Z"
+            payload = {
+                "universeScan": {
+                    "batchSize": 9,
+                    "attempted": 9,
+                    "processed": 8,
+                    "bucketAttempts": {"SPX": 3, "NDX": 3, "R3K": 3},
+                    "bucketHits": {"SPX": 3, "NDX": 3, "R3K": 2},
+                    "timedOut": False,
+                    "budgetHit": False,
+                    "softBudgetStop": False,
+                    "elapsedSec": 2.4,
+                    "scanBudgetSec": hr.UNIVERSE_SCAN_TIME_BUDGET_SEC,
+                }
+            }
+            cur.execute("INSERT INTO heartbeat_runs (ts_utc, payload_json) VALUES (?, ?)", (ts, json.dumps(payload)))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"SPXH{i}", 0.1, 0, "sample:SPX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"NDXH{i}", 0.1, 0, "sample:NDX"))
+            cur.execute("INSERT INTO universe_signals (run_ts_utc, ticker, r1, score, bucket) VALUES (?, ?, ?, ?, ?)", (ts, f"R3KH{i}", 0.1, 0, "sample:R3K"))
+
+        conn.commit()
+        tuning = hr.load_universe_runtime_tuning(conn, lookback=36)
+        conn.close()
+
+        self.assertLessEqual(tuning.get("recentTimeoutRate", 1.0), 0.04)
+        self.assertGreaterEqual(tuning.get("expansionRuntimeFactor", 0), 0.70)
 
 
 class IncrementalHeartbeatTuningTests(unittest.TestCase):
