@@ -247,7 +247,7 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertIn("recentSymbolDiversityRatio", tuning)
         self.assertIn("recentSymbolConcentration", tuning)
         self.assertIn("recentEffectiveBreadth", tuning)
-        self.assertGreater(tuning.get("recentSymbolCoverageRate", 0), 0.9)
+        self.assertGreater(tuning.get("recentSymbolCoverageRate", 0), 0.84)
         self.assertLess(tuning.get("recentSymbolDiversityRatio", 1), 1.0)
 
     def test_derive_runtime_tuning_from_scan_discounts_symbol_coverage_when_attempted_is_thin(self):
@@ -264,6 +264,20 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(tuning.get("broadCoverageRate"), 1.0, places=3)
         self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), tuning.get("broadCoverageRate", 1.0))
         self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), 0.85)
+
+    def test_derive_runtime_tuning_from_scan_applies_timeout_and_concentration_penalties(self):
+        scan = {
+            "batchSize": 12,
+            "attempted": 11,
+            "processed": 10,
+            "timedOut": True,
+            "budgetHit": False,
+            "bucketAttempts": {"SPX": 9, "NDX": 1, "R3K": 1},
+        }
+        tuning = hr._derive_runtime_tuning_from_scan(scan)
+        self.assertIsInstance(tuning, dict)
+        self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), 0.80)
+        self.assertGreater(tuning.get("recentMaxBucketShareAvg", 0.0), 0.70)
 
     def test_load_calibration_runtime_regime_drift_uses_attempted_and_effective_breadth_drifts(self):
         conn = sqlite3.connect(":memory:")
@@ -831,6 +845,21 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertEqual(meta.get("requiredAttemptsPerBucket"), {"SPX": 2, "NDX": 2, "R3K": 2})
         finally:
             hr.parse_quote = original_parse_quote
+
+    def test_calm_default_min_attempts_per_bucket_is_two(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 9,
+            "universeBucketCursor": 0,
+            "universeBudgetPressure": 0,
+            "universeTimeoutStreak": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        counts = {"SPX": 0, "NDX": 0, "R3K": 0}
+        for bucket, _, _ in b:
+            counts[bucket] += 1
+        self.assertEqual(len(b), 9)
+        self.assertGreaterEqual(min(counts.values()), 2)
 
     def test_runtime_bucket_share_guardrail_caps_bucket_attempts(self):
         original_parse_quote = hr.parse_quote

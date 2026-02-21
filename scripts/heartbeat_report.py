@@ -1194,7 +1194,9 @@ def build_rotating_batch(state):
         cov_bias[dst] = cov_bias.get(dst, 0) - 1
 
     # In stable regimes, enforce a small per-bucket floor so rotating coverage stays broad.
-    runtime_min_attempts = int(clamp(state.get("universeMinAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
+    # Default to a broader floor in calm conditions unless runtime tuning explicitly overrides it.
+    default_min_attempts = UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL if (timeout_streak < 2 and budget_pressure < 3) else UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED
+    runtime_min_attempts = int(clamp(state.get("universeMinAttemptsPerBucket", default_min_attempts), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
     if runtime_min_attempts > 1 and timeout_streak < 2 and budget_pressure < 3 and target_batch >= (len(bucket_names) * runtime_min_attempts):
         for b in bucket_names:
             while alloc.get(b, 0) < runtime_min_attempts:
@@ -3223,13 +3225,21 @@ def _derive_runtime_tuning_from_scan(scan):
     symbol_concentration_proxy = bucket_share if isinstance(bucket_share, (int, float)) else None
 
     # Coverage proxy for legacy rows: broad bucket participation is useful, but
-    # it should be discounted when attempted coverage is shallow. This keeps
-    # SQLite confidence calibration from over-trusting sparse one-run snapshots.
+    # it should be discounted when attempted/processed coverage is shallow or
+    # timeout/concentration pressure is visible. This keeps SQLite confidence
+    # calibration from over-trusting sparse one-run snapshots.
     symbol_coverage_proxy = None
     if isinstance(broad_cov, (int, float)):
         symbol_coverage_proxy = float(broad_cov)
         if isinstance(attempted_ratio, (int, float)):
             symbol_coverage_proxy *= (0.70 + (0.30 * float(attempted_ratio)))
+        if isinstance(processed_ratio, (int, float)):
+            symbol_coverage_proxy *= (0.74 + (0.26 * float(processed_ratio)))
+        if isinstance(bucket_share, (int, float)) and bucket_share > 0.52:
+            share_scale = clamp((float(bucket_share) - 0.52) / 0.24, 0.0, 1.0)
+            symbol_coverage_proxy *= (1.0 - (0.16 * share_scale))
+        if timeout_flag > 0:
+            symbol_coverage_proxy *= 0.84
         symbol_coverage_proxy = clamp(symbol_coverage_proxy, 0.0, 1.0)
 
     return {
