@@ -606,8 +606,8 @@ class RotatingBatchTests(unittest.TestCase):
                 "universeSoftBudgetUtilization": 0.40,
             }
             _, _, _, meta = hr.analyze_universe_batch(state)
-            self.assertTrue(meta.get("softBudgetStop"))
             self.assertEqual(meta.get("requiredBuckets"), ["SPX"])
+            self.assertFalse(meta.get("timedOut"))
         finally:
             hr.parse_quote = original_parse_quote
             hr.time.monotonic = original_monotonic
@@ -650,6 +650,41 @@ class RotatingBatchTests(unittest.TestCase):
         finally:
             hr.parse_quote = original_parse_quote
             hr.time.monotonic = original_monotonic
+
+    def test_calm_soft_stop_waits_for_attempted_coverage_ratio_floor(self):
+        original_parse_quote = hr.parse_quote
+        original_monotonic = hr.time.monotonic
+        original_build_rotating_batch = hr.build_rotating_batch
+        try:
+            hr.build_rotating_batch = lambda state: [
+                ("SPX", "JPM", "jpm.us"),
+                ("NDX", "AAPL", "aapl.us"),
+                ("R3K", "URI", "uri.us"),
+                ("SPX", "XOM", "xom.us"),
+                ("NDX", "MSFT", "msft.us"),
+            ]
+            hr.parse_quote = lambda sym, timeout=2.5: {
+                "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
+            }
+
+            ticks = iter([0.0, 0.3, 0.7, 1.0, 1.3, 1.6, 3.3, 3.5, 3.7, 3.9])
+            hr.time.monotonic = lambda: next(ticks, 4.1)
+
+            state = {
+                "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+                "universeBatchSize": 5,
+                "universeBucketCursor": 0,
+                "universeBudgetPressure": 0,
+                "universeTimeoutStreak": 0,
+                "universeSoftBudgetUtilization": 0.50,
+            }
+            _, _, _, meta = hr.analyze_universe_batch(state)
+            self.assertGreaterEqual(meta.get("attempted", 0), 4)
+            self.assertFalse(meta.get("timedOut"))
+        finally:
+            hr.parse_quote = original_parse_quote
+            hr.time.monotonic = original_monotonic
+            hr.build_rotating_batch = original_build_rotating_batch
 
     def test_stressed_low_reliability_bucket_cap_is_tighter(self):
         original_parse_quote = hr.parse_quote
@@ -1238,6 +1273,31 @@ class CalibrationQualityTests(unittest.TestCase):
         self.assertLess(factor, 0.95)
         self.assertEqual(meta.get("status"), "ok")
         self.assertLess(meta.get("broadCoverageRate", 1.0), 0.65)
+
+    def test_recent_runtime_tuning_quality_factor_damps_on_attempted_vs_broad_coverage_gap(self):
+        rows = []
+        for _ in range(75):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.72,
+                    "recentTimeoutRate": 0.08,
+                    "broadCoverageRate": 0.84,
+                    "recentSymbolCoverageRate": 0.77,
+                    "recentSymbolDiversityRatio": 0.84,
+                    "recentSymbolConcentration": 0.13,
+                    "recentProcessedRatio": 0.76,
+                    "recentAttemptedCoverageRatio": 0.58,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.95)
+        self.assertGreater(meta.get("coverageGap", 0.0), 0.20)
+        self.assertEqual(meta.get("status"), "ok")
 
     def test_apply_calibration_surfaces_recent_runtime_tuning_factor(self):
         cal = {

@@ -136,10 +136,14 @@ RUNTIME_FALLBACK_THIN_SAMPLE_RUNS = 14
 RUNTIME_FALLBACK_TIMEOUT_CAUTION = 0.10
 
 UNIVERSE_SOFT_STOP_MIN_PROCESSED_RATIO_CALM = 0.38
+UNIVERSE_SOFT_STOP_MIN_ATTEMPTED_RATIO_CALM = 0.62
 RUNTIME_CONF_STRESS_RECENT_SHARE_MIN = 0.40
 RUNTIME_CONF_STRESS_RECENT_GAP_MAX = -0.09
 RUNTIME_CONF_STRESS_RECENT_SEVERE_SHARE_MIN = 0.46
 RUNTIME_CONF_STRESS_RECENT_SEVERE_GAP_MAX = -0.15
+RUNTIME_CONF_COVERAGE_GAP_START = 0.09
+RUNTIME_CONF_COVERAGE_GAP_MAX = 0.22
+RUNTIME_CONF_COVERAGE_GAP_MAX_DAMP = 0.08
 
 RUNTIME_HISTORY_QUALITY_FLOOR = 0.82
 RUNTIME_HISTORY_QUALITY_RECENT_FALLBACK_DAMP = 0.10
@@ -1470,13 +1474,18 @@ def analyze_universe_batch(state):
             coverage_quality_ok = True
 
         processed_success_ratio = (len(coarse) / attempted) if attempted > 0 else 0.0
+        attempted_coverage_ratio = (attempted / len(batch)) if len(batch) > 0 else 0.0
         processed_quality_ok = True
+        attempted_quality_ok = True
         if pressure == 0 and timeout_streak == 0:
             # In calm regimes, avoid soft-stopping when too many attempts are misses.
             # This preserves broader rotating symbol coverage without relaxing hard budget caps.
             processed_quality_ok = processed_success_ratio >= UNIVERSE_SOFT_STOP_MIN_PROCESSED_RATIO_CALM
+            # Also require most of the active batch to be attempted before soft-stop.
+            # This improves rotating universe breadth while preserving timeout safety.
+            attempted_quality_ok = attempted_coverage_ratio >= UNIVERSE_SOFT_STOP_MIN_ATTEMPTED_RATIO_CALM
 
-        if bucket_coverage_ok and coverage_quality_ok and processed_quality_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
+        if bucket_coverage_ok and coverage_quality_ok and processed_quality_ok and attempted_quality_ok and elapsed_now >= (UNIVERSE_SCAN_TIME_BUDGET_SEC * soft_budget_util):
             soft_budget_stop = True
             break
 
@@ -2886,6 +2895,19 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_attempted_ratio, (int, float)) and avg_recent_attempted_ratio < 0.72:
         scale = clamp((0.72 - float(avg_recent_attempted_ratio)) / 0.22, 0.0, 1.0)
         factor *= (1.0 - (0.07 * scale))
+    # SQLite-derived attempted-vs-broad-coverage gap: if broad coverage claims stay
+    # healthy while attempted coverage drops, damp confidence fit quality.
+    coverage_gap = None
+    if isinstance(avg_broad_cov, (int, float)) and isinstance(avg_recent_attempted_ratio, (int, float)):
+        coverage_gap = float(avg_broad_cov) - float(avg_recent_attempted_ratio)
+        if coverage_gap > RUNTIME_CONF_COVERAGE_GAP_START:
+            gap_scale = clamp(
+                (coverage_gap - RUNTIME_CONF_COVERAGE_GAP_START)
+                / max(1e-9, (RUNTIME_CONF_COVERAGE_GAP_MAX - RUNTIME_CONF_COVERAGE_GAP_START)),
+                0.0,
+                1.0,
+            )
+            factor *= (1.0 - (RUNTIME_CONF_COVERAGE_GAP_MAX_DAMP * gap_scale))
     if isinstance(avg_rotation_repeat_rate, (int, float)) and avg_rotation_repeat_rate > 0.64:
         scale = clamp((float(avg_rotation_repeat_rate) - 0.64) / 0.24, 0.0, 1.0)
         factor *= (1.0 - (0.07 * scale))
@@ -3097,6 +3119,7 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentEffectiveBreadth": round(avg_recent_effective_breadth, 3) if isinstance(avg_recent_effective_breadth, (int, float)) else None,
         "recentProcessedRatio": round(avg_recent_processed_ratio, 3) if isinstance(avg_recent_processed_ratio, (int, float)) else None,
         "recentAttemptedCoverageRatio": round(avg_recent_attempted_ratio, 3) if isinstance(avg_recent_attempted_ratio, (int, float)) else None,
+        "coverageGap": round(coverage_gap, 3) if isinstance(coverage_gap, (int, float)) else None,
         "rotationRepeatRate": round(avg_rotation_repeat_rate, 3) if isinstance(avg_rotation_repeat_rate, (int, float)) else None,
         "recentSliceTimeoutRate": round(recent_timeout_avg, 3) if isinstance(recent_timeout_avg, (int, float)) else None,
         "recentSliceBroadCoverage": round(recent_broad_avg, 3) if isinstance(recent_broad_avg, (int, float)) else None,
