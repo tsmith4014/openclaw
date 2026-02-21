@@ -73,6 +73,9 @@ UNIVERSE_TIMEOUT_STREAK_MAX = 4
 UNIVERSE_BUDGET_PRESSURE_MAX = 5
 UNIVERSE_BATCH_MIN_NORMAL = 6
 UNIVERSE_BATCH_MIN_STRESSED = 5
+UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_WARN = 0.16
+UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_HIGH = 0.22
+UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN = 12
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL = 2
@@ -1140,6 +1143,22 @@ def build_rotating_batch(state):
         target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     if budget_pressure >= 2:
         target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
+
+    # Preemptive timeout guard from recent SQLite runtime history: when timeout
+    # pressure is already elevated, trim the active batch even before streaks
+    # accumulate so rotating coverage stays broad without hard timeouts.
+    runtime_timeout_rate = state.get("universeRecentTimeoutRate")
+    runtime_sample_runs = int(state.get("universeRuntimeSampleRuns", 0) or 0)
+    if (
+        isinstance(runtime_timeout_rate, (int, float))
+        and runtime_sample_runs >= UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN
+        and timeout_streak == 0
+    ):
+        timeout_rate = float(runtime_timeout_rate)
+        if timeout_rate >= UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_HIGH:
+            target_batch = int(clamp(target_batch - 2, min_batch, batch_ceiling))
+        elif timeout_rate >= UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_WARN:
+            target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
         return []
@@ -3481,7 +3500,18 @@ def load_confidence_calibration(conn, lookback=260):
             pressure += clamp((0.76 - rr_div) / 0.14, 0.0, 1.0) * 0.12
         if isinstance(rr_imb, (int, float)) and rr_imb > 0.30:
             pressure += clamp((rr_imb - 0.30) / 0.20, 0.0, 1.0) * 0.14
-        runtime_regime_drift_factor = clamp(1.0 - pressure, 0.84, 1.0)
+
+        severe_breadth_drift = (
+            isinstance(rr_attempted_drift, (int, float))
+            and isinstance(rr_eff_breadth_drift, (int, float))
+            and rr_attempted_drift <= -0.10
+            and rr_eff_breadth_drift <= -0.08
+        )
+        if severe_breadth_drift:
+            pressure += 0.10
+
+        runtime_regime_floor = 0.80 if severe_breadth_drift else 0.84
+        runtime_regime_drift_factor = clamp(1.0 - pressure, runtime_regime_floor, 1.0)
         runtime_regime_drift_meta = {
             "status": "ok",
             "pressure": round(pressure, 3),
@@ -3492,6 +3522,8 @@ def load_confidence_calibration(conn, lookback=260):
             "driftEffectiveBreadth": round(rr_eff_breadth_drift, 3) if isinstance(rr_eff_breadth_drift, (int, float)) else None,
             "recentSymbolDiversityRatio": round(rr_div, 3) if isinstance(rr_div, (int, float)) else None,
             "recentBucketCoverageImbalance": round(rr_imb, 3) if isinstance(rr_imb, (int, float)) else None,
+            "severeBreadthDrift": bool(severe_breadth_drift),
+            "floor": runtime_regime_floor,
         }
 
     # Composite SQLite quality gate: combine strict horizon follow-through with
@@ -7411,6 +7443,8 @@ def main():
     state["universeSoftBudgetUtilization"] = runtime_tuning.get("softBudgetUtilization", UNIVERSE_SOFT_BUDGET_UTILIZATION)
     state["universeMinAttemptsPerBucket"] = int(clamp(runtime_tuning.get("minAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
     state["universeBucketMaxShare"] = float(clamp(runtime_tuning.get("recommendedBucketMaxShare", UNIVERSE_BUCKET_MAX_SHARE_NORMAL), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
+    state["universeRecentTimeoutRate"] = float(clamp(runtime_tuning.get("timeoutRate", 0.0), 0.0, 1.0))
+    state["universeRuntimeSampleRuns"] = int(runtime_tuning.get("sampleRuns", 0) or 0)
 
     rec_batch = runtime_tuning.get("recommendedBatchSize")
     if isinstance(rec_batch, (int, float)):

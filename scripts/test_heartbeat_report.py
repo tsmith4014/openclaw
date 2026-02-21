@@ -349,6 +349,8 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         meta = cal.get("runtimeRegimeDriftMeta", {})
         self.assertLess(meta.get("driftAttemptedCoverage", 0.0), -0.06)
         self.assertLess(meta.get("driftEffectiveBreadth", 0.0), -0.05)
+        self.assertTrue(meta.get("severeBreadthDrift"))
+        self.assertEqual(meta.get("floor"), 0.8)
 
 
 class RotatingBatchTests(unittest.TestCase):
@@ -628,6 +630,19 @@ class RotatingBatchTests(unittest.TestCase):
         }
         b = hr.build_rotating_batch(state)
         self.assertEqual(len(b), 5)
+
+    def test_runtime_timeout_rate_preemptively_trims_batch_before_streaks(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 10,
+            "universeTimeoutStreak": 0,
+            "universeBudgetPressure": 0,
+            "universeRecentTimeoutRate": 0.24,
+            "universeRuntimeSampleRuns": 24,
+            "universeBucketCursor": 0,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 8)
 
     def test_stressed_pre_cap_limits_total_batch_to_reduce_timeout_risk(self):
         state = {
