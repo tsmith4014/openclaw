@@ -278,6 +278,20 @@ class HeartbeatCalibrationTests(unittest.TestCase):
         self.assertIsInstance(tuning, dict)
         self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), 0.80)
         self.assertGreater(tuning.get("recentMaxBucketShareAvg", 0.0), 0.70)
+        self.assertLess(tuning.get("recentEffectiveBreadth", 1.0), 0.75)
+
+    def test_derive_runtime_tuning_from_scan_strongly_damps_symbol_coverage_on_thin_attempted_rows(self):
+        scan = {
+            "batchSize": 12,
+            "attempted": 4,
+            "processed": 3,
+            "timedOut": False,
+            "budgetHit": False,
+            "bucketAttempts": {"SPX": 2, "NDX": 1, "R3K": 1},
+        }
+        tuning = hr._derive_runtime_tuning_from_scan(scan)
+        self.assertIsInstance(tuning, dict)
+        self.assertLess(tuning.get("recentSymbolCoverageRate", 1.0), 0.70)
 
     def test_load_calibration_runtime_regime_drift_uses_attempted_and_effective_breadth_drifts(self):
         conn = sqlite3.connect(":memory:")

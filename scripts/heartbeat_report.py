@@ -3215,7 +3215,13 @@ def _derive_runtime_tuning_from_scan(scan):
     # than missing values for older rows.
     recent_effective_breadth = None
     if isinstance(broad_cov, (int, float)) and isinstance(processed_ratio, (int, float)):
-        recent_effective_breadth = clamp(float(broad_cov) * float(processed_ratio), 0.0, 1.0)
+        recent_effective_breadth = float(broad_cov) * float(processed_ratio)
+        # One-run breadth should be discounted when a single bucket dominates,
+        # otherwise legacy SQLite rows can overstate rotation quality.
+        if isinstance(bucket_share, (int, float)) and bucket_share > 0.52:
+            conc_scale = clamp((float(bucket_share) - 0.52) / 0.24, 0.0, 1.0)
+            recent_effective_breadth *= (1.0 - (0.22 * conc_scale))
+        recent_effective_breadth = clamp(recent_effective_breadth, 0.0, 1.0)
 
     symbol_diversity_proxy = None
     if isinstance(bucket_imbalance, (int, float)):
@@ -3233,6 +3239,11 @@ def _derive_runtime_tuning_from_scan(scan):
         symbol_coverage_proxy = float(broad_cov)
         if isinstance(attempted_ratio, (int, float)):
             symbol_coverage_proxy *= (0.70 + (0.30 * float(attempted_ratio)))
+            # Thin attempted coverage should be penalized more than linear scaling
+            # so sparse legacy snapshots do not look broader than they are.
+            if float(attempted_ratio) < 0.60:
+                thin_attempt_scale = clamp((float(attempted_ratio) - 0.25) / 0.35, 0.40, 1.0)
+                symbol_coverage_proxy *= thin_attempt_scale
         if isinstance(processed_ratio, (int, float)):
             symbol_coverage_proxy *= (0.74 + (0.26 * float(processed_ratio)))
         if isinstance(bucket_share, (int, float)) and bucket_share > 0.52:
