@@ -76,6 +76,9 @@ UNIVERSE_BATCH_MIN_STRESSED = 5
 UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_WARN = 0.16
 UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_HIGH = 0.22
 UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN = 12
+UNIVERSE_PREEMPTIVE_ATTEMPTED_RATIO_WARN = 0.68
+UNIVERSE_PREEMPTIVE_PROCESSED_RATIO_WARN = 0.64
+UNIVERSE_PREEMPTIVE_COVERAGE_DRIFT_WARN = -0.08
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL = 2
@@ -1149,15 +1152,38 @@ def build_rotating_batch(state):
     # accumulate so rotating coverage stays broad without hard timeouts.
     runtime_timeout_rate = state.get("universeRecentTimeoutRate")
     runtime_sample_runs = int(state.get("universeRuntimeSampleRuns", 0) or 0)
+    runtime_recent_attempted_ratio = state.get("universeRecentAttemptedCoverageRatio")
+    runtime_recent_processed_ratio = state.get("universeRecentProcessedRatio")
+    runtime_attempted_trend = state.get("universeAttemptedCoverageTrend")
+    runtime_processed_trend = state.get("universeProcessedRatioTrend")
     if (
         isinstance(runtime_timeout_rate, (int, float))
         and runtime_sample_runs >= UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN
-        and timeout_streak == 0
+        and timeout_streak <= 1
     ):
         timeout_rate = float(runtime_timeout_rate)
         if timeout_rate >= UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_HIGH:
             target_batch = int(clamp(target_batch - 2, min_batch, batch_ceiling))
         elif timeout_rate >= UNIVERSE_PREEMPTIVE_TIMEOUT_RATE_WARN:
+            target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
+
+    # Preemptive coverage-stress trim: reduce batch slightly when SQLite runtime
+    # history shows attempted/processed coverage drifting down before hard timeout
+    # streaks appear. This keeps broader rotation reliable under changing latency.
+    if runtime_sample_runs >= UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN and timeout_streak <= 1:
+        attempted_warn = (
+            isinstance(runtime_recent_attempted_ratio, (int, float))
+            and float(runtime_recent_attempted_ratio) < UNIVERSE_PREEMPTIVE_ATTEMPTED_RATIO_WARN
+        )
+        processed_warn = (
+            isinstance(runtime_recent_processed_ratio, (int, float))
+            and float(runtime_recent_processed_ratio) < UNIVERSE_PREEMPTIVE_PROCESSED_RATIO_WARN
+        )
+        drift_warn = (
+            (isinstance(runtime_attempted_trend, (int, float)) and float(runtime_attempted_trend) <= UNIVERSE_PREEMPTIVE_COVERAGE_DRIFT_WARN)
+            or (isinstance(runtime_processed_trend, (int, float)) and float(runtime_processed_trend) <= UNIVERSE_PREEMPTIVE_COVERAGE_DRIFT_WARN)
+        )
+        if drift_warn and (attempted_warn or processed_warn):
             target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
@@ -3526,6 +3552,42 @@ def load_confidence_calibration(conn, lookback=260):
             "floor": runtime_regime_floor,
         }
 
+    # Runtime coverage-gap guard from recent SQLite tuning rows.
+    # If attempted/processed coverage is slipping while the broad-coverage proxy
+    # still reads high, taper confidence-fit influence to avoid over-trusting
+    # thin rotation quality in fast regime changes.
+    runtime_coverage_gap_guard_factor = 1.0
+    runtime_coverage_gap_guard_meta = {"status": "n/a"}
+    if isinstance(recent_runtime_meta, dict) and recent_runtime_meta.get("status") == "ok":
+        rr_cov_gap = recent_runtime_meta.get("coverageGap")
+        rr_recent_attempted = recent_runtime_meta.get("recentSliceAttemptedCoverage")
+        rr_recent_processed = recent_runtime_meta.get("recentSliceProcessedRatio")
+        rr_attempted_drift = recent_runtime_meta.get("driftAttemptedCoverage")
+        rr_processed_drift = recent_runtime_meta.get("driftProcessedRatio")
+
+        pressure = 0.0
+        if isinstance(rr_cov_gap, (int, float)) and float(rr_cov_gap) > 0.12:
+            pressure += clamp((float(rr_cov_gap) - 0.12) / 0.14, 0.0, 1.0) * 0.45
+        if isinstance(rr_recent_attempted, (int, float)) and float(rr_recent_attempted) < 0.70:
+            pressure += clamp((0.70 - float(rr_recent_attempted)) / 0.22, 0.0, 1.0) * 0.28
+        if isinstance(rr_recent_processed, (int, float)) and float(rr_recent_processed) < 0.66:
+            pressure += clamp((0.66 - float(rr_recent_processed)) / 0.20, 0.0, 1.0) * 0.17
+        if isinstance(rr_attempted_drift, (int, float)) and float(rr_attempted_drift) <= -0.07:
+            pressure += clamp((abs(float(rr_attempted_drift)) - 0.07) / 0.14, 0.0, 1.0) * 0.08
+        if isinstance(rr_processed_drift, (int, float)) and float(rr_processed_drift) <= -0.07:
+            pressure += clamp((abs(float(rr_processed_drift)) - 0.07) / 0.14, 0.0, 1.0) * 0.08
+
+        runtime_coverage_gap_guard_factor = clamp(1.0 - pressure, 0.82, 1.0)
+        runtime_coverage_gap_guard_meta = {
+            "status": "ok",
+            "pressure": round(pressure, 3),
+            "coverageGap": round(rr_cov_gap, 3) if isinstance(rr_cov_gap, (int, float)) else None,
+            "recentSliceAttemptedCoverage": round(rr_recent_attempted, 3) if isinstance(rr_recent_attempted, (int, float)) else None,
+            "recentSliceProcessedRatio": round(rr_recent_processed, 3) if isinstance(rr_recent_processed, (int, float)) else None,
+            "driftAttemptedCoverage": round(rr_attempted_drift, 3) if isinstance(rr_attempted_drift, (int, float)) else None,
+            "driftProcessedRatio": round(rr_processed_drift, 3) if isinstance(rr_processed_drift, (int, float)) else None,
+        }
+
     # Composite SQLite quality gate: combine strict horizon follow-through with
     # runtime rotation quality so confidence fit stays conservative during
     # low-quality + weak-coverage regimes.
@@ -3773,6 +3835,14 @@ def load_confidence_calibration(conn, lookback=260):
             1.0,
         )
 
+        # Runtime coverage-gap guard: reduce fit influence when attempted/processed
+        # coverage quality drops while broad-coverage proxy remains elevated.
+        recent_strict_factor = clamp(
+            recent_strict_factor * clamp(float(runtime_coverage_gap_guard_factor), 0.82, 1.0),
+            STRICT_RECENT_BLEND_MIN_FACTOR,
+            1.0,
+        )
+
         # Composite strict+runtime quality gate from SQLite history.
         recent_strict_factor = clamp(
             recent_strict_factor * clamp(float(recent_quality_composite_factor), 0.58, 1.0),
@@ -3842,6 +3912,8 @@ def load_confidence_calibration(conn, lookback=260):
         cal["recentRuntimeTuningMeta"] = recent_runtime_meta
         cal["runtimeRegimeDriftFactor"] = round(runtime_regime_drift_factor, 3)
         cal["runtimeRegimeDriftMeta"] = runtime_regime_drift_meta
+        cal["runtimeCoverageGapGuardFactor"] = round(runtime_coverage_gap_guard_factor, 3)
+        cal["runtimeCoverageGapGuardMeta"] = runtime_coverage_gap_guard_meta
         cal["recentQualityCompositeFactor"] = round(recent_quality_composite_factor, 3)
         cal["recentQualityCompositeMeta"] = recent_quality_composite_meta
         cal["strictRecentOutcomeDriftFactor"] = round(strict_recent_drift_factor, 3)
@@ -7444,6 +7516,10 @@ def main():
     state["universeMinAttemptsPerBucket"] = int(clamp(runtime_tuning.get("minAttemptsPerBucket", UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED), UNIVERSE_TARGET_MIN_ATTEMPTS_STRESSED, UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL))
     state["universeBucketMaxShare"] = float(clamp(runtime_tuning.get("recommendedBucketMaxShare", UNIVERSE_BUCKET_MAX_SHARE_NORMAL), 0.40, UNIVERSE_BUCKET_MAX_SHARE_STRESSED))
     state["universeRecentTimeoutRate"] = float(clamp(runtime_tuning.get("timeoutRate", 0.0), 0.0, 1.0))
+    state["universeRecentAttemptedCoverageRatio"] = runtime_tuning.get("recentAttemptedCoverageRatio")
+    state["universeRecentProcessedRatio"] = runtime_tuning.get("recentProcessedRatio")
+    state["universeAttemptedCoverageTrend"] = runtime_tuning.get("attemptedCoverageTrend")
+    state["universeProcessedRatioTrend"] = runtime_tuning.get("processedRatioTrend")
     state["universeRuntimeSampleRuns"] = int(runtime_tuning.get("sampleRuns", 0) or 0)
 
     rec_batch = runtime_tuning.get("recommendedBatchSize")
