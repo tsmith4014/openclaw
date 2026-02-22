@@ -218,6 +218,26 @@ Quick retrieval order:
 
 If options mode is `fallback-proxy`, explicitly say options-flow confidence is limited.
 
+## Upstream Maintenance (Critical)
+
+This workspace now includes upstream OpenClaw history plus local trading customizations.
+When asked to "sync upstream", do this exact flow:
+
+1. `git status` and commit/stash local work first.
+2. `git fetch upstream --prune && git fetch origin --prune`
+3. On current working branch, `git merge upstream/main`
+4. Resolve conflicts by preserving local trading behavior in:
+   - `scripts/heartbeat_report.py`
+   - `scripts/scorecard_weekly.py`
+   - `scripts/phase25_universe_quality.py`
+   - `AGENTS.md`, `HEARTBEAT.md`, `FIN_MONITOR_PLAN.md`
+5. Run validation before finishing:
+   - `python3 -m py_compile scripts/heartbeat_report.py scripts/scorecard_weekly.py scripts/phase25_universe_quality.py`
+   - `python3 scripts/test_heartbeat_report.py`
+6. Commit with a clear message including both upstream sync + local conflict decisions.
+
+Never silently drop local risk controls, heartbeat logic, or security hardening during conflict resolution.
+
 ## Make It Yours
 
 This is a starting point. Add your own conventions, style, and rules as you figure out what works.
