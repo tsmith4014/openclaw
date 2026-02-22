@@ -30,7 +30,24 @@ If current time is outside these windows, do not run a full market pass; return 
 2) Volume anomaly vs rolling baseline
 3) Volatility regime shift (VIX + realized vol proxy)
 4) Correlation break (SLV vs SPY/QQQ/DXY proxies)
-5) Unusual options activity for SLV (volume/OI anomalies, notable call/put skew)
+5) Unusual options activity for SLV (volume/OI anomalies, notable call/put skew) — only trigger-grade when optionsState=ON_FREE
+
+## Free options data policy (v1)
+- `optionsState` must be emitted every run: OFF / DEGRADED / ON_FREE
+- `optionsFreeScore` (0-100) should summarize current free-chain usability
+- Multi-source free options stack (SLV):
+  1. CBOE delayed options endpoint (primary)
+  2. Nasdaq option-chain endpoint (secondary)
+  3. Yahoo options chain + cache (tertiary)
+- Report derived options features when available:
+  - put/call volume ratio
+  - OI skew
+  - near-ATM IV term slope (front vs next expiry)
+  - deltas vs prior snapshot (vol/OI/skew)
+- If state is OFF/DEGRADED, keep options as context/confidence modifier (not primary trigger driver)
+- Endpoint hygiene:
+  - Pace requests, retry with backoff on 429/5xx, and prefer cached Yahoo chain snapshots before new fetches
+  - Prioritize reliability over speed; slower heartbeat runtime is acceptable
 
 ## Alert policy
 - Post every trigger to Slack (for calibration phase).
@@ -43,6 +60,7 @@ If current time is outside these windows, do not run a full market pass; return 
 - Traffic light: Bull / Neutral / Bear
 - Confidence: 0-100
 - Top 3 drivers
+- Options status line: `Options: <OFF|DEGRADED|ON_FREE> (mode=<...>, score=<0-100>)`
 - Expanded detail only on trigger events and at 15:45 EOD pass
 
 ## Token discipline

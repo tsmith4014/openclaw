@@ -207,6 +207,17 @@ Think of it like a human reviewing their journal and updating their mental model
 
 The goal: Be helpful without being annoying. Check in a few times a day, do useful background work, but respect quiet time.
 
+## Market Heartbeat Access (Critical)
+
+When Chad asks market/heartbeat questions (especially SLV options flow, fib levels, trigger state), do **not** answer from memory alone.
+
+Quick retrieval order:
+1. Read `data/latest_heartbeat.json` if present.
+2. If missing/stale, query `data/market_heartbeat.sqlite` (`heartbeat_runs` latest row).
+3. If needed, run `python3 scripts/latest_heartbeat_context.py` to produce concise context.
+
+If options mode is `fallback-proxy`, explicitly say options-flow confidence is limited.
+
 ## Make It Yours
 
 This is a starting point. Add your own conventions, style, and rules as you figure out what works.

@@ -14,35 +14,37 @@ def main():
     args = ap.parse_args()
 
     conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    cur.execute(
-        """
-        SELECT ts_utc
-        FROM heartbeat_runs
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (args.runs,),
-    )
-    run_rows = cur.fetchall()
-    run_ts = [r[0] for r in run_rows]
-    if not run_ts:
-        print(json.dumps({"status": "no-runs"}, indent=2))
-        return
+        cur.execute(
+            """
+            SELECT ts_utc
+            FROM heartbeat_runs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (args.runs,),
+        )
+        run_rows = cur.fetchall()
+        run_ts = [r[0] for r in run_rows]
+        if not run_ts:
+            print(json.dumps({"status": "no-runs"}, indent=2))
+            return
 
-    ph = ",".join("?" for _ in run_ts)
-    cur.execute(
-        f"""
-        SELECT run_ts_utc, ticker, r1, score, bucket
-        FROM universe_signals
-        WHERE run_ts_utc IN ({ph})
-          AND bucket LIKE 'sample:%'
-        """,
-        run_ts,
-    )
-    obs = cur.fetchall()
-    conn.close()
+        ph = ",".join("?" for _ in run_ts)
+        cur.execute(
+            f"""
+            SELECT run_ts_utc, ticker, r1, score, bucket
+            FROM universe_signals
+            WHERE run_ts_utc IN ({ph})
+              AND bucket LIKE 'sample:%'
+            """,
+            run_ts,
+        )
+        obs = cur.fetchall()
+    finally:
+        conn.close()
 
     by_ticker = defaultdict(list)
     for run_ts_utc, ticker, r1, score, bucket in obs:

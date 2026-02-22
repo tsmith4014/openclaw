@@ -2,7 +2,12 @@
 /data/*.sqlite
 /data/*.sqlite-shm
 /data/*.sqlite-wal
+/data/latest_heartbeat.json
+/data/latest_heartbeat_context.json
+/data/market_qna_context.json
+/data/alert_outcome_log.csv
 /memory/heartbeat-state.json
+/scripts/__pycache__/
 
 # Backup artifacts
 /tmp-backups/

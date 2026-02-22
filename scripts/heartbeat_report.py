@@ -43,7 +43,10 @@ FIB = {
 ALERT_CAP_PER_DAY = 6
 STATE_PATH = "memory/heartbeat-state.json"
 DB_PATH = "data/market_heartbeat.sqlite"
-BACKUP_DB_PATH = "/Users/chadthompsonsmith/OneDrive/OpenClawBackup/market_heartbeat.sqlite"
+_DEFAULT_BACKUP_DB_PATH = os.path.join(os.path.expanduser("~"), "OneDrive", "OpenClawBackup", "market_heartbeat.sqlite")
+BACKUP_DB_PATH = str(os.getenv("HB_DB_BACKUP_PATH", _DEFAULT_BACKUP_DB_PATH) or "").strip()
+if BACKUP_DB_PATH.lower() in {"off", "none", "false"}:
+    BACKUP_DB_PATH = ""
 LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
 ALERT_OUTCOME_LOG_PATH = "data/alert_outcome_log.csv"
 
@@ -574,6 +577,8 @@ def store_run(out):
 
 
 def backup_db():
+    if not BACKUP_DB_PATH:
+        return True
     try:
         os.makedirs(os.path.dirname(BACKUP_DB_PATH), exist_ok=True)
         if os.path.exists(DB_PATH):

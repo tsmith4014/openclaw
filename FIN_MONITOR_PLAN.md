@@ -10,7 +10,32 @@ Stand up a conservative, low-noise heartbeat-driven market monitor with Slack al
   2) Volume anomaly
   3) Volatility regime shift
   4) Correlation break
-  5) Unusual options activity (SLV)
+  5) Unusual options activity (SLV, state-gated)
+
+## Free Options Data (v1 implementation)
+- Source stack (free, fallback order):
+  1) CBOE delayed options endpoint
+  2) Nasdaq option chain endpoint
+  3) Yahoo options chain snapshots (best-effort), multi-expiry aggregation + cache
+- Runtime state machine:
+  - `OFF`: no chain data
+  - `DEGRADED`: partial/stale/low-completeness chain
+  - `ON_FREE`: chain present with minimum completeness/liquidity thresholds
+- New outputs:
+  - `optionsState`
+  - `optionsFreeScore` (0-100 quality/readiness score)
+  - `optionsSummary` derived features (put/call vol ratio, OI skew, near-ATM IV term slope, OI/volume deltas vs prior snapshot)
+- Trigger policy:
+  - Options triggers contribute to alert logic only in `ON_FREE`
+  - In `OFF`/`DEGRADED`, options acts as confidence modifier and context only
+- Persistence:
+  - Save every successful chain snapshot to `options_flow_runs`
+  - Use snapshot deltas to improve signal quality over time
+- Endpoint protection:
+  - Global HTTP pacing between outbound calls (favor reliability over speed)
+  - Exponential backoff + retry on 429/5xx responses
+  - Yahoo options cache-first behavior (fresh TTL + stale fallback window) to avoid lockouts
+  - Reduced per-run Yahoo expiry fan-out to lower call volume
 - Delivery: Slack thread/channel with daily cap 6 (unless CRITICAL)
 
 ## Execution Phases
