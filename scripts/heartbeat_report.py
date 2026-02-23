@@ -5,6 +5,7 @@ import json
 import math
 import re
 import os
+import sys
 import statistics
 import sqlite3
 import shutil
@@ -49,7 +50,32 @@ BACKUP_DB_PATH = str(os.getenv("HB_DB_BACKUP_PATH", _DEFAULT_BACKUP_DB_PATH) or 
 if BACKUP_DB_PATH.lower() in {"off", "none", "false"}:
     BACKUP_DB_PATH = ""
 LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
+LATEST_ERROR_PATH = "data/latest_heartbeat_error.json"
 ALERT_OUTCOME_LOG_PATH = "data/alert_outcome_log.csv"
+
+
+def _env_flag(name, default=False):
+    raw = os.getenv(name)
+    if raw is None:
+        return bool(default)
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _err_text(exc):
+    return f"{type(exc).__name__}: {exc}"
+
+
+# Strict data mode is fail-fast by default: no fake confidence from degraded feeds.
+STRICT_DATA_MODE = _env_flag("HB_STRICT_DATA_MODE", True)
+STRICT_FAIL_EXIT_CODE = int(os.getenv("HB_STRICT_FAIL_EXIT_CODE", "2"))
+STRICT_REQUIRE_OPTIONS_ON_FREE = _env_flag("HB_STRICT_REQUIRE_OPTIONS_ON_FREE", True)
+STRICT_REQUIRE_NO_DATA_ERRORS = _env_flag("HB_STRICT_REQUIRE_NO_DATA_ERRORS", True)
+STRICT_REQUIRED_HIST_BARS = max(20, int(os.getenv("HB_STRICT_REQUIRED_HIST_BARS", "80")))
+STRICT_REQUIRED_SYMBOLS = tuple(
+    s.strip().upper()
+    for s in (os.getenv("HB_STRICT_REQUIRED_SYMBOLS", "SLV,SPY,QQQ,UUP,TLT") or "").split(",")
+    if s.strip()
+)
 
 # Human-execution-only risk policy (research + paper-trade mode).
 EXECUTION_MODE = "research_assist_human_execution"
@@ -657,14 +683,14 @@ def store_run(out):
 
 def backup_db():
     if not BACKUP_DB_PATH:
-        return True
+        return True, None
     try:
         os.makedirs(os.path.dirname(BACKUP_DB_PATH), exist_ok=True)
         if os.path.exists(DB_PATH):
             shutil.copy2(DB_PATH, BACKUP_DB_PATH)
-        return True
-    except Exception:
-        return False
+        return True, None
+    except Exception as e:
+        return False, _err_text(e)
 
 
 def write_latest_snapshot(out):
@@ -672,9 +698,50 @@ def write_latest_snapshot(out):
         os.makedirs(os.path.dirname(LATEST_SNAPSHOT_PATH), exist_ok=True)
         with open(LATEST_SNAPSHOT_PATH, "w", encoding="utf-8") as f:
             json.dump(out, f)
-        return True
-    except Exception:
-        return False
+        return True, None
+    except Exception as e:
+        return False, _err_text(e)
+
+
+def write_latest_error_snapshot(payload):
+    try:
+        os.makedirs(os.path.dirname(LATEST_ERROR_PATH), exist_ok=True)
+        with open(LATEST_ERROR_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        return True, None
+    except Exception as e:
+        return False, _err_text(e)
+
+
+def strict_data_issues(*, quotes, hist, data_errors, options_state, options_mode, options_summary):
+    issues = []
+
+    for symbol in STRICT_REQUIRED_SYMBOLS:
+        q = quotes.get(symbol)
+        if not isinstance(q, dict) or not isinstance(q.get("close"), (int, float)):
+            issues.append(f"MISSING_QUOTE:{symbol}")
+        bars = len(hist.get(symbol, []) or [])
+        if bars < STRICT_REQUIRED_HIST_BARS:
+            issues.append(f"HISTORY_TOO_SHORT:{symbol}:{bars}<{STRICT_REQUIRED_HIST_BARS}")
+
+    if STRICT_REQUIRE_NO_DATA_ERRORS and data_errors:
+        for err in data_errors:
+            issues.append(f"DATA_ERROR:{err}")
+
+    if STRICT_REQUIRE_OPTIONS_ON_FREE:
+        if options_state != "ON_FREE":
+            issues.append(f"OPTIONS_STATE_NOT_ON_FREE:{options_state}")
+        if options_mode == "fallback-proxy":
+            issues.append("OPTIONS_SOURCE_FALLBACK_PROXY")
+        if not isinstance(options_summary, dict):
+            issues.append("OPTIONS_SUMMARY_MISSING")
+        else:
+            if not isinstance(options_summary.get("totalVol"), (int, float)):
+                issues.append("OPTIONS_TOTAL_VOL_MISSING")
+            if not isinstance(options_summary.get("putCallVol"), (int, float)):
+                issues.append("OPTIONS_PUTCALL_VOL_MISSING")
+
+    return issues
 
 
 def infer_trigger_family(triggers):
@@ -7644,17 +7711,20 @@ def main():
     quotes = {}
     hist = {}
     data_errors = []
+    data_error_details = []
     for k, v in SYMS.items():
         try:
             quotes[k] = parse_quote(v)
-        except Exception:
+        except Exception as e:
             quotes[k] = None
             data_errors.append(f"quote:{k}")
+            data_error_details.append({"source": "quote", "symbol": k, "error": _err_text(e)})
         try:
             hist[k] = parse_daily(v)
-        except Exception:
+        except Exception as e:
             hist[k] = []
             data_errors.append(f"daily:{k}")
+            data_error_details.append({"source": "daily", "symbol": k, "error": _err_text(e)})
 
     slv = quotes.get("SLV")
     triggers = []
@@ -7818,7 +7888,9 @@ def main():
         if recent:
             avg5 = statistics.fmean(recent)
             if avg5 and (slv["volume"] / avg5) >= 2.2:
-                triggers.append("SLV unusual options ACTIVITY PROXY: outsized underlying volume shock")
+                drivers.append(
+                    "Options proxy signal observed (underlying volume shock), but proxy triggers are disabled."
+                )
 
     if options_summary is None:
         options_summary = {
@@ -7829,6 +7901,41 @@ def main():
             "note": "No live options chain available on this run",
             "deltaVsPrev": {"prevTs": prev_opt.get("ts") if prev_opt else None},
         }
+
+    strict_issues = strict_data_issues(
+        quotes=quotes,
+        hist=hist,
+        data_errors=data_errors,
+        options_state=options_state,
+        options_mode=options_mode,
+        options_summary=options_summary,
+    )
+    if STRICT_DATA_MODE and strict_issues:
+        fail_payload = {
+            "status": "error",
+            "kind": "strict-data-gate",
+            "asOf": datetime.now(timezone.utc).isoformat(),
+            "executionMode": EXECUTION_MODE,
+            "strictDataMode": True,
+            "issues": strict_issues,
+            "dataQuality": {"errors": data_errors, "errorCount": len(data_errors), "details": data_error_details},
+            "optionsState": options_state,
+            "optionsMode": options_mode,
+            "optionsSummary": options_summary,
+            "requiredSymbols": STRICT_REQUIRED_SYMBOLS,
+            "requiredHistoryBars": STRICT_REQUIRED_HIST_BARS,
+            "notes": [
+                "Fail-fast strict data mode blocked this run.",
+                "Set HB_STRICT_DATA_MODE=0 only if you intentionally want degraded proxy behavior.",
+            ],
+        }
+        error_written, error_write_err = write_latest_error_snapshot(fail_payload)
+        if not error_written:
+            fail_payload.setdefault("notes", []).append(
+                f"Latest strict error snapshot write warning: {error_write_err or 'unknown error'}"
+            )
+        print(json.dumps(fail_payload))
+        sys.exit(STRICT_FAIL_EXIT_CODE)
 
     paid_data_gaps = []
     raw_conf = 50 + min(30, len(triggers) * 7)
@@ -7853,8 +7960,8 @@ def main():
         runtime_tuning = load_universe_runtime_tuning(conn)
         conn.close()
         raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal, cal_rows)
-    except Exception:
-        pass
+    except Exception as e:
+        cal_meta = {"status": "error", "error": _err_text(e)}
 
     state = load_state()
     state.setdefault("universeBucketFailStreak", universe_bucket_defaults(0))
@@ -7952,6 +8059,11 @@ def main():
     save_state(state)
 
     options_status_line = f"Options: {options_state} (mode={options_mode}, score={options_free_score})"
+    data_mode_line = (
+        "Strict mode: ON (fail-fast; no degraded/fallback options data accepted)."
+        if STRICT_DATA_MODE
+        else "Strict mode: OFF (degraded/fallback proxy paths allowed)."
+    )
     options_source_health = load_options_source_health(lookback_runs=36)
 
     out = {
@@ -7959,6 +8071,7 @@ def main():
         "eventId": event_id,
         "executionMode": EXECUTION_MODE,
         "humanExecutionOnly": True,
+        "strictDataMode": STRICT_DATA_MODE,
         "trafficLight": light,
         "confidence": conf,
         "topDrivers": top[:3],
@@ -7989,7 +8102,7 @@ def main():
         "universeScan": universe_scan_meta,
         "universeRuntimeTuning": runtime_tuning,
         "marketProfileSPY": mp,
-        "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
+        "dataQuality": {"errors": data_errors, "errorCount": len(data_errors), "details": data_error_details},
         "riskGuardrails": risk_guardrails,
         "dbPath": DB_PATH,
         "dbBackupPath": BACKUP_DB_PATH,
@@ -7999,7 +8112,7 @@ def main():
         "confidenceCalibration": cal_meta,
         "notes": [
             options_status_line,
-            "Lean mode data source: Stooq (free) + Yahoo options best-effort (OFF/DEGRADED/ON_FREE state machine).", 
+            data_mode_line,
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }
@@ -8017,13 +8130,25 @@ def main():
             out.setdefault("notes", []).append("Signal event log warning: signal_events/trade_outcomes write failed")
         if not append_alert_outcome_stub(out):
             out.setdefault("notes", []).append("Alert outcome log warning: data/alert_outcome_log.csv append failed")
-        if not backup_db():
-            out.setdefault("notes", []).append("DB backup warning: configured mirror copy failed")
+        backup_ok, backup_err = backup_db()
+        if not backup_ok:
+            out.setdefault("notes", []).append(
+                f"DB backup warning: configured mirror copy failed ({backup_err or 'unknown error'})"
+            )
     except Exception as e:
         out.setdefault("notes", []).append(f"DB write warning: {e}")
 
-    if not write_latest_snapshot(out):
-        out.setdefault("notes", []).append("Latest snapshot write warning: data/latest_heartbeat.json")
+    snapshot_ok, snapshot_err = write_latest_snapshot(out)
+    if not snapshot_ok:
+        out.setdefault("notes", []).append(
+            f"Latest snapshot write warning: data/latest_heartbeat.json ({snapshot_err or 'unknown error'})"
+        )
+    else:
+        try:
+            if os.path.exists(LATEST_ERROR_PATH):
+                os.remove(LATEST_ERROR_PATH)
+        except Exception as e:
+            out.setdefault("notes", []).append(f"Latest error snapshot cleanup warning: {_err_text(e)}")
 
     print(json.dumps(out))
 

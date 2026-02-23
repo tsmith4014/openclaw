@@ -3,8 +3,13 @@
 /data/*.sqlite-shm
 /data/*.sqlite-wal
 /data/latest_heartbeat.json
+/data/latest_heartbeat_error.json
 /data/latest_heartbeat_context.json
 /data/market_qna_context.json
+/data/latest_labeling_run.json
+/data/labeling_latest.json
+/data/scorecard_weekly.json
+/data/walkforward_latest.json
 /data/alert_outcome_log.csv
 /memory/heartbeat-state.json
 /scripts/__pycache__/

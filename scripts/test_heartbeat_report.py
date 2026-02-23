@@ -6242,6 +6242,36 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("idx_signal_events_ts", index_names)
         self.assertIn("idx_trade_outcomes_ts", index_names)
 
+    def test_write_latest_snapshot_returns_error_details_when_path_is_invalid(self):
+        old_snapshot_path = hr.LATEST_SNAPSHOT_PATH
+        blocker = os.path.join(self._tmp.name, "snapshot-blocker")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("blocker")
+        hr.LATEST_SNAPSHOT_PATH = os.path.join(blocker, "latest_heartbeat.json")
+        try:
+            ok, err = hr.write_latest_snapshot({"ok": True})
+        finally:
+            hr.LATEST_SNAPSHOT_PATH = old_snapshot_path
+        self.assertFalse(ok)
+        self.assertIsInstance(err, str)
+        self.assertTrue(err)
+
+    def test_backup_db_returns_error_details_when_backup_path_is_invalid(self):
+        old_backup_path = hr.BACKUP_DB_PATH
+        blocker = os.path.join(self._tmp.name, "backup-blocker")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("blocker")
+        hr.BACKUP_DB_PATH = os.path.join(blocker, "market_heartbeat.sqlite")
+        with open(hr.DB_PATH, "w", encoding="utf-8") as f:
+            f.write("db")
+        try:
+            ok, err = hr.backup_db()
+        finally:
+            hr.BACKUP_DB_PATH = old_backup_path
+        self.assertFalse(ok)
+        self.assertIsInstance(err, str)
+        self.assertTrue(err)
+
     def test_build_risk_guardrails_returns_no_trade_on_low_confidence(self):
         rg = hr.build_risk_guardrails(
             should_alert=True,
@@ -6316,6 +6346,46 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("OPTIONS_FLOW_DEGRADED", degraded_codes)
         self.assertIn("DATA_QUALITY_WARN", degraded_codes)
         self.assertEqual(hr.infer_signal_bucket("DEGRADED", degraded_codes), "price_volume_only")
+
+    def test_strict_data_issues_flags_missing_quote_history_and_options(self):
+        old_symbols = hr.STRICT_REQUIRED_SYMBOLS
+        try:
+            hr.STRICT_REQUIRED_SYMBOLS = ("SLV", "SPY")
+            issues = hr.strict_data_issues(
+                quotes={"SLV": {"close": 75.0}},
+                hist={"SLV": [{"date": "2026-02-20", "close": 75.0}] * 10},
+                data_errors=["quote:SPY"],
+                options_state="DEGRADED",
+                options_mode="fallback-proxy",
+                options_summary={"source": "fallback-proxy"},
+            )
+        finally:
+            hr.STRICT_REQUIRED_SYMBOLS = old_symbols
+
+        self.assertTrue(any("MISSING_QUOTE:SPY" in i for i in issues))
+        self.assertTrue(any(i.startswith("HISTORY_TOO_SHORT:SLV") for i in issues))
+        self.assertTrue(any(i.startswith("DATA_ERROR:quote:SPY") for i in issues))
+        self.assertIn("OPTIONS_STATE_NOT_ON_FREE:DEGRADED", issues)
+        self.assertIn("OPTIONS_SOURCE_FALLBACK_PROXY", issues)
+
+    def test_strict_data_issues_is_empty_for_healthy_live_data(self):
+        old_symbols = hr.STRICT_REQUIRED_SYMBOLS
+        old_required_bars = hr.STRICT_REQUIRED_HIST_BARS
+        try:
+            hr.STRICT_REQUIRED_SYMBOLS = ("SLV",)
+            hr.STRICT_REQUIRED_HIST_BARS = 3
+            issues = hr.strict_data_issues(
+                quotes={"SLV": {"close": 75.0}},
+                hist={"SLV": [{"date": "2026-02-19", "close": 74.9}, {"date": "2026-02-20", "close": 75.1}, {"date": "2026-02-21", "close": 75.0}]},
+                data_errors=[],
+                options_state="ON_FREE",
+                options_mode="cboe-delayed",
+                options_summary={"totalVol": 123456, "putCallVol": 0.91},
+            )
+        finally:
+            hr.STRICT_REQUIRED_SYMBOLS = old_symbols
+            hr.STRICT_REQUIRED_HIST_BARS = old_required_bars
+        self.assertEqual(issues, [])
 
 
 if __name__ == "__main__":
