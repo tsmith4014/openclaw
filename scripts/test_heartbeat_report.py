@@ -3646,6 +3646,23 @@ class RuntimeTuningTests(unittest.TestCase):
         self.assertGreaterEqual(counts["NDX"], 2)
         self.assertGreaterEqual(counts["R3K"], 2)
 
+    def test_preemptive_batch_trim_on_concentration_warning_without_timeout_streak(self):
+        state = {
+            "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
+            "universeBatchSize": 12,
+            "universeBucketCursor": 0,
+            "universeTimeoutStreak": 0,
+            "universeBudgetPressure": 0,
+            "universeRuntimeSampleRuns": 18,
+            "universeRecentTimeoutRate": 0.08,
+            "universeRecentAttemptedCoverageRatio": 0.64,
+            "universeRecentProcessedRatio": 0.61,
+            "universeRecentMaxBucketShareAvg": 0.58,
+            "universeRecentSymbolDiversityRatio": 0.71,
+        }
+        b = hr.build_rotating_batch(state)
+        self.assertEqual(len(b), 11)
+
     def test_heavy_stress_share_cap_limits_bucket_dominance(self):
         state = {
             "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
@@ -6103,6 +6120,33 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertLess(factor, 0.86)
         self.assertEqual(meta.get("status"), "ok")
         self.assertGreater(meta.get("recentSliceMaxBucketShare", 0.0), 0.55)
+
+    def test_recent_runtime_tuning_quality_factor_exposes_concentration_pressure_meta(self):
+        rows = []
+        for _ in range(14):
+            rows.append({
+                "confidence": 64,
+                "trigger_count": 1,
+                "critical": 0,
+                "should_alert": 0,
+                "universeRuntimeTuning": {
+                    "expansionConfidence": 0.66,
+                    "recentTimeoutRate": 0.13,
+                    "broadCoverageRate": 0.70,
+                    "recentSymbolCoverageRate": 0.68,
+                    "recentSymbolDiversityRatio": 0.72,
+                    "recentSymbolConcentration": 0.22,
+                    "recentProcessedRatio": 0.67,
+                    "recentAttemptedCoverageRatio": 0.69,
+                    "recentBucketCoverageImbalance": 0.28,
+                    "recentMaxBucketShareAvg": 0.59,
+                },
+            })
+
+        factor, meta = hr.recent_runtime_tuning_quality_factor(rows)
+        self.assertLess(factor, 0.98)
+        self.assertTrue(meta.get("concentrationPressureActive"))
+        self.assertGreater(meta.get("concentrationPressure", 0.0), 0.0)
 
     def test_apply_calibration_surfaces_runtime_regime_drift_meta(self):
         cal = {

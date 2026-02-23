@@ -50,6 +50,16 @@ if BACKUP_DB_PATH.lower() in {"off", "none", "false"}:
 LATEST_SNAPSHOT_PATH = "data/latest_heartbeat.json"
 ALERT_OUTCOME_LOG_PATH = "data/alert_outcome_log.csv"
 
+# Human-execution-only risk policy (research + paper-trade mode).
+EXECUTION_MODE = "research_assist_human_execution"
+RISK_MAX_DAILY_LOSS_PCT = float(os.getenv("HB_RISK_MAX_DAILY_LOSS_PCT", "1.2"))
+RISK_MAX_CONCURRENT_ACTIONABLE = int(os.getenv("HB_RISK_MAX_CONCURRENT_ACTIONABLE", "4"))
+RISK_MAX_SYMBOL_ACTIONABLE = int(os.getenv("HB_RISK_MAX_SYMBOL_ACTIONABLE", "2"))
+RISK_LOOKBACK_HOURS = int(os.getenv("HB_RISK_LOOKBACK_HOURS", "24"))
+RISK_MIN_CONFIDENCE_ACTIONABLE = int(os.getenv("HB_RISK_MIN_CONFIDENCE_ACTIONABLE", "58"))
+RISK_MIN_TRIGGER_COUNT_ACTIONABLE = int(os.getenv("HB_RISK_MIN_TRIGGER_COUNT_ACTIONABLE", "2"))
+RISK_MAX_DATA_ERRORS_ACTIONABLE = int(os.getenv("HB_RISK_MAX_DATA_ERRORS_ACTIONABLE", "2"))
+
 # Endpoint pressure controls (favor reliability over speed)
 HTTP_MIN_INTERVAL_SEC = max(0.05, float(os.getenv("HB_HTTP_MIN_INTERVAL_SEC", "0.12")))
 YAHOO_MIN_INTERVAL_SEC = max(0.3, float(os.getenv("HB_YAHOO_MIN_INTERVAL_SEC", "1.2")))
@@ -82,6 +92,8 @@ UNIVERSE_PREEMPTIVE_TIMEOUT_SAMPLE_MIN = 12
 UNIVERSE_PREEMPTIVE_ATTEMPTED_RATIO_WARN = 0.68
 UNIVERSE_PREEMPTIVE_PROCESSED_RATIO_WARN = 0.64
 UNIVERSE_PREEMPTIVE_COVERAGE_DRIFT_WARN = -0.08
+UNIVERSE_PREEMPTIVE_BUCKET_SHARE_WARN = 0.55
+UNIVERSE_PREEMPTIVE_DIVERSITY_WARN = 0.74
 UNIVERSE_MIN_ATTEMPTS_PER_BUCKET = 1
 UNIVERSE_MAX_ATTEMPTS_PER_BUCKET = 6
 UNIVERSE_TARGET_MIN_ATTEMPTS_NORMAL = 2
@@ -645,6 +657,188 @@ def infer_playbook_action(triggers):
     return "no_trade"
 
 
+def infer_direction_bias(triggers):
+    trigger_text = " | ".join(triggers or []).lower()
+    if (
+        "below 50% fib" in trigger_text
+        or "below 61.8% fib" in trigger_text
+        or "put volume jump" in trigger_text
+        or "put/call vol skew" in trigger_text
+    ):
+        return "bearish"
+    if (
+        "above 23.6% fib resistance" in trigger_text
+        or "call volume jump" in trigger_text
+    ):
+        return "bullish"
+    return "neutral"
+
+
+def build_reason_codes(triggers, options_state, data_errors):
+    codes = []
+    for t in triggers or []:
+        tl = str(t).lower()
+        if "below 50% fib" in tl:
+            codes.append("FIB_BREAK_50_DOWN")
+        elif "below 61.8% fib" in tl:
+            codes.append("FIB_BREAK_618_DOWN")
+        elif "above 23.6% fib resistance" in tl:
+            codes.append("FIB_RECLAIM_236_UP")
+        elif "volume anomaly" in tl:
+            codes.append("VOLUME_ANOMALY")
+        elif "vol regime shift" in tl:
+            codes.append("VOL_REGIME_SHIFT")
+        elif "corr break" in tl:
+            codes.append("CORRELATION_BREAK")
+        elif "unusual options activity" in tl:
+            codes.append("OPTIONS_FLOW_ANOMALY")
+        else:
+            codes.append("OTHER_TRIGGER")
+
+    if options_state != "ON_FREE":
+        codes.append("OPTIONS_FLOW_DEGRADED")
+    if data_errors:
+        codes.append("DATA_QUALITY_WARN")
+
+    uniq = []
+    for code in codes:
+        if code not in uniq:
+            uniq.append(code)
+    return uniq
+
+
+def infer_signal_bucket(options_state, reason_codes):
+    has_options_signal = any(code.startswith("OPTIONS_") and code != "OPTIONS_FLOW_DEGRADED" for code in reason_codes or [])
+    if options_state == "ON_FREE" and has_options_signal:
+        return "options_enhanced"
+    return "price_volume_only"
+
+
+def derive_expected_horizon_sessions(trigger_family):
+    families = set((trigger_family or "none").split("+"))
+    if "volatility" in families or "volume" in families or "fib" in families:
+        return 1
+    if "options" in families or "correlation" in families:
+        return 3
+    return 2
+
+
+def derive_invalidation_level(triggers, slv_quote):
+    if not slv_quote:
+        return None
+    if any("below 61.8% fib" in t.lower() for t in (triggers or [])):
+        return {
+            "symbol": "SLV",
+            "rule": "close_above",
+            "price": round(float(FIB["slv_down_50"]), 2),
+            "note": "Bearish setup invalidates on reclaim above 50% fib",
+        }
+    if any("below 50% fib" in t.lower() for t in (triggers or [])):
+        return {
+            "symbol": "SLV",
+            "rule": "close_above",
+            "price": round(float(FIB["slv_down_50"]), 2),
+            "note": "Bearish setup invalidates on reclaim above 50% fib",
+        }
+    if any("above 23.6% fib resistance" in t.lower() for t in (triggers or [])):
+        return {
+            "symbol": "SLV",
+            "rule": "close_below",
+            "price": round(float(FIB["slv_up_236"]), 2),
+            "note": "Bullish reclaim invalidates on loss of 23.6% fib",
+        }
+    return {
+        "symbol": "SLV",
+        "rule": "close_below",
+        "price": round(float(slv_quote.get("close", 0.0)) * 0.985, 2),
+        "note": "Default 1.5% adverse-close invalidation proxy",
+    }
+
+
+def current_actionable_signal_load(symbol="SLV", lookback_hours=RISK_LOOKBACK_HOURS):
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+    out = {
+        "lookbackHours": int(max(1, int(lookback_hours))),
+        "actionableSignals": 0,
+        "symbolActionableSignals": 0,
+    }
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT
+                COUNT(*),
+                SUM(CASE WHEN symbol = ? THEN 1 ELSE 0 END)
+            FROM signal_events
+            WHERE ts_utc >= ?
+              AND actionability = 'actionable'
+            """,
+            (symbol, cutoff),
+        )
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            out["actionableSignals"] = int(row[0] or 0)
+            out["symbolActionableSignals"] = int(row[1] or 0)
+    except Exception:
+        pass
+    return out
+
+
+def build_risk_guardrails(
+    *,
+    should_alert,
+    critical,
+    confidence,
+    trigger_count,
+    options_state,
+    trigger_family,
+    data_error_count,
+    risk_load,
+):
+    constraints = {
+        "executionMode": EXECUTION_MODE,
+        "humanExecutionOnly": True,
+        "maxDailyLossPct": RISK_MAX_DAILY_LOSS_PCT,
+        "maxConcurrentActionableSignals": RISK_MAX_CONCURRENT_ACTIONABLE,
+        "maxActionablePerInstrument": RISK_MAX_SYMBOL_ACTIONABLE,
+        "minConfidenceForActionable": RISK_MIN_CONFIDENCE_ACTIONABLE,
+        "minTriggerCountForActionable": RISK_MIN_TRIGGER_COUNT_ACTIONABLE,
+        "maxDataErrorsForActionable": RISK_MAX_DATA_ERRORS_ACTIONABLE,
+        "lookbackHours": int(risk_load.get("lookbackHours") or RISK_LOOKBACK_HOURS),
+    }
+
+    no_trade_reasons = []
+    if not should_alert and not critical:
+        no_trade_reasons.append("ALERT_GATE_BLOCKED")
+    if int(confidence or 0) < RISK_MIN_CONFIDENCE_ACTIONABLE:
+        no_trade_reasons.append("LOW_CONFIDENCE")
+    if int(trigger_count or 0) < RISK_MIN_TRIGGER_COUNT_ACTIONABLE and not critical:
+        no_trade_reasons.append("TRIGGER_SUPPORT_INSUFFICIENT")
+    if int(data_error_count or 0) > RISK_MAX_DATA_ERRORS_ACTIONABLE:
+        no_trade_reasons.append("DATA_QUALITY_TOO_WEAK")
+    if "options" in str(trigger_family or "") and options_state != "ON_FREE":
+        no_trade_reasons.append("OPTIONS_NOT_TRADABLE_QUALITY")
+    if int(risk_load.get("actionableSignals") or 0) >= RISK_MAX_CONCURRENT_ACTIONABLE:
+        no_trade_reasons.append("MAX_CONCURRENT_ACTIONABLE_REACHED")
+    if int(risk_load.get("symbolActionableSignals") or 0) >= RISK_MAX_SYMBOL_ACTIONABLE:
+        no_trade_reasons.append("MAX_SYMBOL_ACTIONABLE_REACHED")
+
+    actionability = "actionable" if should_alert and not no_trade_reasons else "no_trade"
+    decision = "WATCHLIST_ALERT" if actionability == "actionable" else "NO_TRADE"
+    decision_reason = "Meets confidence/trigger/risk constraints for human review" if decision == "WATCHLIST_ALERT" else "; ".join(no_trade_reasons) if no_trade_reasons else "No-trade policy gate"
+
+    return {
+        "decision": decision,
+        "actionability": actionability,
+        "decisionReason": decision_reason,
+        "noTradeReasons": no_trade_reasons,
+        "constraints": constraints,
+        "runtime": risk_load,
+    }
+
+
 def append_alert_outcome_stub(out):
     if not out.get("shouldAlert"):
         return True
@@ -659,16 +853,11 @@ def append_alert_outcome_stub(out):
         ]
         local_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         triggers = out.get("triggers", [])
-        trigger_text = " | ".join(triggers).lower()
-        direction_bias = "neutral"
-        if "below 50% fib" in trigger_text or "below 61.8% fib" in trigger_text or "put volume jump" in trigger_text:
-            direction_bias = "bearish"
-        elif "above 23.6% fib resistance" in trigger_text or "call volume jump" in trigger_text:
-            direction_bias = "bullish"
+        direction_bias = out.get("directionBias") or infer_direction_bias(triggers)
 
         row = {
             "timestamp_ct": local_ts,
-            "alert_id": out.get("asOf"),
+            "alert_id": out.get("eventId") or out.get("asOf"),
             "symbol": "SLV",
             "trigger_family": infer_trigger_family(triggers),
             "regime": out.get("trafficLight", "Neutral"),
@@ -691,6 +880,88 @@ def append_alert_outcome_stub(out):
             if not exists:
                 w.writeheader()
             w.writerow(row)
+        return True
+    except Exception:
+        return False
+
+
+def store_signal_event_and_outcome_stub(out):
+    event_id = out.get("eventId")
+    if not event_id:
+        return False
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        rg = out.get("riskGuardrails") or {}
+        constraints = rg.get("constraints") or {}
+        invalidation = out.get("invalidationLevel")
+        reason_codes = out.get("reasonCodes") or []
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO signal_events (
+                event_id, ts_utc, symbol, regime, direction_bias, confidence, trigger_count,
+                expected_horizon_sessions, invalidation_level_json, trigger_family, reason_codes_json,
+                options_state, options_mode, options_free_score, signal_bucket, should_alert, critical,
+                actionability, playbook_action, trade_decision, decision_reason, risk_constraints_json, payload_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                out.get("asOf"),
+                "SLV",
+                out.get("trafficLight"),
+                out.get("directionBias"),
+                out.get("confidence"),
+                len(out.get("triggers", [])),
+                out.get("expectedHorizonSessions"),
+                json.dumps(invalidation) if invalidation is not None else None,
+                out.get("triggerFamily"),
+                json.dumps(reason_codes),
+                out.get("optionsState"),
+                out.get("optionsMode"),
+                out.get("optionsFreeScore"),
+                out.get("signalBucket"),
+                1 if out.get("shouldAlert") else 0,
+                1 if out.get("critical") else 0,
+                rg.get("actionability"),
+                out.get("playbookAction"),
+                rg.get("decision"),
+                rg.get("decisionReason"),
+                json.dumps(constraints),
+                json.dumps(out),
+            ),
+        )
+        if out.get("shouldAlert"):
+            now_utc = datetime.now(timezone.utc).isoformat()
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO trade_outcomes (
+                    event_id, ts_utc, symbol, regime, signal_bucket, trigger_family, direction_bias,
+                    confidence, expected_horizon_sessions, playbook_action, trade_decision,
+                    trade_taken, notes, updated_ts_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    out.get("asOf"),
+                    "SLV",
+                    out.get("trafficLight"),
+                    out.get("signalBucket"),
+                    out.get("triggerFamily"),
+                    out.get("directionBias"),
+                    out.get("confidence"),
+                    out.get("expectedHorizonSessions"),
+                    out.get("playbookAction"),
+                    rg.get("decision"),
+                    0,
+                    "auto-created outcome stub; fill horizon labels after 1s/3s windows",
+                    now_utc,
+                ),
+            )
+        conn.commit()
+        conn.close()
         return True
     except Exception:
         return False
@@ -1159,6 +1430,8 @@ def build_rotating_batch(state):
     runtime_sample_runs = int(state.get("universeRuntimeSampleRuns", 0) or 0)
     runtime_recent_attempted_ratio = state.get("universeRecentAttemptedCoverageRatio")
     runtime_recent_processed_ratio = state.get("universeRecentProcessedRatio")
+    runtime_recent_bucket_share = state.get("universeRecentMaxBucketShareAvg")
+    runtime_recent_diversity = state.get("universeRecentSymbolDiversityRatio")
     runtime_attempted_trend = state.get("universeAttemptedCoverageTrend")
     runtime_processed_trend = state.get("universeProcessedRatioTrend")
     if (
@@ -1189,6 +1462,18 @@ def build_rotating_batch(state):
             or (isinstance(runtime_processed_trend, (int, float)) and float(runtime_processed_trend) <= UNIVERSE_PREEMPTIVE_COVERAGE_DRIFT_WARN)
         )
         if drift_warn and (attempted_warn or processed_warn):
+            target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
+
+        # SQLite concentration early-warning: when recent max-bucket-share is high
+        # and diversity is soft, pre-trim the batch slightly so broad rotation can
+        # recover before hard timeout streaks begin.
+        if (
+            isinstance(runtime_recent_bucket_share, (int, float))
+            and float(runtime_recent_bucket_share) >= UNIVERSE_PREEMPTIVE_BUCKET_SHARE_WARN
+            and isinstance(runtime_recent_diversity, (int, float))
+            and float(runtime_recent_diversity) <= UNIVERSE_PREEMPTIVE_DIVERSITY_WARN
+            and (attempted_warn or processed_warn)
+        ):
             target_batch = int(clamp(target_batch - 1, min_batch, batch_ceiling))
     bucket_names = list(UNIVERSE_BUCKETS.keys())
     if not bucket_names:
@@ -2917,6 +3202,15 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     recent_share_avg = statistics.fmean(rec_share) if rec_share else None
     recent_repeat_avg = statistics.fmean(rec_repeat) if rec_repeat else None
 
+    # SQLite recent-window concentration pressure used by confidence calibration.
+    concentration_pressure = 0.0
+    if isinstance(recent_share_avg, (int, float)) and float(recent_share_avg) > 0.54:
+        concentration_pressure += clamp((float(recent_share_avg) - 0.54) / 0.12, 0.0, 1.0) * 0.40
+    if isinstance(recent_div_avg, (int, float)) and float(recent_div_avg) < 0.76:
+        concentration_pressure += clamp((0.76 - float(recent_div_avg)) / 0.16, 0.0, 1.0) * 0.30
+    if isinstance(recent_timeout_avg, (int, float)) and float(recent_timeout_avg) > 0.10:
+        concentration_pressure += clamp((float(recent_timeout_avg) - 0.10) / 0.16, 0.0, 1.0) * 0.30
+
     factor = 1.0
     if isinstance(avg_exp_conf, (int, float)) and avg_exp_conf < 0.64:
         scale = clamp((0.64 - float(avg_exp_conf)) / 0.20, 0.0, 1.0)
@@ -2946,6 +3240,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
     if isinstance(avg_recent_symbol_conc, (int, float)) and avg_recent_symbol_conc > 0.19:
         scale = clamp((float(avg_recent_symbol_conc) - 0.19) / 0.10, 0.0, 1.0)
         factor *= (1.0 - (0.09 * scale))
+    if concentration_pressure > 0.0:
+        factor *= (1.0 - (0.07 * clamp(concentration_pressure, 0.0, 1.0)))
     if isinstance(avg_recent_starvation, (int, float)) and avg_recent_starvation > 0.24:
         scale = clamp((float(avg_recent_starvation) - 0.24) / 0.24, 0.0, 1.0)
         factor *= (1.0 - (0.08 * scale))
@@ -3199,6 +3495,8 @@ def recent_runtime_tuning_quality_factor(rows, recent_window=70):
         "recentSliceBucketImbalance": round(recent_imb_avg, 3) if isinstance(recent_imb_avg, (int, float)) else None,
         "recentSliceMaxBucketShare": round(recent_share_avg, 3) if isinstance(recent_share_avg, (int, float)) else None,
         "recentSliceRotationRepeat": round(recent_repeat_avg, 3) if isinstance(recent_repeat_avg, (int, float)) else None,
+        "concentrationPressure": round(concentration_pressure, 3),
+        "concentrationPressureActive": concentration_pressure > 0.0,
         "driftTimeoutRate": round(drift_timeout, 3) if isinstance(drift_timeout, (int, float)) else None,
         "driftBroadCoverage": round(drift_broad_cov, 3) if isinstance(drift_broad_cov, (int, float)) else None,
         "driftSymbolCoverage": round(drift_symbol_cov, 3) if isinstance(drift_symbol_cov, (int, float)) else None,
@@ -7523,6 +7821,8 @@ def main():
     state["universeRecentTimeoutRate"] = float(clamp(runtime_tuning.get("timeoutRate", 0.0), 0.0, 1.0))
     state["universeRecentAttemptedCoverageRatio"] = runtime_tuning.get("recentAttemptedCoverageRatio")
     state["universeRecentProcessedRatio"] = runtime_tuning.get("recentProcessedRatio")
+    state["universeRecentMaxBucketShareAvg"] = runtime_tuning.get("recentMaxBucketShareAvg")
+    state["universeRecentSymbolDiversityRatio"] = runtime_tuning.get("recentSymbolDiversityRatio")
     state["universeAttemptedCoverageTrend"] = runtime_tuning.get("attemptedCoverageTrend")
     state["universeProcessedRatioTrend"] = runtime_tuning.get("processedRatioTrend")
     state["universeRuntimeSampleRuns"] = int(runtime_tuning.get("sampleRuns", 0) or 0)
