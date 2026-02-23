@@ -9,10 +9,11 @@ import statistics
 import sqlite3
 import shutil
 import time
+import uuid
 import urllib.parse
 import urllib.request
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 STOOQ_QUOTE = "https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
 STOOQ_DAILY = "https://stooq.com/q/d/l/?s={sym}&i=d"
@@ -542,6 +543,72 @@ def init_db():
         )
     """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS signal_events (
+            event_id TEXT PRIMARY KEY,
+            ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            regime TEXT,
+            direction_bias TEXT,
+            confidence INTEGER,
+            trigger_count INTEGER,
+            expected_horizon_sessions INTEGER,
+            invalidation_level_json TEXT,
+            trigger_family TEXT,
+            reason_codes_json TEXT,
+            options_state TEXT,
+            options_mode TEXT,
+            options_free_score INTEGER,
+            signal_bucket TEXT,
+            should_alert INTEGER,
+            critical INTEGER,
+            actionability TEXT,
+            playbook_action TEXT,
+            trade_decision TEXT,
+            decision_reason TEXT,
+            risk_constraints_json TEXT,
+            payload_json TEXT
+        )
+    """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trade_outcomes (
+            event_id TEXT PRIMARY KEY,
+            ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            regime TEXT,
+            signal_bucket TEXT,
+            trigger_family TEXT,
+            direction_bias TEXT,
+            confidence INTEGER,
+            expected_horizon_sessions INTEGER,
+            playbook_action TEXT,
+            trade_decision TEXT,
+            trade_taken INTEGER DEFAULT 0,
+            trade_structure TEXT,
+            entry_quality TEXT,
+            invalidation_hit INTEGER,
+            horizon_1s_move_pct REAL,
+            horizon_3s_move_pct REAL,
+            directional_hit_1s INTEGER,
+            directional_hit_3s INTEGER,
+            opportunity_1s INTEGER,
+            opportunity_3s INTEGER,
+            notes TEXT,
+            grade TEXT,
+            updated_ts_utc TEXT
+        )
+    """
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_ts ON heartbeat_runs(ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_universe_signals_ts ON universe_signals(run_ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_flow_runs_ts ON options_flow_runs(ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_ts ON signal_events(ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_actionability ON signal_events(actionability)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_symbol ON signal_events(symbol)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_ts ON trade_outcomes(ts_utc)")
     conn.commit()
     return conn
 
@@ -7771,10 +7838,10 @@ def main():
         raw_conf += 3
     if options_state != "ON_FREE":
         raw_conf -= 5
-        paid_data_gaps.append("Options flow quality limited (proxy/fallback or degraded free chain). Paid OPRA-grade feed would improve sweep/flow accuracy.")
+        paid_data_gaps.append("Options flow quality limited (proxy/fallback or degraded free chain). Cross-check with additional free sources before acting.")
     if data_errors:
         raw_conf -= min(6, len(data_errors) * 2)
-        paid_data_gaps.append("Data continuity incomplete on some symbols; paid resilient feed would reduce gaps.")
+        paid_data_gaps.append("Data continuity incomplete on some symbols; re-run and verify against alternate free feeds.")
     raw_conf = int(clamp(raw_conf, 40, 85))
 
     # SQLite-backed confidence calibration + runtime tuning from recent history
@@ -7858,6 +7925,29 @@ def main():
     if should_alert:
         state["alertsSent"] += 1
 
+    trigger_family = infer_trigger_family(triggers)
+    direction_bias = infer_direction_bias(triggers)
+    playbook_action = infer_playbook_action(triggers)
+    reason_codes = build_reason_codes(triggers, options_state, data_errors)
+    signal_bucket = infer_signal_bucket(options_state, reason_codes)
+    expected_horizon_sessions = derive_expected_horizon_sessions(trigger_family)
+    invalidation_level = derive_invalidation_level(triggers, slv)
+    risk_load = current_actionable_signal_load(symbol="SLV", lookback_hours=RISK_LOOKBACK_HOURS)
+    risk_guardrails = build_risk_guardrails(
+        should_alert=should_alert,
+        critical=critical,
+        confidence=conf,
+        trigger_count=trigger_count,
+        options_state=options_state,
+        trigger_family=trigger_family,
+        data_error_count=len(data_errors),
+        risk_load=risk_load,
+    )
+    trade_decision = risk_guardrails.get("decision")
+    actionability = risk_guardrails.get("actionability")
+    run_ts = datetime.now(timezone.utc).isoformat()
+    event_id = f"{run_ts}::{uuid.uuid4().hex[:12]}"
+
     leaders, laggards, sampled, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
@@ -7865,14 +7955,26 @@ def main():
     options_source_health = load_options_source_health(lookback_runs=36)
 
     out = {
-        "asOf": datetime.now(timezone.utc).isoformat(),
+        "asOf": run_ts,
+        "eventId": event_id,
+        "executionMode": EXECUTION_MODE,
+        "humanExecutionOnly": True,
         "trafficLight": light,
         "confidence": conf,
         "topDrivers": top[:3],
         "optionsStatusLine": options_status_line,
         "triggers": triggers,
+        "triggerFamily": trigger_family,
+        "directionBias": direction_bias,
+        "reasonCodes": reason_codes,
+        "signalBucket": signal_bucket,
+        "expectedHorizonSessions": expected_horizon_sessions,
+        "invalidationLevel": invalidation_level,
+        "playbookAction": playbook_action,
         "critical": critical,
         "shouldAlert": should_alert,
+        "actionability": actionability,
+        "tradeDecision": trade_decision,
         "alertsSentToday": state["alertsSent"],
         "alertCap": ALERT_CAP_PER_DAY,
         "optionsMode": options_mode,
@@ -7888,9 +7990,11 @@ def main():
         "universeRuntimeTuning": runtime_tuning,
         "marketProfileSPY": mp,
         "dataQuality": {"errors": data_errors, "errorCount": len(data_errors)},
+        "riskGuardrails": risk_guardrails,
         "dbPath": DB_PATH,
         "dbBackupPath": BACKUP_DB_PATH,
         "alertGate": {"baseGate": base_gate, "rule": "trigger_count>=2 and confidence>=55 unless CRITICAL"},
+        "dataGaps": paid_data_gaps,
         "paidDataGaps": paid_data_gaps,
         "confidenceCalibration": cal_meta,
         "notes": [
@@ -7903,14 +8007,18 @@ def main():
         out["notes"].append(
             f"Options source health ({options_source_health.get('lookbackRuns')} runs): ON_FREE rate {int(round(100 * options_source_health.get('onFreeRate', 0.0)))}%"
         )
+    if trade_decision == "NO_TRADE":
+        out["notes"].append(f"No-trade policy gate active: {risk_guardrails.get('decisionReason')}")
     if should_alert:
-        out["notes"].append("Scorecard follow-up: backfill directional_hit_1s after next session and directional_hit_3s after 3 sessions in data/alert_outcome_log.csv")
+        out["notes"].append("Scorecard follow-up: backfill directional_hit_1s after next session and directional_hit_3s after 3 sessions in trade_outcomes or data/alert_outcome_log.csv")
     try:
         store_run(out)
+        if not store_signal_event_and_outcome_stub(out):
+            out.setdefault("notes", []).append("Signal event log warning: signal_events/trade_outcomes write failed")
         if not append_alert_outcome_stub(out):
             out.setdefault("notes", []).append("Alert outcome log warning: data/alert_outcome_log.csv append failed")
         if not backup_db():
-            out.setdefault("notes", []).append("DB backup warning: OneDrive mirror copy failed")
+            out.setdefault("notes", []).append("DB backup warning: configured mirror copy failed")
     except Exception as e:
         out.setdefault("notes", []).append(f"DB write warning: {e}")
 

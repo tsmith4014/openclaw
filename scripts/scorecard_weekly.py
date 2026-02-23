@@ -1,133 +1,211 @@
 #!/usr/bin/env python3
-import csv
 import json
 import os
-from collections import Counter
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-LOG_PATH = "data/alert_outcome_log.csv"
+DB_PATH = os.getenv("HB_DB_PATH", "data/market_heartbeat.sqlite")
+LOOKBACK_DAYS = max(1, int(os.getenv("HB_SCORECARD_LOOKBACK_DAYS", "7")))
 
 
-def parse_ts(s):
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
-        try:
-            dt = datetime.strptime(s, fmt)
-            if dt.tzinfo is not None:
-                # Normalize aware timestamps to naive UTC for consistent comparisons.
-                return dt.astimezone(timezone.utc).replace(tzinfo=None)
-            return dt
-        except Exception:
-            continue
-    return None
-
-
-def to_float(v):
-    try:
-        if v is None or str(v).strip() == "":
-            return None
-        return float(v)
-    except Exception:
+def _rate(num, den, digits=3):
+    if not den:
         return None
+    return round(float(num) / float(den), digits)
 
 
-def to_int(v):
-    try:
-        if v is None or str(v).strip() == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
+def _metric_entry():
+    return {
+        "alerts": 0,
+        "actionable": 0,
+        "labeled1": 0,
+        "hits1": 0,
+        "falsePositives1": 0,
+        "opportunities1": 0,
+        "labeled3": 0,
+        "hits3": 0,
+        "opportunities3": 0,
+    }
+
+
+def _finalize_metrics(raw):
+    out = {}
+    for key, row in raw.items():
+        alerts = row["alerts"]
+        labeled1 = row["labeled1"]
+        labeled3 = row["labeled3"]
+        opp1 = row["opportunities1"]
+        opp3 = row["opportunities3"]
+        out[key] = {
+            "alerts": alerts,
+            "actionable": row["actionable"],
+            "actionableRate": _rate(row["actionable"], alerts),
+            "directionalHitRate1s": _rate(row["hits1"], labeled1),
+            "directionalHitRate3s": _rate(row["hits3"], labeled3),
+            "precision1s": _rate(row["hits1"], labeled1),
+            "recall1s": _rate(row["hits1"], opp1),
+            "recall3s": _rate(row["hits3"], opp3),
+            "falsePositiveRate1s": _rate(row["falsePositives1"], labeled1),
+            "labeled1s": labeled1,
+            "labeled3s": labeled3,
+            "opportunities1s": opp1,
+            "opportunities3s": opp3,
+        }
+    return out
 
 
 def main():
-    if not os.path.exists(LOG_PATH):
-        print(json.dumps({"status": "missing-log", "path": LOG_PATH}))
+    if not os.path.exists(DB_PATH):
+        print(json.dumps({"status": "missing-db", "path": DB_PATH}))
         return
 
-    now = datetime.utcnow()
-    week_ago = now - timedelta(days=7)
+    start_ts = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).isoformat()
 
-    rows = []
-    with open(LOG_PATH, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for r in reader:
-            ts = parse_ts((r.get("timestamp_ct") or "").strip())
-            if ts and ts >= week_ago:
-                rows.append(r)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signal_events', 'trade_outcomes')")
+    table_names = {row["name"] for row in cur.fetchall()}
+    if "signal_events" not in table_names:
+        conn.close()
+        print(
+            json.dumps(
+                {
+                    "status": "missing-schema",
+                    "path": DB_PATH,
+                    "requiredTables": ["signal_events", "trade_outcomes"],
+                    "note": "Run heartbeat_report.py at least once after schema upgrade.",
+                }
+            )
+        )
+        return
+
+    cur.execute(
+        """
+        SELECT
+            e.event_id,
+            e.ts_utc,
+            e.symbol,
+            e.regime,
+            e.direction_bias,
+            e.confidence,
+            e.trigger_family,
+            e.signal_bucket,
+            e.actionability,
+            e.playbook_action,
+            e.trade_decision,
+            o.directional_hit_1s,
+            o.directional_hit_3s,
+            o.horizon_1s_move_pct,
+            o.horizon_3s_move_pct,
+            o.opportunity_1s,
+            o.opportunity_3s,
+            o.trade_taken,
+            o.grade
+        FROM signal_events e
+        LEFT JOIN trade_outcomes o ON o.event_id = e.event_id
+        WHERE e.ts_utc >= ?
+        ORDER BY e.ts_utc ASC
+        """,
+        (start_ts,),
+    )
+    rows = cur.fetchall()
+    conn.close()
 
     if not rows:
-        print(json.dumps({"status": "ok", "period_days": 7, "alerts": 0, "note": "No alerts logged in lookback."}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "periodDays": LOOKBACK_DAYS,
+                    "signals": 0,
+                    "note": "No signal events in lookback.",
+                },
+                indent=2,
+            )
+        )
         return
 
-    actionable = sum(1 for r in rows if (r.get("playbook_action") or "").strip() not in ("", "no_trade"))
-    hit1_n = 0
-    hit1_d = 0
-    hit3_n = 0
-    hit3_d = 0
-    h1_moves = []
-    h3_moves = []
-    false_positive = 0
-    no_trade_saves = 0
-    grade_counts = Counter()
-    family_counts = Counter()
+    overall = _metric_entry()
+    by_family = defaultdict(_metric_entry)
+    by_bucket = defaultdict(_metric_entry)
+    by_regime = defaultdict(_metric_entry)
 
-    for r in rows:
-        fam = (r.get("trigger_family") or "unknown").strip()
-        family_counts[fam] += 1
+    move_1s = []
+    move_3s = []
+    decision_counts = defaultdict(int)
+    grade_counts = defaultdict(int)
 
-        g = (r.get("grade") or "").strip().upper()
-        if g in ("A", "B", "C", "D"):
-            grade_counts[g] += 1
+    for row in rows:
+        family = row["trigger_family"] or "none"
+        bucket = row["signal_bucket"] or "unknown"
+        regime = row["regime"] or "unknown"
+        actionability = row["actionability"] or "unknown"
+        trade_decision = row["trade_decision"] or "unknown"
 
-        d1 = to_int(r.get("directional_hit_1s"))
-        if d1 is not None:
-            hit1_d += 1
-            hit1_n += d1
+        directional_hit_1s = row["directional_hit_1s"]
+        directional_hit_3s = row["directional_hit_3s"]
+        opportunity_1s = row["opportunity_1s"]
+        opportunity_3s = row["opportunity_3s"]
+        h1 = row["horizon_1s_move_pct"]
+        h3 = row["horizon_3s_move_pct"]
 
-        d3 = to_int(r.get("directional_hit_3s"))
-        if d3 is not None:
-            hit3_d += 1
-            hit3_n += d3
+        if isinstance(h1, (int, float)):
+            move_1s.append(float(h1))
+        if isinstance(h3, (int, float)):
+            move_3s.append(float(h3))
 
-        m1 = to_float(r.get("horizon_1s_move_pct"))
-        if m1 is not None:
-            h1_moves.append(m1)
+        decision_counts[trade_decision] += 1
+        grade = (row["grade"] or "").strip().upper()
+        if grade in {"A", "B", "C", "D"}:
+            grade_counts[grade] += 1
 
-        m3 = to_float(r.get("horizon_3s_move_pct"))
-        if m3 is not None:
-            h3_moves.append(m3)
+        for target in (overall, by_family[family], by_bucket[bucket], by_regime[regime]):
+            target["alerts"] += 1
+            if actionability == "actionable":
+                target["actionable"] += 1
+            if opportunity_1s in (0, 1):
+                target["opportunities1"] += int(opportunity_1s)
+            if opportunity_3s in (0, 1):
+                target["opportunities3"] += int(opportunity_3s)
+            if directional_hit_1s in (0, 1):
+                target["labeled1"] += 1
+                if int(directional_hit_1s) == 1:
+                    target["hits1"] += 1
+                else:
+                    target["falsePositives1"] += 1
+            if directional_hit_3s in (0, 1):
+                target["labeled3"] += 1
+                if int(directional_hit_3s) == 1:
+                    target["hits3"] += 1
 
-        bias = (r.get("direction_bias") or "").strip().lower()
-        if d1 == 0 and bias in ("bullish", "bearish"):
-            false_positive += 1
-
-        notes = (r.get("notes") or "").lower()
-        if "no-trade save" in notes or "no trade save" in notes:
-            no_trade_saves += 1
-
-    out = {
+    result = {
         "status": "ok",
-        "period_days": 7,
-        "alerts": len(rows),
-        "actionable_alerts": actionable,
-        "actionable_rate": round(actionable / len(rows), 3),
-        "directional_hit_rate_1s": (round(hit1_n / hit1_d, 3) if hit1_d else None),
-        "directional_hit_rate_3s": (round(hit3_n / hit3_d, 3) if hit3_d else None),
-        "avg_horizon_1s_move_pct": (round(sum(h1_moves) / len(h1_moves), 4) if h1_moves else None),
-        "avg_horizon_3s_move_pct": (round(sum(h3_moves) / len(h3_moves), 4) if h3_moves else None),
-        "false_positive_count": false_positive,
-        "no_trade_saves": no_trade_saves,
-        "grade_counts": dict(grade_counts),
-        "trigger_family_counts": dict(family_counts),
-        "data_completeness": {
-            "hit1_labeled": hit1_d,
-            "hit3_labeled": hit3_d,
-            "move1_labeled": len(h1_moves),
-            "move3_labeled": len(h3_moves),
+        "periodDays": LOOKBACK_DAYS,
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "signals": len(rows),
+        "overall": _finalize_metrics({"overall": overall})["overall"],
+        "decisionCounts": dict(sorted(decision_counts.items())),
+        "gradeCounts": dict(sorted(grade_counts.items())),
+        "attribution": {
+            "signalBucket": _finalize_metrics(by_bucket),
+            "regime": _finalize_metrics(by_regime),
+            "triggerFamily": _finalize_metrics(by_family),
+        },
+        "avgMovePct": {
+            "horizon1s": round(sum(move_1s) / len(move_1s), 4) if move_1s else None,
+            "horizon3s": round(sum(move_3s) / len(move_3s), 4) if move_3s else None,
+        },
+        "schema": {
+            "primaryEventsTable": "signal_events",
+            "primaryOutcomesTable": "trade_outcomes",
+            "precisionDefinition": "directional_hit_1s == 1 over labeled directional_hit_1s",
+            "recallDefinition": "directional_hit_* == 1 over labeled opportunity_* == 1",
         },
     }
 
-    print(json.dumps(out, indent=2))
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

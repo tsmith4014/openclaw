@@ -2,6 +2,7 @@ import os
 import json
 import sys
 import sqlite3
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -6209,6 +6210,112 @@ class IncrementalHeartbeatTuningTests(unittest.TestCase):
         self.assertEqual(tuning.get("timeoutRate"), 0.0)
         self.assertLess(tuning.get("symbolCoverageRate", 1.0), 0.84)
         self.assertGreaterEqual((tuning.get("coverageBias") or {}).get("NDX", 0), 2)
+
+
+class HeartbeatSignalGovernanceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_db_path = hr.DB_PATH
+        self._old_backup_db_path = hr.BACKUP_DB_PATH
+        hr.DB_PATH = os.path.join(self._tmp.name, "heartbeat_test.sqlite")
+        hr.BACKUP_DB_PATH = ""
+
+    def tearDown(self):
+        hr.DB_PATH = self._old_db_path
+        hr.BACKUP_DB_PATH = self._old_backup_db_path
+        self._tmp.cleanup()
+
+    def test_init_db_creates_signal_event_and_trade_outcome_tables(self):
+        conn = hr.init_db()
+        conn.close()
+
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        table_names = {row[0] for row in cur.fetchall()}
+        cur.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        index_names = {row[0] for row in cur.fetchall()}
+        conn.close()
+
+        self.assertIn("signal_events", table_names)
+        self.assertIn("trade_outcomes", table_names)
+        self.assertIn("idx_signal_events_ts", index_names)
+        self.assertIn("idx_trade_outcomes_ts", index_names)
+
+    def test_build_risk_guardrails_returns_no_trade_on_low_confidence(self):
+        rg = hr.build_risk_guardrails(
+            should_alert=True,
+            critical=False,
+            confidence=50,
+            trigger_count=3,
+            options_state="ON_FREE",
+            trigger_family="fib+volume",
+            data_error_count=0,
+            risk_load={"lookbackHours": 24, "actionableSignals": 0, "symbolActionableSignals": 0},
+        )
+        self.assertEqual(rg.get("decision"), "NO_TRADE")
+        self.assertEqual(rg.get("actionability"), "no_trade")
+        self.assertIn("LOW_CONFIDENCE", rg.get("noTradeReasons", []))
+
+    def test_store_signal_event_and_outcome_stub_persists_rows(self):
+        now = "2026-02-23T18:00:00+00:00"
+        payload = {
+            "eventId": "evt-test-001",
+            "asOf": now,
+            "trafficLight": "Bear",
+            "directionBias": "bearish",
+            "confidence": 64,
+            "triggers": ["SLV below 50% fib (67.90 < 68.20)", "SLV unusual options activity: put volume jump +25000 vs prior scan"],
+            "expectedHorizonSessions": 1,
+            "invalidationLevel": {"symbol": "SLV", "rule": "close_above", "price": 68.2},
+            "triggerFamily": "fib+options",
+            "reasonCodes": ["FIB_BREAK_50_DOWN", "OPTIONS_FLOW_ANOMALY"],
+            "optionsState": "ON_FREE",
+            "optionsMode": "yahoo-chain",
+            "optionsFreeScore": 71,
+            "signalBucket": "options_enhanced",
+            "shouldAlert": True,
+            "critical": False,
+            "playbookAction": "put_debit_spread",
+            "riskGuardrails": {
+                "actionability": "actionable",
+                "decision": "WATCHLIST_ALERT",
+                "decisionReason": "Meets confidence/trigger/risk constraints for human review",
+                "constraints": {"humanExecutionOnly": True},
+            },
+        }
+
+        ok = hr.store_signal_event_and_outcome_stub(payload)
+        self.assertTrue(ok)
+
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT actionability, trade_decision FROM signal_events WHERE event_id = ?", (payload["eventId"],))
+        signal_row = cur.fetchone()
+        cur.execute("SELECT trade_decision, trade_taken FROM trade_outcomes WHERE event_id = ?", (payload["eventId"],))
+        outcome_row = cur.fetchone()
+        conn.close()
+
+        self.assertEqual(signal_row, ("actionable", "WATCHLIST_ALERT"))
+        self.assertEqual(outcome_row, ("WATCHLIST_ALERT", 0))
+
+    def test_reason_codes_drive_signal_bucket_selection(self):
+        codes = hr.build_reason_codes(
+            ["SLV unusual options activity: put volume jump +25000 vs prior scan"],
+            options_state="ON_FREE",
+            data_errors=[],
+        )
+        self.assertIn("OPTIONS_FLOW_ANOMALY", codes)
+        self.assertEqual(hr.infer_signal_bucket("ON_FREE", codes), "options_enhanced")
+
+        degraded_codes = hr.build_reason_codes(
+            ["SLV below 50% fib (67.90 < 68.20)"],
+            options_state="DEGRADED",
+            data_errors=["quote:SPY"],
+        )
+        self.assertIn("OPTIONS_FLOW_DEGRADED", degraded_codes)
+        self.assertIn("DATA_QUALITY_WARN", degraded_codes)
+        self.assertEqual(hr.infer_signal_bucket("DEGRADED", degraded_codes), "price_volume_only")
 
 
 if __name__ == "__main__":

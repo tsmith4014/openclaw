@@ -44,6 +44,8 @@ def _recommendation(payload):
     options_mode = payload.get("optionsMode")
     options_state = payload.get("optionsState")
     options_score = payload.get("optionsFreeScore")
+    trade_decision = payload.get("tradeDecision")
+    risk_guardrails = payload.get("riskGuardrails") or {}
     fib = _extract_fib_state(triggers)
 
     bias = "neutral"
@@ -70,9 +72,15 @@ def _recommendation(payload):
     else:
         rationale.append(f"free options chain active (state={options_state}, score={options_score})")
 
+    if trade_decision == "NO_TRADE":
+        setup = "no_trade_human_review_only"
+        rationale.append(risk_guardrails.get("decisionReason") or "risk guardrails currently block actionability")
+
     return {
         "bias": bias,
         "preferredSetup": setup,
+        "tradeDecision": trade_decision,
+        "actionability": payload.get("actionability"),
         "rationale": rationale,
     }
 
@@ -93,10 +101,22 @@ def main():
     triggers = payload.get("triggers", []) or []
     out = {
         "asOf": payload.get("asOf"),
+        "eventId": payload.get("eventId"),
         "ok": True,
+        "executionMode": payload.get("executionMode"),
+        "humanExecutionOnly": payload.get("humanExecutionOnly"),
         "trafficLight": payload.get("trafficLight"),
         "confidence": payload.get("confidence"),
         "critical": payload.get("critical"),
+        "actionability": payload.get("actionability"),
+        "tradeDecision": payload.get("tradeDecision"),
+        "triggerFamily": payload.get("triggerFamily"),
+        "directionBias": payload.get("directionBias"),
+        "reasonCodes": payload.get("reasonCodes", []),
+        "signalBucket": payload.get("signalBucket"),
+        "expectedHorizonSessions": payload.get("expectedHorizonSessions"),
+        "invalidationLevel": payload.get("invalidationLevel"),
+        "playbookAction": payload.get("playbookAction"),
         "optionsMode": payload.get("optionsMode"),
         "optionsState": payload.get("optionsState"),
         "optionsFreeScore": payload.get("optionsFreeScore"),
@@ -107,6 +127,8 @@ def main():
         "triggers": triggers,
         "fibState": _extract_fib_state(triggers),
         "tradeLens": _recommendation(payload),
+        "riskGuardrails": payload.get("riskGuardrails"),
+        "dataGaps": payload.get("dataGaps") or payload.get("paidDataGaps", []),
         "paidDataGaps": payload.get("paidDataGaps", []),
     }
 

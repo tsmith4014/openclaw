@@ -27,9 +27,21 @@ def main():
 
     context = {
         "asOf": ts_utc,
+        "eventId": payload.get("eventId"),
+        "executionMode": payload.get("executionMode"),
+        "humanExecutionOnly": payload.get("humanExecutionOnly"),
         "trafficLight": payload.get("trafficLight"),
         "confidence": payload.get("confidence"),
         "critical": payload.get("critical"),
+        "actionability": payload.get("actionability"),
+        "tradeDecision": payload.get("tradeDecision"),
+        "triggerFamily": payload.get("triggerFamily"),
+        "directionBias": payload.get("directionBias"),
+        "reasonCodes": payload.get("reasonCodes", []),
+        "signalBucket": payload.get("signalBucket"),
+        "expectedHorizonSessions": payload.get("expectedHorizonSessions"),
+        "invalidationLevel": payload.get("invalidationLevel"),
+        "playbookAction": payload.get("playbookAction"),
         "optionsMode": payload.get("optionsMode"),
         "optionsState": payload.get("optionsState"),
         "optionsFreeScore": payload.get("optionsFreeScore"),
@@ -38,6 +50,8 @@ def main():
         "optionsStatusLine": payload.get("optionsStatusLine"),
         "triggers": payload.get("triggers", []),
         "topDrivers": payload.get("topDrivers", []),
+        "riskGuardrails": payload.get("riskGuardrails"),
+        "dataGaps": payload.get("dataGaps") or payload.get("paidDataGaps", []),
         "paidDataGaps": payload.get("paidDataGaps", []),
     }
 
