@@ -117,7 +117,11 @@ OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BAS
 OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "120")))
 OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "12")))
 OPTIONS_CONFIRMATION_TOP = max(1, int(os.getenv("HB_OPTIONS_CONFIRMATION_TOP", "3")))
-OPTIONS_SCAN_SYMBOLS_FILE = str(os.getenv("HB_OPTIONS_SCAN_SYMBOLS_FILE", "") or "").strip()
+OPTIONS_SCAN_SYMBOLS_FILE = str(os.getenv("HB_OPTIONS_SCAN_SYMBOLS_FILE", "data/options_scan_symbols.txt") or "").strip()
+OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = max(0, int(os.getenv("HB_OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT", "360")))
+OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = max(0, int(os.getenv("HB_OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT", "140")))
+OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION = _env_flag("HB_OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION", True)
+OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS = max(24, int(os.getenv("HB_OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS", "84")))
 YAHOO_FUNDAMENTAL_CACHE_PATH = "data/yahoo_fundamental_cache.json"
 YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = max(300, int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_TTL_SEC", "21600")))
 YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = max(
@@ -378,9 +382,17 @@ def build_options_scan_universe(base_symbols, state):
             rotated.append(tickers[(off + i) % len(tickers)])
         offsets[bucket_name] = (off + take) % len(tickers)
 
-    merged = _dedupe_symbols(recent + file_symbols + base + rotated)
-    if len(merged) > OPTIONS_SCAN_MAX_SYMBOLS:
-        merged = merged[:OPTIONS_SCAN_MAX_SYMBOLS]
+    # Keep anchor/base symbols first so coverage always includes core market proxies,
+    # then inject file-driven expansion before bucket rotation.
+    universe_all = _dedupe_symbols(recent + base + file_symbols + rotated)
+    universe_offset = int(state.get("optionsUniverseOffset", 0) or 0)
+    offset_used = 0
+    if universe_all:
+        offset_used = universe_offset % len(universe_all)
+        if offset_used:
+            universe_all = universe_all[offset_used:] + universe_all[:offset_used]
+        state["optionsUniverseOffset"] = (offset_used + int(max(1, OPTIONS_SCAN_MAX_SYMBOLS))) % len(universe_all)
+    merged = universe_all[:OPTIONS_SCAN_MAX_SYMBOLS]
     state["optionsBucketOffsets"] = offsets
     return merged, {
         "baseSymbols": base,
@@ -389,6 +401,8 @@ def build_options_scan_universe(base_symbols, state):
         "fileSymbolsPath": OPTIONS_SCAN_SYMBOLS_FILE or None,
         "rotatedSymbols": rotated,
         "candidateUniverseSize": len(_dedupe_symbols(base + recent + file_symbols + full_bucket_symbols)),
+        "offsetUsed": offset_used,
+        "nextOffset": state.get("optionsUniverseOffset"),
         "maxSymbols": OPTIONS_SCAN_MAX_SYMBOLS,
         "perBucket": OPTIONS_SCAN_PER_BUCKET,
         "selectedCount": len(merged),
@@ -675,6 +689,7 @@ def load_state():
         "prevConfidence": 52,
         "optionsBucketOffsets": options_scan_bucket_defaults(0),
         "optionsLastWatchSymbols": [],
+        "optionsUniverseOffset": 0,
         "universeOffsets": universe_bucket_defaults(0),
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
@@ -889,6 +904,7 @@ def write_latest_error_snapshot(payload):
 
 def strict_data_issues(*, quotes, hist, data_errors, options_state, options_mode, options_summary):
     issues = []
+    offhours_prior = _allow_offhours_prior_session(options_summary if isinstance(options_summary, dict) else None)
 
     for symbol in STRICT_REQUIRED_SYMBOLS:
         q = quotes.get(symbol)
@@ -903,7 +919,7 @@ def strict_data_issues(*, quotes, hist, data_errors, options_state, options_mode
             issues.append(f"DATA_ERROR:{err}")
 
     if STRICT_REQUIRE_OPTIONS_ON_FREE:
-        if options_state != "ON_FREE":
+        if options_state != "ON_FREE" and not offhours_prior:
             issues.append(f"OPTIONS_STATE_NOT_ON_FREE:{options_state}")
         if options_mode == "fallback-proxy":
             issues.append("OPTIONS_SOURCE_FALLBACK_PROXY")
@@ -1414,6 +1430,33 @@ def _compute_source_freshness(source_asof_utc, run_ts_utc):
     }
 
 
+def _is_us_equity_market_open(run_ts_utc):
+    if not isinstance(run_ts_utc, datetime):
+        return False
+    ny = run_ts_utc.astimezone(NY_TZ)
+    if ny.weekday() >= 5:
+        return False
+    minutes = (ny.hour * 60) + ny.minute
+    open_minutes = (9 * 60) + 30
+    close_minutes = (16 * 60) + 15
+    return open_minutes <= minutes <= close_minutes
+
+
+def _allow_offhours_prior_session(summary):
+    if not OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION or not isinstance(summary, dict):
+        return False
+    freshness = str(summary.get("sourceFreshness") or "").lower()
+    if freshness not in {"stale", "delayed"}:
+        return False
+    run_ts = _parse_dt_utc(summary.get("capturedAtUtc"), assume_tz=timezone.utc) or datetime.now(timezone.utc)
+    if _is_us_equity_market_open(run_ts):
+        return False
+    age_minutes = summary.get("sourceAgeMinutes")
+    if not isinstance(age_minutes, (int, float)):
+        return False
+    return float(age_minutes) <= float(OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS * 60)
+
+
 def _parse_expiry_utc(expiry, expiry_label=None):
     direct = _parse_dt_utc(expiry, assume_tz=NY_TZ)
     if isinstance(direct, datetime):
@@ -1603,10 +1646,13 @@ def _attach_prior_session_delta(summary, prior_session):
 
 
 def _compute_options_watch_signal(symbol, state, summary):
-    if state != "ON_FREE" or not isinstance(summary, dict):
+    if not isinstance(summary, dict):
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": []}
+    offhours_prior = _allow_offhours_prior_session(summary)
+    if state != "ON_FREE" and not offhours_prior:
         return {"score": 0, "bias": "neutral", "trigger": None, "reasons": []}
     freshness = str(summary.get("sourceFreshness") or "unknown")
-    if freshness == "stale":
+    if freshness == "stale" and not offhours_prior:
         return {"score": 0, "bias": "neutral", "trigger": None, "reasons": ["stale-source"]}
     expiry_flow = summary.get("expiryFlow") or {}
     long_flow = expiry_flow.get("longDte") or {}
@@ -1639,6 +1685,9 @@ def _compute_options_watch_signal(symbol, state, summary):
             score += min(22.0, (long_call_delta / max(1.0, OPTIONS_FLOW_LONG_DELTA_VOL_MIN)) * 8.0)
             reasons.append(f"callDelta={long_call_delta}")
             bias = "bullish"
+    if offhours_prior:
+        score *= 0.82
+        reasons.append("offhoursPriorSession")
     trigger = None
     if score >= 24.0 and long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN and reasons:
         if bias == "bearish":
@@ -1651,6 +1700,8 @@ def _compute_options_watch_signal(symbol, state, summary):
                 f"{symbol} unusual options activity (long-dated): call-side skew (put/call vol skew {float(long_pcv or 0.0):.2f}) "
                 f"with long-dated volume {long_total}"
             )
+        if trigger and offhours_prior:
+            trigger = f"{trigger} [off-hours prior-session]"
     return {"score": round(score, 2), "bias": bias, "trigger": trigger, "reasons": reasons}
 
 
@@ -2062,19 +2113,69 @@ def load_options_source_health(lookback_runs=24):
 def collect_options_universe(symbols, run_ts_utc):
     rows = []
     freeze_blob = _load_options_session_freeze()
-    for symbol in symbols:
+    fallback_policy = {
+        "cboeFirst": True,
+        "nasdaqLimit": int(max(0, OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT)),
+        "yahooLimit": int(max(0, OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT)),
+    }
+    fallback_stats = {
+        "symbolsScanned": 0,
+        "cboeHits": 0,
+        "nasdaqHits": 0,
+        "yahooHits": 0,
+        "noData": 0,
+        "nasdaqSkippedByLimit": 0,
+        "yahooSkippedByLimit": 0,
+    }
+
+    for symbol_idx, symbol in enumerate(symbols):
+        fallback_stats["symbolsScanned"] += 1
         options_mode = "fallback-proxy"
         options_state = "OFF"
         options_summary = None
         options_free_score = 0
         prev_opt = latest_options_flow_snapshot(symbol)
-        options_sources_attempted = ["cboe-delayed", "nasdaq-chain", "yahoo-chain"]
+        options_sources_attempted = []
+        options_sources_skipped = []
+        nasdaq_allowed = (
+            fallback_policy["nasdaqLimit"] > 0 and symbol_idx < fallback_policy["nasdaqLimit"]
+        )
+        yahoo_allowed = (
+            fallback_policy["yahooLimit"] > 0 and symbol_idx < fallback_policy["yahooLimit"]
+        )
+        symbol_fallback_policy = {
+            "index": symbol_idx,
+            "nasdaqAllowed": bool(nasdaq_allowed),
+            "yahooAllowed": bool(yahoo_allowed),
+            "nasdaqLimit": fallback_policy["nasdaqLimit"],
+            "yahooLimit": fallback_policy["yahooLimit"],
+        }
 
+        opt = None
+        options_sources_attempted.append("cboe-delayed")
         opt = fetch_cboe_options_summary(symbol)
+        if opt:
+            fallback_stats["cboeHits"] += 1
+
         if not opt:
-            opt = fetch_nasdaq_options_summary(symbol)
+            if nasdaq_allowed:
+                options_sources_attempted.append("nasdaq-chain")
+                opt = fetch_nasdaq_options_summary(symbol)
+                if opt:
+                    fallback_stats["nasdaqHits"] += 1
+            else:
+                fallback_stats["nasdaqSkippedByLimit"] += 1
+                options_sources_skipped.append("nasdaq-chain(limit)")
+
         if not opt:
-            opt = fetch_yahoo_options_summary(symbol, max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
+            if yahoo_allowed:
+                options_sources_attempted.append("yahoo-chain")
+                opt = fetch_yahoo_options_summary(symbol, max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
+                if opt:
+                    fallback_stats["yahooHits"] += 1
+            else:
+                fallback_stats["yahooSkippedByLimit"] += 1
+                options_sources_skipped.append("yahoo-chain(limit)")
 
         if opt:
             options_mode = str(opt.get("source") or "free-chain")
@@ -2124,6 +2225,8 @@ def collect_options_universe(symbols, run_ts_utc):
                 "source": options_mode,
                 "state": options_state,
                 "sourcesAttempted": options_sources_attempted,
+                "sourcesSkipped": options_sources_skipped or None,
+                "fallbackPolicy": symbol_fallback_policy,
                 "freeScore": options_free_score,
                 "callVol": opt.get("callVol"),
                 "putVol": opt.get("putVol"),
@@ -2163,24 +2266,32 @@ def collect_options_universe(symbols, run_ts_utc):
                     "runTsUtc": prior_session.get("runTsUtc"),
                     "source": prior_session.get("source"),
                 }
+            options_summary["offhoursPriorSessionAllowed"] = _allow_offhours_prior_session(options_summary)
             freeze_record = _build_frozen_session_record(options_summary, options_state)
             if options_state == "ON_FREE" and freeze_record:
                 _freeze_upsert_session(freeze_blob, symbol, freeze_record)
             store_options_flow_snapshot(symbol, f"{options_mode}:{options_state.lower()}", options_summary)
         else:
+            fallback_stats["noData"] += 1
+            missing_note = "No live options chain available on this run"
+            if options_sources_skipped:
+                missing_note = f"{missing_note}; deep fallback tiers skipped: {', '.join(options_sources_skipped)}"
             options_summary = {
                 "symbol": symbol,
                 "source": "fallback-proxy",
                 "sourcesAttempted": options_sources_attempted,
+                "sourcesSkipped": options_sources_skipped or None,
+                "fallbackPolicy": symbol_fallback_policy,
                 "state": "OFF",
                 "freeScore": 0,
                 "sourceFreshness": "unknown",
                 "sourceSessionDate": run_ts_utc.date().isoformat(),
                 "sourceAgeMinutes": None,
                 "capturedAtUtc": run_ts_utc.isoformat(),
-                "note": "No live options chain available on this run",
+                "note": missing_note,
                 "deltaVsPrevRun": {"prevTs": prev_opt.get("ts") if prev_opt else None},
             }
+            options_summary["offhoursPriorSessionAllowed"] = _allow_offhours_prior_session(options_summary)
 
         watch = _compute_options_watch_signal(symbol, options_state, options_summary)
         rows.append({
@@ -2199,6 +2310,8 @@ def collect_options_universe(symbols, run_ts_utc):
             "watchlist": [],
             "bySymbol": {},
             "notes": ["Options universe scan returned no symbols"],
+            "scanPolicy": fallback_policy,
+            "scanStats": fallback_stats,
         }
 
     def _rank_key(row):
@@ -2234,12 +2347,28 @@ def collect_options_universe(symbols, run_ts_utc):
             "trigger": watch.get("trigger"),
             "reasons": watch.get("reasons"),
             "deltaVsPriorSession": summary.get("deltaVsPriorSession"),
+            "offhoursPriorSessionAllowed": summary.get("offhoursPriorSessionAllowed"),
+            "sourcesAttempted": summary.get("sourcesAttempted"),
         })
+    notes = []
+    skipped_deep = int(fallback_stats.get("nasdaqSkippedByLimit") or 0) + int(fallback_stats.get("yahooSkippedByLimit") or 0)
+    if skipped_deep > 0:
+        notes.append(
+            f"Fallback tier caps active: Nasdaq skipped {int(fallback_stats.get('nasdaqSkippedByLimit') or 0)}, "
+            f"Yahoo skipped {int(fallback_stats.get('yahooSkippedByLimit') or 0)}."
+        )
+    if int(fallback_stats.get("noData") or 0) > 0:
+        notes.append(
+            f"No options chain found for {int(fallback_stats.get('noData') or 0)} / "
+            f"{int(fallback_stats.get('symbolsScanned') or 0)} scanned symbols."
+        )
     return {
         "primary": primary,
         "watchlist": watchlist,
         "bySymbol": {r.get("symbol"): r.get("summary") for r in rows},
-        "notes": [],
+        "notes": notes,
+        "scanPolicy": fallback_policy,
+        "scanStats": fallback_stats,
     }
 
 
@@ -2855,9 +2984,11 @@ def build_human_readable_sections(
         pcv = row.get("longDtePutCallVol")
         long_vol = row.get("longDteTotalVol")
         fresh = row.get("sourceFreshness")
+        reasons = row.get("reasons") if isinstance(row, dict) else []
+        offhours_tag = " [prior-session]" if isinstance(reasons, list) and "offhoursPriorSession" in reasons else ""
         signal = "TRIGGER" if row.get("trigger") else "observe"
         watch_lines.append(
-            f"{symbol}: {signal}, state={state}, longDTEvol={long_vol}, longDTE put/call={pcv}, freshness={fresh}"
+            f"{symbol}: {signal}{offhours_tag}, state={state}, longDTEvol={long_vol}, longDTE put/call={pcv}, freshness={fresh}"
         )
     if not watch_lines:
         watch_lines.append("No options watchlist candidates on this run.")
@@ -2884,6 +3015,7 @@ def build_human_readable_sections(
             "longDteTotalVol": "Total options volume in long-dated expiries (>= HB_OPTIONS_LONG_DTE_MIN days).",
             "longDtePutCallVol": "Long-dated put/call volume skew (>1 put-heavy, <1 call-heavy).",
             "sourceFreshness": "Feed recency label based on source as-of timestamp.",
+            "prior-session marker": "[prior-session] means off-hours prior-session data was used with a confidence penalty.",
         },
         "confidenceModel": (
             "Confidence is a weighted aggregate of options-flow, technical, macro profile, and fundamentals, "
@@ -9156,6 +9288,7 @@ def main():
     state.setdefault("universeStableRuns", 0)
     state.setdefault("optionsBucketOffsets", options_scan_bucket_defaults(0))
     state.setdefault("optionsLastWatchSymbols", [])
+    state.setdefault("optionsUniverseOffset", 0)
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
         state = {
@@ -9164,6 +9297,7 @@ def main():
             "prevConfidence": 52,
             "optionsBucketOffsets": state.get("optionsBucketOffsets", options_scan_bucket_defaults(0)),
             "optionsLastWatchSymbols": state.get("optionsLastWatchSymbols", []),
+            "optionsUniverseOffset": state.get("optionsUniverseOffset", 0),
             "universeOffsets": state.get("universeOffsets", universe_bucket_defaults(0)),
             "universeBatchSize": state.get("universeBatchSize", 8),
             "universeBucketCursor": state.get("universeBucketCursor", 0),
@@ -9182,6 +9316,9 @@ def main():
     options_primary = options_universe.get("primary") or {}
     options_watchlist = options_universe.get("watchlist") or []
     options_by_symbol = options_universe.get("bySymbol") or {}
+    options_scan_notes = options_universe.get("notes") or []
+    options_scan_policy = options_universe.get("scanPolicy") or {}
+    options_scan_stats = options_universe.get("scanStats") or {}
 
     options_mode = str(options_primary.get("mode") or "fallback-proxy")
     options_state = str(options_primary.get("state") or "OFF")
@@ -9259,6 +9396,8 @@ def main():
             "focusSymbol": focus_symbol,
             "optionsScanUniverse": options_symbols,
             "optionsScanMeta": options_scan_meta,
+            "optionsScanPolicy": options_scan_policy,
+            "optionsScanStats": options_scan_stats,
             "optionsSummary": options_summary,
             "optionsWatchlist": options_watchlist,
             "optionsUniverseBySymbol": options_by_symbol,
@@ -9269,6 +9408,8 @@ def main():
                 "Set HB_STRICT_DATA_MODE=0 only if you intentionally want degraded proxy behavior.",
             ],
         }
+        if options_scan_notes:
+            fail_payload.setdefault("notes", []).extend(options_scan_notes)
         error_written, error_write_err = write_latest_error_snapshot(fail_payload)
         if not error_written:
             fail_payload.setdefault("notes", []).append(
@@ -9395,12 +9536,14 @@ def main():
     leaders, laggards, sampled, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
+    options_offhours_prior = bool(options_summary.get("offhoursPriorSessionAllowed"))
     options_status_line = (
         f"Options[{options_primary_symbol}]: {options_state} "
-        f"(mode={options_mode}, score={options_free_score}, freshness={options_summary.get('sourceFreshness')})"
+        f"(mode={options_mode}, score={options_free_score}, freshness={options_summary.get('sourceFreshness')}, "
+        f"offhoursPrior={str(options_offhours_prior).lower()})"
     )
     data_mode_line = (
-        "Strict mode: ON (fail-fast; no degraded/fallback options data accepted)."
+        "Strict mode: ON (fail-fast; ON_FREE options required during market hours, with capped off-hours prior-session allowance)."
         if STRICT_DATA_MODE
         else "Strict mode: OFF (degraded/fallback proxy paths allowed)."
     )
@@ -9447,6 +9590,8 @@ def main():
         "optionsPrimarySymbol": options_primary_symbol,
         "optionsScanUniverse": options_symbols,
         "optionsScanMeta": options_scan_meta,
+        "optionsScanPolicy": options_scan_policy,
+        "optionsScanStats": options_scan_stats,
         "optionsSummary": options_summary,
         "optionsWatchlist": options_watchlist,
         "optionsUniverseBySymbol": options_by_symbol,
@@ -9476,6 +9621,8 @@ def main():
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }
+    if options_scan_notes:
+        out["notes"].extend(options_scan_notes)
     if options_source_health.get("status") == "ok":
         out["notes"].append(
             f"Options source health ({options_source_health.get('lookbackRuns')} runs): ON_FREE rate {int(round(100 * options_source_health.get('onFreeRate', 0.0)))}%"

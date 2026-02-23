@@ -6423,6 +6423,105 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertGreater(float(out.get("score") or 0.0), 20.0)
         self.assertIn("IWM unusual options activity", str(out.get("trigger")))
 
+    def test_compute_options_watch_signal_allows_offhours_prior_session_stale_data(self):
+        summary = {
+            "sourceFreshness": "stale",
+            "sourceAgeMinutes": 2850,
+            "capturedAtUtc": "2026-02-22T18:30:00+00:00",
+            "expiryFlow": {
+                "longDte": {"totalVol": 72000, "callVol": 19000, "putVol": 53000},
+                "longPutCallVol": 2.79,
+                "longShareVol": 0.57,
+            },
+            "deltaVsPriorSession": {"longPutVol": 26000, "longCallVol": 8000},
+        }
+        out = hr._compute_options_watch_signal("XYZ", "DEGRADED", summary)
+        self.assertEqual(out.get("bias"), "bearish")
+        self.assertIn("offhoursPriorSession", out.get("reasons") or [])
+        self.assertIn("[off-hours prior-session]", str(out.get("trigger")))
+
+    def test_strict_data_issues_allows_offhours_prior_session_when_market_closed(self):
+        old_symbols = hr.STRICT_REQUIRED_SYMBOLS
+        old_required_bars = hr.STRICT_REQUIRED_HIST_BARS
+        try:
+            hr.STRICT_REQUIRED_SYMBOLS = ("SLV",)
+            hr.STRICT_REQUIRED_HIST_BARS = 3
+            issues = hr.strict_data_issues(
+                quotes={"SLV": {"close": 75.0}},
+                hist={"SLV": [{"date": "2026-02-19", "close": 74.9}, {"date": "2026-02-20", "close": 75.1}, {"date": "2026-02-21", "close": 75.0}]},
+                data_errors=[],
+                options_state="DEGRADED",
+                options_mode="cboe-delayed",
+                options_summary={
+                    "sourceFreshness": "stale",
+                    "sourceAgeMinutes": 2900,
+                    "capturedAtUtc": "2026-02-22T18:30:00+00:00",
+                    "totalVol": 225000,
+                    "putCallVol": 1.32,
+                },
+            )
+        finally:
+            hr.STRICT_REQUIRED_SYMBOLS = old_symbols
+            hr.STRICT_REQUIRED_HIST_BARS = old_required_bars
+        self.assertNotIn("OPTIONS_STATE_NOT_ON_FREE:DEGRADED", issues)
+
+    def test_collect_options_universe_caps_deep_fallback_tiers(self):
+        old_cboe = hr.fetch_cboe_options_summary
+        old_nasdaq = hr.fetch_nasdaq_options_summary
+        old_yahoo = hr.fetch_yahoo_options_summary
+        old_latest = hr.latest_options_flow_snapshot
+        old_store = hr.store_options_flow_snapshot
+        old_nasdaq_limit = hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT
+        old_yahoo_limit = hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT
+        try:
+            hr.fetch_cboe_options_summary = lambda _symbol: None
+            hr.fetch_nasdaq_options_summary = lambda _symbol: {
+                "source": "nasdaq-chain",
+                "symbol": _symbol,
+                "chainCompleteness": 1.0,
+                "callVol": 28000,
+                "putVol": 21000,
+                "callOI": 82000,
+                "putOI": 76000,
+                "putCallVol": 0.75,
+                "oiSkew": -0.04,
+                "totalVol": 49000,
+                "totalOI": 158000,
+                "atmIvTermSlope": None,
+                "expiriesRequested": 1,
+                "expiriesAnalyzed": 1,
+                "expiryRows": [{"expiry": "260620", "callVol": 28000, "putVol": 21000, "callOI": 82000, "putOI": 76000}],
+                "cache": {"used": False, "stale": False, "ageSec": 0},
+                "sourceAsOfRaw": "Fri 04:00PM EST",
+                "sourceAsOfUtc": "2026-02-20T21:00:00+00:00",
+            }
+            hr.fetch_yahoo_options_summary = lambda _symbol, max_expiries=4: None
+            hr.latest_options_flow_snapshot = lambda _symbol: None
+            hr.store_options_flow_snapshot = lambda symbol, source, summary: True
+            hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = 1
+            hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = 0
+
+            out = hr.collect_options_universe(["AAA", "BBB"], datetime(2026, 2, 22, 18, 30, tzinfo=timezone.utc))
+        finally:
+            hr.fetch_cboe_options_summary = old_cboe
+            hr.fetch_nasdaq_options_summary = old_nasdaq
+            hr.fetch_yahoo_options_summary = old_yahoo
+            hr.latest_options_flow_snapshot = old_latest
+            hr.store_options_flow_snapshot = old_store
+            hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = old_nasdaq_limit
+            hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = old_yahoo_limit
+
+        stats = out.get("scanStats") or {}
+        self.assertEqual(int(stats.get("symbolsScanned") or 0), 2)
+        self.assertEqual(int(stats.get("nasdaqHits") or 0), 1)
+        self.assertEqual(int(stats.get("nasdaqSkippedByLimit") or 0), 1)
+        self.assertEqual(int(stats.get("yahooSkippedByLimit") or 0), 1)
+        self.assertEqual(int(stats.get("noData") or 0), 1)
+        by_symbol = out.get("bySymbol") or {}
+        self.assertIn("BBB", by_symbol)
+        skipped = (by_symbol.get("BBB") or {}).get("sourcesSkipped") or []
+        self.assertIn("nasdaq-chain(limit)", skipped)
+
     def test_build_options_scan_universe_rotates_bucket_offsets(self):
         state = {
             "optionsBucketOffsets": hr.options_scan_bucket_defaults(0),
