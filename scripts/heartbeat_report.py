@@ -114,6 +114,21 @@ OPTIONS_FLOW_LONG_DELTA_VOL_MIN = max(500, int(os.getenv("HB_OPTIONS_LONG_DELTA_
 OPTIONS_FLOW_STALE_MAX_MINUTES = max(30, int(os.getenv("HB_OPTIONS_STALE_MAX_MINUTES", "1560")))
 OPTIONS_SESSION_FREEZE_PATH = "data/options_session_freeze.json"
 OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BASELINE", True)
+OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "14")))
+OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "2")))
+OPTIONS_CONFIRMATION_TOP = max(1, int(os.getenv("HB_OPTIONS_CONFIRMATION_TOP", "3")))
+YAHOO_FUNDAMENTAL_CACHE_PATH = "data/yahoo_fundamental_cache.json"
+YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = max(300, int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_TTL_SEC", "21600")))
+YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = max(
+    YAHOO_FUNDAMENTAL_CACHE_TTL_SEC,
+    int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC", "86400")),
+)
+CONFIDENCE_COMPONENT_WEIGHTS = {
+    "optionsFlow": 0.42,
+    "technical": 0.28,
+    "macroProfile": 0.18,
+    "fundamental": 0.12,
+}
 NY_TZ = ZoneInfo("America/New_York") if ZoneInfo else timezone(timedelta(hours=-5))
 
 # Wider rotating coverage with strict timing controls
@@ -240,6 +255,65 @@ UNIVERSE_BUCKETS = {
 
 def universe_bucket_defaults(v=0):
     return {k: v for k in UNIVERSE_BUCKETS.keys()}
+
+
+def _dedupe_symbols(symbols):
+    out = []
+    seen = set()
+    for symbol in symbols or []:
+        s = str(symbol or "").strip().upper()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+def resolve_stooq_symbol(symbol):
+    s = str(symbol or "").strip().upper()
+    if not s:
+        return None
+    if s in SYMS:
+        return SYMS[s]
+    for bucket in UNIVERSE_BUCKETS.values():
+        if s in bucket:
+            return bucket[s]
+    return f"{s.lower()}.us"
+
+
+def build_options_scan_universe(base_symbols, state):
+    state = state if isinstance(state, dict) else {}
+    base = _dedupe_symbols(base_symbols)
+    recent = _dedupe_symbols(state.get("optionsLastWatchSymbols") or [])
+    offsets = state.get("optionsBucketOffsets")
+    if not isinstance(offsets, dict):
+        offsets = universe_bucket_defaults(0)
+    for bucket_name in UNIVERSE_BUCKETS.keys():
+        offsets.setdefault(bucket_name, 0)
+
+    rotated = []
+    for bucket_name, bucket in UNIVERSE_BUCKETS.items():
+        tickers = [str(t or "").strip().upper() for t in bucket.keys() if str(t or "").strip()]
+        if not tickers:
+            continue
+        off = int(offsets.get(bucket_name, 0) or 0) % len(tickers)
+        take = min(OPTIONS_SCAN_PER_BUCKET, len(tickers))
+        for i in range(take):
+            rotated.append(tickers[(off + i) % len(tickers)])
+        offsets[bucket_name] = (off + take) % len(tickers)
+
+    merged = _dedupe_symbols(recent + base + rotated)
+    if len(merged) > OPTIONS_SCAN_MAX_SYMBOLS:
+        merged = merged[:OPTIONS_SCAN_MAX_SYMBOLS]
+    state["optionsBucketOffsets"] = offsets
+    return merged, {
+        "baseSymbols": base,
+        "recentSymbols": recent[:OPTIONS_CONFIRMATION_TOP],
+        "rotatedSymbols": rotated,
+        "maxSymbols": OPTIONS_SCAN_MAX_SYMBOLS,
+        "perBucket": OPTIONS_SCAN_PER_BUCKET,
+        "selectedCount": len(merged),
+    }
 
 
 def clamp(v, lo, hi):
@@ -520,6 +594,8 @@ def load_state():
         "date": None,
         "alertsSent": 0,
         "prevConfidence": 52,
+        "optionsBucketOffsets": universe_bucket_defaults(0),
+        "optionsLastWatchSymbols": [],
         "universeOffsets": universe_bucket_defaults(0),
         "universeBatchSize": 8,
         "universeBucketCursor": 0,
@@ -2085,6 +2161,593 @@ def collect_options_universe(symbols, run_ts_utc):
         "watchlist": watchlist,
         "bySymbol": {r.get("symbol"): r.get("summary") for r in rows},
         "notes": [],
+    }
+
+
+def _load_yahoo_fundamental_cache(symbol):
+    try:
+        if not os.path.exists(YAHOO_FUNDAMENTAL_CACHE_PATH):
+            return None
+        with open(YAHOO_FUNDAMENTAL_CACHE_PATH, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+        row = blob.get(str(symbol or "").upper()) if isinstance(blob, dict) else None
+        if not isinstance(row, dict):
+            return None
+        ts = float(row.get("ts") or 0.0)
+        age = max(0.0, time.time() - ts)
+        return {"ageSec": age, "data": row.get("data")}
+    except Exception:
+        return None
+
+
+def _save_yahoo_fundamental_cache(symbol, payload):
+    if not isinstance(payload, dict):
+        return
+    key = str(symbol or "").upper()
+    if not key:
+        return
+    try:
+        os.makedirs(os.path.dirname(YAHOO_FUNDAMENTAL_CACHE_PATH), exist_ok=True)
+        blob = {}
+        if os.path.exists(YAHOO_FUNDAMENTAL_CACHE_PATH):
+            with open(YAHOO_FUNDAMENTAL_CACHE_PATH, "r", encoding="utf-8") as f:
+                maybe = json.load(f)
+                if isinstance(maybe, dict):
+                    blob = maybe
+        blob[key] = {"ts": time.time(), "data": payload}
+        with open(YAHOO_FUNDAMENTAL_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(blob, f)
+    except Exception:
+        return
+
+
+def _yahoo_raw_value(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, dict):
+        raw = v.get("raw")
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        fmt = v.get("fmt")
+        if isinstance(fmt, (int, float)):
+            return float(fmt)
+    return None
+
+
+def fetch_yahoo_fundamental_snapshot(symbol):
+    s = str(symbol or "").strip().upper()
+    if not s:
+        return None
+    cached = _load_yahoo_fundamental_cache(s)
+    if cached and cached.get("ageSec", 10**9) <= YAHOO_FUNDAMENTAL_CACHE_TTL_SEC:
+        payload = cached.get("data") or {}
+        if isinstance(payload, dict):
+            payload = dict(payload)
+            payload["cache"] = {"used": True, "stale": False, "ageSec": int(cached.get("ageSec", 0))}
+            return payload
+
+    try:
+        modules = "summaryDetail,defaultKeyStatistics,financialData,price"
+        url = (
+            f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/"
+            f"{urllib.parse.quote(s)}?modules={urllib.parse.quote(modules)}"
+        )
+        data = _json_get_with_backoff(url, timeout=18, provider="yahoo")
+        node = ((data or {}).get("quoteSummary", {}).get("result") or [None])[0]
+        if not isinstance(node, dict):
+            raise RuntimeError("empty quoteSummary result")
+
+        sd = node.get("summaryDetail") or {}
+        dk = node.get("defaultKeyStatistics") or {}
+        fd = node.get("financialData") or {}
+        pr = node.get("price") or {}
+
+        out = {
+            "symbol": s,
+            "source": "yahoo-fundamental",
+            "quoteType": (pr.get("quoteType") or pr.get("quoteTypeName")),
+            "shortName": pr.get("shortName"),
+            "capturedAtUtc": datetime.now(timezone.utc).isoformat(),
+            "metrics": {
+                "marketCap": _yahoo_raw_value(sd.get("marketCap") or pr.get("marketCap")),
+                "forwardPE": _yahoo_raw_value(sd.get("forwardPE") or dk.get("forwardPE")),
+                "trailingPE": _yahoo_raw_value(sd.get("trailingPE") or dk.get("trailingPE")),
+                "priceToBook": _yahoo_raw_value(sd.get("priceToBook") or dk.get("priceToBook")),
+                "profitMargins": _yahoo_raw_value(fd.get("profitMargins")),
+                "returnOnEquity": _yahoo_raw_value(fd.get("returnOnEquity")),
+                "debtToEquity": _yahoo_raw_value(fd.get("debtToEquity")),
+                "quickRatio": _yahoo_raw_value(fd.get("quickRatio")),
+                "currentRatio": _yahoo_raw_value(fd.get("currentRatio")),
+            },
+            "cache": {"used": False, "stale": False, "ageSec": 0},
+        }
+        _save_yahoo_fundamental_cache(s, out)
+        return out
+    except Exception:
+        if cached and cached.get("ageSec", 10**9) <= YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC:
+            payload = cached.get("data") or {}
+            if isinstance(payload, dict):
+                payload = dict(payload)
+                payload["cache"] = {"used": True, "stale": True, "ageSec": int(cached.get("ageSec", 0))}
+                return payload
+        return None
+
+
+def score_fundamental_snapshot(snapshot):
+    neutral = {
+        "status": "unavailable",
+        "score": 50.0,
+        "quality": 0.30,
+        "coverage": 0.0,
+        "reasons": ["fundamental-data-missing"],
+    }
+    if not isinstance(snapshot, dict):
+        return neutral
+
+    symbol = str(snapshot.get("symbol") or "").upper()
+    quote_type = str(snapshot.get("quoteType") or "").lower()
+    etf_like = {
+        "SLV", "SPY", "QQQ", "IWM", "GLD", "TLT", "UUP", "UDN", "VIXY",
+        "IWV", "XLF", "XLE", "XLV", "XLI", "XLB", "SMH", "SOXX", "GDX", "GDXJ", "SIL",
+    }
+    if quote_type in {"etf", "fund"} or symbol in etf_like:
+        return {
+            "status": "not-applicable-etf",
+            "score": 50.0,
+            "quality": 0.35,
+            "coverage": 0.0,
+            "reasons": ["fundamental-model-skipped-for-etf"],
+        }
+
+    m = snapshot.get("metrics") if isinstance(snapshot.get("metrics"), dict) else {}
+    score = 50.0
+    checks = 0
+    reasons = []
+
+    margin = m.get("profitMargins")
+    if isinstance(margin, (int, float)):
+        checks += 1
+        if margin >= 0.18:
+            score += 10
+            reasons.append("strong-profit-margins")
+        elif margin >= 0.10:
+            score += 6
+            reasons.append("healthy-profit-margins")
+        elif margin < 0.0:
+            score -= 12
+            reasons.append("negative-profit-margins")
+        elif margin < 0.05:
+            score -= 5
+            reasons.append("thin-profit-margins")
+
+    roe = m.get("returnOnEquity")
+    if isinstance(roe, (int, float)):
+        checks += 1
+        if roe >= 0.18:
+            score += 9
+            reasons.append("high-roe")
+        elif roe >= 0.10:
+            score += 5
+            reasons.append("solid-roe")
+        elif roe < 0.0:
+            score -= 9
+            reasons.append("negative-roe")
+
+    debt = m.get("debtToEquity")
+    if isinstance(debt, (int, float)):
+        checks += 1
+        if debt <= 80:
+            score += 7
+            reasons.append("conservative-leverage")
+        elif debt <= 150:
+            score += 3
+            reasons.append("manageable-leverage")
+        elif debt >= 260:
+            score -= 8
+            reasons.append("elevated-leverage")
+
+    quick = m.get("quickRatio")
+    if isinstance(quick, (int, float)):
+        checks += 1
+        if quick >= 1.2:
+            score += 6
+            reasons.append("strong-liquidity")
+        elif quick < 0.8:
+            score -= 6
+            reasons.append("tight-liquidity")
+
+    pe = m.get("forwardPE") if isinstance(m.get("forwardPE"), (int, float)) else m.get("trailingPE")
+    if isinstance(pe, (int, float)):
+        checks += 1
+        if 5 <= pe <= 35:
+            score += 4
+            reasons.append("reasonable-pe")
+        elif pe > 60:
+            score -= 6
+            reasons.append("stretched-pe")
+        elif pe <= 0:
+            score -= 5
+            reasons.append("non-positive-pe")
+
+    pb = m.get("priceToBook")
+    if isinstance(pb, (int, float)):
+        checks += 1
+        if 0 < pb <= 6:
+            score += 3
+            reasons.append("reasonable-price-to-book")
+        elif pb > 12:
+            score -= 4
+            reasons.append("high-price-to-book")
+
+    coverage = checks / 6.0
+    quality = clamp(0.30 + (0.70 * coverage), 0.30, 1.0)
+    status = "ok" if checks > 0 else "insufficient-data"
+    if checks == 0:
+        reasons.append("fundamental-fields-unavailable")
+
+    return {
+        "status": status,
+        "score": float(clamp(score, 25.0, 85.0)),
+        "quality": float(quality),
+        "coverage": round(coverage, 3),
+        "reasons": reasons,
+    }
+
+
+def collect_fundamental_confirmations(symbols, max_symbols=OPTIONS_CONFIRMATION_TOP):
+    selected = _dedupe_symbols(symbols)[: max(1, int(max_symbols))]
+    rows = []
+    for symbol in selected:
+        snap = fetch_yahoo_fundamental_snapshot(symbol)
+        scored = score_fundamental_snapshot(snap)
+        rows.append({
+            "symbol": symbol,
+            "status": scored.get("status"),
+            "score": round(float(scored.get("score") or 50.0), 2),
+            "quality": round(float(scored.get("quality") or 0.30), 3),
+            "coverage": round(float(scored.get("coverage") or 0.0), 3),
+            "reasons": scored.get("reasons") or [],
+            "metrics": (snap or {}).get("metrics") if isinstance(snap, dict) else {},
+            "source": (snap or {}).get("source") if isinstance(snap, dict) else None,
+            "cache": (snap or {}).get("cache") if isinstance(snap, dict) else None,
+        })
+
+    if not rows:
+        return {
+            "symbols": [],
+            "rows": [],
+            "aggregateScore": 50.0,
+            "aggregateQuality": 0.30,
+            "status": "unavailable",
+        }
+
+    w_sum = 0.0
+    s_sum = 0.0
+    for row in rows:
+        w = clamp(float(row.get("quality") or 0.30), 0.20, 1.0)
+        s = float(row.get("score") or 50.0)
+        w_sum += w
+        s_sum += (s * w)
+    aggregate_score = (s_sum / max(1e-9, w_sum))
+    aggregate_quality = statistics.fmean([float(r.get("quality") or 0.30) for r in rows])
+    aggregate_status = "ok" if any(r.get("status") == "ok" for r in rows) else "limited"
+    return {
+        "symbols": selected,
+        "rows": rows,
+        "aggregateScore": round(float(clamp(aggregate_score, 30.0, 80.0)), 2),
+        "aggregateQuality": round(float(clamp(aggregate_quality, 0.30, 1.0)), 3),
+        "status": aggregate_status,
+    }
+
+
+def fetch_symbol_technical_snapshot(symbol):
+    sym = str(symbol or "").strip().upper()
+    stooq_symbol = resolve_stooq_symbol(sym)
+    if not stooq_symbol:
+        return None
+    quote = None
+    daily = []
+    try:
+        quote = parse_quote(stooq_symbol, timeout=1.8)
+    except Exception:
+        quote = None
+    try:
+        daily = parse_daily(stooq_symbol, timeout=2.6)
+    except Exception:
+        daily = []
+    if not quote and not daily:
+        return None
+
+    closes = [x.get("close") for x in daily if isinstance(x.get("close"), (int, float))]
+    vols = [x.get("volume") for x in daily if isinstance(x.get("volume"), (int, float))]
+    close = quote.get("close") if isinstance(quote, dict) else (closes[-1] if closes else None)
+    open_px = quote.get("open") if isinstance(quote, dict) else None
+    r1 = pct(close, open_px) if isinstance(close, (int, float)) and isinstance(open_px, (int, float)) and open_px else None
+    r5 = None
+    if len(closes) >= 6 and closes[-6]:
+        r5 = pct(closes[-1], closes[-6])
+    sma20 = statistics.fmean(closes[-20:]) if len(closes) >= 20 else None
+    sma50 = statistics.fmean(closes[-50:]) if len(closes) >= 50 else None
+    vol_ratio20 = None
+    if isinstance(quote, dict) and isinstance(quote.get("volume"), (int, float)) and len(vols) >= 21:
+        base = [v for v in vols[-21:-1] if isinstance(v, (int, float))]
+        if base:
+            avg20 = statistics.fmean(base)
+            if avg20 > 0:
+                vol_ratio20 = float(quote["volume"]) / float(avg20)
+    return {
+        "symbol": sym,
+        "stooqSymbol": stooq_symbol,
+        "close": close,
+        "r1Pct": r1,
+        "r5Pct": r5,
+        "sma20": sma20,
+        "sma50": sma50,
+        "volumeRatio20": vol_ratio20,
+        "bars": len(closes),
+    }
+
+
+def compute_technical_confirmation(triggers, focus_symbol, options_watchlist):
+    t = [str(x) for x in (triggers or [])]
+    trigger_text = " | ".join(t).lower()
+    options_hits = sum(1 for x in t if "unusual options activity" in str(x).lower())
+    fib_hits = sum(1 for x in t if "fib" in str(x).lower())
+    vol_hits = sum(1 for x in t if "volume anomaly" in str(x).lower())
+    corr_hits = sum(1 for x in t if "corr break" in str(x).lower())
+    regime_hits = sum(1 for x in t if "vol regime shift" in str(x).lower())
+
+    score = 48.0
+    score += min(20.0, options_hits * 8.0)
+    score += min(14.0, fib_hits * 6.0)
+    score += min(10.0, vol_hits * 5.0)
+    score += min(8.0, corr_hits * 4.0)
+    score += min(8.0, regime_hits * 4.0)
+
+    watch_with_trigger = sum(1 for row in (options_watchlist or []) if row.get("trigger"))
+    score += min(8.0, watch_with_trigger * 3.0)
+    snapshot = fetch_symbol_technical_snapshot(focus_symbol)
+    coverage = 0.0
+    if isinstance(snapshot, dict):
+        coverage += 0.45
+        close = snapshot.get("close")
+        sma20 = snapshot.get("sma20")
+        sma50 = snapshot.get("sma50")
+        r1 = snapshot.get("r1Pct")
+        v20 = snapshot.get("volumeRatio20")
+        if isinstance(close, (int, float)) and isinstance(sma20, (int, float)):
+            coverage += 0.20
+            if close > sma20:
+                score += 6.0
+            else:
+                score -= 5.0
+        if isinstance(sma20, (int, float)) and isinstance(sma50, (int, float)):
+            coverage += 0.20
+            if sma20 > sma50:
+                score += 5.0
+            else:
+                score -= 4.0
+        if isinstance(r1, (int, float)):
+            coverage += 0.10
+            if abs(float(r1)) >= 1.25:
+                score += 3.0
+        if isinstance(v20, (int, float)):
+            coverage += 0.05
+            if float(v20) >= 1.5:
+                score += 4.0
+
+    quality = clamp(0.42 + (0.58 * clamp(coverage, 0.0, 1.0)), 0.42, 1.0)
+    if "no high-confidence trigger detected" in trigger_text:
+        score -= 4.0
+    return {
+        "score": round(float(clamp(score, 25.0, 90.0)), 2),
+        "quality": round(float(quality), 3),
+        "snapshot": snapshot,
+        "triggerBreakdown": {
+            "options": options_hits,
+            "fib": fib_hits,
+            "volume": vol_hits,
+            "correlation": corr_hits,
+            "volatility": regime_hits,
+            "watchTriggeredSymbols": watch_with_trigger,
+        },
+    }
+
+
+def compute_macro_profile_confirmation(mp, quotes, hist):
+    score = 50.0
+    coverage = 0.0
+    reasons = []
+    spy = quotes.get("SPY") if isinstance(quotes, dict) else None
+    if isinstance(mp, dict) and isinstance(spy, dict) and isinstance(spy.get("close"), (int, float)):
+        close = float(spy["close"])
+        val = mp.get("val")
+        vah = mp.get("vah")
+        poc = mp.get("poc")
+        if isinstance(val, (int, float)) and isinstance(vah, (int, float)):
+            coverage += 0.40
+            if close > float(vah):
+                score += 11.0
+                reasons.append("spy-above-value-area")
+            elif close < float(val):
+                score -= 11.0
+                reasons.append("spy-below-value-area")
+            else:
+                score += 3.0
+                reasons.append("spy-inside-value-area")
+        if isinstance(poc, (int, float)):
+            coverage += 0.15
+            dist = abs(close - float(poc)) / max(1e-9, abs(float(poc)))
+            if dist <= 0.01:
+                score += 2.0
+                reasons.append("spy-near-poc")
+
+    spy_hist = hist.get("SPY") if isinstance(hist, dict) else []
+    closes = [x.get("close") for x in (spy_hist or []) if isinstance(x.get("close"), (int, float))]
+    if len(closes) >= 61:
+        coverage += 0.30
+        r = returns(closes)
+        if len(r) >= 60:
+            rv20 = statistics.pstdev(r[-20:]) * math.sqrt(252) * 100
+            rv60 = statistics.pstdev(r[-60:]) * math.sqrt(252) * 100
+            if rv20 > (rv60 * 1.25):
+                score -= 8.0
+                reasons.append("volatility-expanding")
+            elif rv20 < (rv60 * 0.90):
+                score += 5.0
+                reasons.append("volatility-normalizing")
+
+    uup = quotes.get("UUP") if isinstance(quotes, dict) else None
+    tlt = quotes.get("TLT") if isinstance(quotes, dict) else None
+    if isinstance(uup, dict) and isinstance(tlt, dict):
+        coverage += 0.15
+        uup_r1 = pct(float(uup["close"]), float(uup["open"])) if uup.get("open") else 0.0
+        tlt_r1 = pct(float(tlt["close"]), float(tlt["open"])) if tlt.get("open") else 0.0
+        if uup_r1 > 0.7 and tlt_r1 > 0.7:
+            score -= 5.0
+            reasons.append("risk-off-cross-asset-bid")
+        elif uup_r1 < -0.5 and tlt_r1 < -0.5:
+            score += 4.0
+            reasons.append("risk-on-cross-asset")
+
+    quality = clamp(0.38 + (0.62 * clamp(coverage, 0.0, 1.0)), 0.38, 1.0)
+    return {
+        "score": round(float(clamp(score, 25.0, 88.0)), 2),
+        "quality": round(float(quality), 3),
+        "coverage": round(float(clamp(coverage, 0.0, 1.0)), 3),
+        "reasons": reasons,
+    }
+
+
+def compute_options_flow_component(options_state, options_summary, options_watchlist):
+    summary = options_summary if isinstance(options_summary, dict) else {}
+    watch = options_watchlist if isinstance(options_watchlist, list) else []
+    free_score = float(summary.get("freeScore") or 0.0)
+    top_anomaly = 0.0
+    triggered = 0
+    fresh = 0
+    for row in watch:
+        a = row.get("anomalyScore")
+        if isinstance(a, (int, float)):
+            top_anomaly = max(top_anomaly, float(a))
+        if row.get("trigger"):
+            triggered += 1
+        if str(row.get("sourceFreshness") or "").lower() == "fresh":
+            fresh += 1
+    freshness = str(summary.get("sourceFreshness") or "").lower()
+    score = (free_score * 0.58) + (top_anomaly * 0.65) + (min(triggered, 3) * 6.0)
+    if freshness == "stale":
+        score -= 8.0
+    elif freshness == "fresh":
+        score += 5.0
+    if options_state != "ON_FREE":
+        score -= 7.0
+    quality = 1.0 if options_state == "ON_FREE" else 0.70 if options_state == "DEGRADED" else 0.42
+    if freshness == "stale":
+        quality *= 0.82
+    if watch:
+        quality *= clamp(0.78 + (0.22 * (fresh / max(1, len(watch)))), 0.72, 1.0)
+    return {
+        "score": round(float(clamp(score, 20.0, 92.0)), 2),
+        "quality": round(float(clamp(quality, 0.35, 1.0)), 3),
+        "topAnomaly": round(top_anomaly, 2),
+        "triggeredSymbols": triggered,
+        "freshSymbols": fresh,
+        "watchlistSize": len(watch),
+    }
+
+
+def compute_confidence_composite(
+    *,
+    triggers,
+    focus_symbol,
+    options_state,
+    options_summary,
+    options_watchlist,
+    quotes,
+    hist,
+    mp,
+    data_errors,
+):
+    options_component = compute_options_flow_component(options_state, options_summary, options_watchlist)
+    technical_component = compute_technical_confirmation(triggers, focus_symbol, options_watchlist)
+    macro_component = compute_macro_profile_confirmation(mp, quotes, hist)
+
+    focus_candidates = [focus_symbol]
+    focus_candidates.extend(
+        row.get("symbol")
+        for row in (options_watchlist or [])
+        if row.get("trigger")
+    )
+    if not any(row.get("trigger") for row in (options_watchlist or [])):
+        focus_candidates.extend(row.get("symbol") for row in (options_watchlist or [])[:OPTIONS_CONFIRMATION_TOP])
+    fundamental = collect_fundamental_confirmations(focus_candidates, max_symbols=OPTIONS_CONFIRMATION_TOP)
+    fundamental_component = {
+        "score": float(fundamental.get("aggregateScore") or 50.0),
+        "quality": float(fundamental.get("aggregateQuality") or 0.30),
+        "status": fundamental.get("status"),
+        "rows": fundamental.get("rows") or [],
+    }
+
+    components = {
+        "optionsFlow": options_component,
+        "technical": technical_component,
+        "macroProfile": macro_component,
+        "fundamental": fundamental_component,
+    }
+
+    effective_weights = {}
+    weighted_sum = 0.0
+    weight_sum = 0.0
+    component_rows = []
+    for name, base_weight in CONFIDENCE_COMPONENT_WEIGHTS.items():
+        comp = components.get(name) or {}
+        quality = clamp(float(comp.get("quality") or 0.35), 0.25, 1.0)
+        score = float(comp.get("score") or 50.0)
+        eff_w = float(base_weight) * quality
+        effective_weights[name] = eff_w
+        weight_sum += eff_w
+        weighted_sum += (score * eff_w)
+        component_rows.append({
+            "name": name,
+            "score": round(score, 2),
+            "quality": round(quality, 3),
+            "baseWeight": round(float(base_weight), 3),
+            "effectiveWeight": round(float(eff_w), 3),
+        })
+    pre_penalty = weighted_sum / max(1e-9, weight_sum)
+
+    penalties = []
+    if options_state != "ON_FREE":
+        penalties.append({"name": "options_state_penalty", "points": -4.0})
+    if data_errors:
+        penalties.append({"name": "data_error_penalty", "points": -min(8.0, len(data_errors) * 2.0)})
+    if not triggers:
+        penalties.append({"name": "no_trigger_penalty", "points": -3.0})
+    stale_watch = sum(1 for row in (options_watchlist or []) if str(row.get("sourceFreshness") or "").lower() == "stale")
+    if stale_watch > 0:
+        penalties.append({"name": "stale_watchlist_penalty", "points": -min(4.0, stale_watch * 1.5)})
+
+    post_penalty = pre_penalty + sum(float(p.get("points") or 0.0) for p in penalties)
+    raw_conf = int(clamp(round(post_penalty), 40, 85))
+    return raw_conf, {
+        "status": "ok",
+        "weights": {k: round(float(v), 3) for k, v in CONFIDENCE_COMPONENT_WEIGHTS.items()},
+        "components": component_rows,
+        "prePenaltyScore": round(float(pre_penalty), 2),
+        "penalties": penalties,
+        "preCalibrationConfidence": raw_conf,
+        "fundamental": fundamental,
+        "technical": {
+            "focusSymbol": focus_symbol,
+            "snapshot": technical_component.get("snapshot"),
+            "triggerBreakdown": technical_component.get("triggerBreakdown"),
+        },
+        "macroProfile": {
+            "summary": macro_component,
+            "marketProfileSPY": mp,
+        },
+        "optionsFlow": options_component,
     }
 
 
@@ -8330,8 +8993,33 @@ def main():
     if mp:
         drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
+    state = load_state()
+    state.setdefault("universeBucketFailStreak", universe_bucket_defaults(0))
+    state.setdefault("universeStableRuns", 0)
+    state.setdefault("optionsBucketOffsets", universe_bucket_defaults(0))
+    state.setdefault("optionsLastWatchSymbols", [])
+    today = datetime.now().strftime("%Y-%m-%d")
+    if state.get("date") != today:
+        state = {
+            "date": today,
+            "alertsSent": 0,
+            "prevConfidence": 52,
+            "optionsBucketOffsets": state.get("optionsBucketOffsets", universe_bucket_defaults(0)),
+            "optionsLastWatchSymbols": state.get("optionsLastWatchSymbols", []),
+            "universeOffsets": state.get("universeOffsets", universe_bucket_defaults(0)),
+            "universeBatchSize": state.get("universeBatchSize", 8),
+            "universeBucketCursor": state.get("universeBucketCursor", 0),
+            "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
+            "universeBudgetPressure": state.get("universeBudgetPressure", 0),
+            "universeBucketFailStreak": state.get("universeBucketFailStreak", universe_bucket_defaults(0)),
+            "universeLastAlloc": state.get("universeLastAlloc", universe_bucket_defaults(0)),
+            "universeStableRuns": state.get("universeStableRuns", 0),
+            "universeDeepenCap": state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT),
+            "universeBucketStarvation": state.get("universeBucketStarvation", universe_bucket_defaults(0.0)),
+        }
+
     run_ts_utc = datetime.now(timezone.utc)
-    options_symbols = OPTIONS_FLOW_SYMBOLS or ("SLV",)
+    options_symbols, options_scan_meta = build_options_scan_universe(OPTIONS_FLOW_SYMBOLS or ("SLV",), state)
     options_universe = collect_options_universe(options_symbols, run_ts_utc)
     options_primary = options_universe.get("primary") or {}
     options_watchlist = options_universe.get("watchlist") or []
@@ -8347,6 +9035,17 @@ def main():
         if row.get("trigger"):
             focus_symbol = str(row.get("symbol") or options_primary_symbol)
             break
+    triggered_watch_symbols = [
+        str(row.get("symbol") or "").upper()
+        for row in options_watchlist
+        if row.get("trigger")
+    ]
+    if triggered_watch_symbols:
+        state["optionsLastWatchSymbols"] = _dedupe_symbols(triggered_watch_symbols)[:OPTIONS_CONFIRMATION_TOP]
+    else:
+        state["optionsLastWatchSymbols"] = _dedupe_symbols(
+            [row.get("symbol") for row in options_watchlist[:OPTIONS_CONFIRMATION_TOP]]
+        )[:OPTIONS_CONFIRMATION_TOP]
 
     if not options_summary:
         options_summary = {
@@ -8400,6 +9099,8 @@ def main():
             "optionsMode": options_mode,
             "optionsPrimarySymbol": options_primary_symbol,
             "focusSymbol": focus_symbol,
+            "optionsScanUniverse": options_symbols,
+            "optionsScanMeta": options_scan_meta,
             "optionsSummary": options_summary,
             "optionsWatchlist": options_watchlist,
             "optionsUniverseBySymbol": options_by_symbol,
@@ -8419,18 +9120,21 @@ def main():
         sys.exit(STRICT_FAIL_EXIT_CODE)
 
     paid_data_gaps = []
-    raw_conf = 50 + min(30, len(triggers) * 7)
-    if slv and slv["close"] < FIB["slv_down_50"]:
-        raw_conf += 4
-    if any("Vol regime shift" in t for t in triggers):
-        raw_conf += 3
     if options_state != "ON_FREE":
-        raw_conf -= 5
         paid_data_gaps.append("Options flow quality limited (proxy/fallback or degraded free chain). Cross-check with additional free sources before acting.")
     if data_errors:
-        raw_conf -= min(6, len(data_errors) * 2)
         paid_data_gaps.append("Data continuity incomplete on some symbols; re-run and verify against alternate free feeds.")
-    raw_conf = int(clamp(raw_conf, 40, 85))
+    raw_conf, confidence_composite = compute_confidence_composite(
+        triggers=triggers,
+        focus_symbol=focus_symbol,
+        options_state=options_state,
+        options_summary=options_summary,
+        options_watchlist=options_watchlist,
+        quotes=quotes,
+        hist=hist,
+        mp=mp,
+        data_errors=data_errors,
+    )
 
     # SQLite-backed confidence calibration + runtime tuning from recent history
     cal_meta = {"status": "db-unavailable"}
@@ -8443,27 +9147,6 @@ def main():
         raw_conf, cal_meta = apply_confidence_calibration(raw_conf, cal, cal_rows)
     except Exception as e:
         cal_meta = {"status": "error", "error": _err_text(e)}
-
-    state = load_state()
-    state.setdefault("universeBucketFailStreak", universe_bucket_defaults(0))
-    state.setdefault("universeStableRuns", 0)
-    today = datetime.now().strftime("%Y-%m-%d")
-    if state.get("date") != today:
-        state = {
-            "date": today,
-            "alertsSent": 0,
-            "prevConfidence": 52,
-            "universeOffsets": state.get("universeOffsets", universe_bucket_defaults(0)),
-            "universeBatchSize": state.get("universeBatchSize", 8),
-            "universeBucketCursor": state.get("universeBucketCursor", 0),
-            "universeTimeoutStreak": state.get("universeTimeoutStreak", 0),
-            "universeBudgetPressure": state.get("universeBudgetPressure", 0),
-            "universeBucketFailStreak": state.get("universeBucketFailStreak", universe_bucket_defaults(0)),
-            "universeLastAlloc": state.get("universeLastAlloc", universe_bucket_defaults(0)),
-            "universeStableRuns": state.get("universeStableRuns", 0),
-            "universeDeepenCap": state.get("universeDeepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT),
-            "universeBucketStarvation": state.get("universeBucketStarvation", universe_bucket_defaults(0.0)),
-        }
 
     state["universeBatchCeiling"] = runtime_tuning.get("batchCeiling", UNIVERSE_BATCH_CEILING_DEFAULT)
     state["universeDeepenCap"] = runtime_tuning.get("deepenCap", UNIVERSE_DAILY_DEEPEN_LIMIT)
@@ -8492,6 +9175,8 @@ def main():
     prev_conf = state.get("prevConfidence", 52)
     conf = round(prev_conf * 0.72 + raw_conf * 0.28)
     state["prevConfidence"] = conf
+    confidence_composite["postCalibrationConfidence"] = int(raw_conf)
+    confidence_composite["smoothedConfidence"] = int(conf)
 
     light = "Bear" if len(triggers) >= 3 else "Neutral"
 
@@ -8499,6 +9184,19 @@ def main():
     if slv:
         top.append(f"SLV close {slv['close']:.2f} vs fib 50% {FIB['slv_down_50']:.2f}")
     top.extend(drivers[:2])
+    component_map = {
+        str(row.get("name")): row
+        for row in (confidence_composite.get("components") or [])
+        if isinstance(row, dict)
+    }
+    if component_map and len(top) < 3:
+        top.append(
+            "Composite confidence inputs "
+            f"O:{component_map.get('optionsFlow', {}).get('score')} "
+            f"T:{component_map.get('technical', {}).get('score')} "
+            f"M:{component_map.get('macroProfile', {}).get('score')} "
+            f"F:{component_map.get('fundamental', {}).get('score')}"
+        )
     while len(top) < 3:
         top.append("No high-confidence trigger detected")
 
@@ -8579,6 +9277,8 @@ def main():
         "optionsState": options_state,
         "optionsFreeScore": options_free_score,
         "optionsPrimarySymbol": options_primary_symbol,
+        "optionsScanUniverse": options_symbols,
+        "optionsScanMeta": options_scan_meta,
         "optionsSummary": options_summary,
         "optionsWatchlist": options_watchlist,
         "optionsUniverseBySymbol": options_by_symbol,
@@ -8597,11 +9297,12 @@ def main():
         "alertGate": {"baseGate": base_gate, "rule": "trigger_count>=2 and confidence>=55 unless CRITICAL"},
         "dataGaps": paid_data_gaps,
         "paidDataGaps": paid_data_gaps,
+        "confidenceComposite": confidence_composite,
         "confidenceCalibration": cal_meta,
         "notes": [
             options_status_line,
             data_mode_line,
-            f"Options universe scanned: {', '.join(options_symbols)}",
+            f"Options wide-net scan ({len(options_symbols)} symbols) then watchlist whittle: {', '.join(options_symbols)}",
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }

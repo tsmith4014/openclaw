@@ -11,6 +11,7 @@
 /data/scorecard_weekly.json
 /data/walkforward_latest.json
 /data/options_session_freeze.json
+/data/yahoo_fundamental_cache.json
 /data/alert_outcome_log.csv
 /memory/heartbeat-state.json
 /scripts/__pycache__/

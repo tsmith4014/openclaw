@@ -6423,6 +6423,101 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertGreater(float(out.get("score") or 0.0), 20.0)
         self.assertIn("IWM unusual options activity", str(out.get("trigger")))
 
+    def test_build_options_scan_universe_rotates_bucket_offsets(self):
+        state = {
+            "optionsBucketOffsets": hr.universe_bucket_defaults(0),
+            "optionsLastWatchSymbols": ["NVDA", "AAPL"],
+        }
+        symbols, meta = hr.build_options_scan_universe(("SLV", "SPY"), state)
+        self.assertIn("NVDA", symbols)
+        self.assertIn("SLV", symbols)
+        self.assertLessEqual(len(symbols), hr.OPTIONS_SCAN_MAX_SYMBOLS)
+        self.assertEqual(meta.get("perBucket"), hr.OPTIONS_SCAN_PER_BUCKET)
+        self.assertIn("SPX", state.get("optionsBucketOffsets", {}))
+        self.assertGreaterEqual(state["optionsBucketOffsets"]["SPX"], 0)
+
+    def test_score_fundamental_snapshot_handles_etf_and_equity(self):
+        etf = hr.score_fundamental_snapshot({
+            "symbol": "SPY",
+            "quoteType": "ETF",
+            "metrics": {},
+        })
+        self.assertEqual(etf.get("status"), "not-applicable-etf")
+        self.assertEqual(etf.get("score"), 50.0)
+
+        equity = hr.score_fundamental_snapshot({
+            "symbol": "NVDA",
+            "quoteType": "EQUITY",
+            "metrics": {
+                "profitMargins": 0.22,
+                "returnOnEquity": 0.30,
+                "debtToEquity": 35.0,
+                "quickRatio": 1.6,
+                "forwardPE": 28.0,
+                "priceToBook": 9.0,
+            },
+        })
+        self.assertEqual(equity.get("status"), "ok")
+        self.assertGreater(float(equity.get("score") or 0.0), 60.0)
+        self.assertGreater(float(equity.get("quality") or 0.0), 0.5)
+
+    def test_compute_confidence_composite_aggregates_components(self):
+        old_fetch_tech = hr.fetch_symbol_technical_snapshot
+        old_collect_fund = hr.collect_fundamental_confirmations
+        try:
+            hr.fetch_symbol_technical_snapshot = lambda _sym: {
+                "symbol": "NVDA",
+                "close": 100.0,
+                "sma20": 98.0,
+                "sma50": 95.0,
+                "r1Pct": 1.4,
+                "volumeRatio20": 1.8,
+            }
+            hr.collect_fundamental_confirmations = lambda symbols, max_symbols=3: {
+                "symbols": list(symbols)[:max_symbols],
+                "rows": [{"symbol": "NVDA", "status": "ok", "score": 68.0, "quality": 0.85}],
+                "aggregateScore": 68.0,
+                "aggregateQuality": 0.85,
+                "status": "ok",
+            }
+            hist = {
+                "SPY": [{"close": 500.0 + i, "volume": 1_000_000 + (i * 1000)} for i in range(80)],
+            }
+            quotes = {
+                "SPY": {"open": 510.0, "close": 513.0},
+                "UUP": {"open": 28.0, "close": 27.7},
+                "TLT": {"open": 91.0, "close": 90.5},
+            }
+            watch = [{
+                "symbol": "NVDA",
+                "anomalyScore": 31.0,
+                "trigger": "NVDA unusual options activity (long-dated): call-side skew (put/call vol skew 0.66) with long-dated volume 90000",
+                "sourceFreshness": "fresh",
+            }]
+            raw_conf, meta = hr.compute_confidence_composite(
+                triggers=["NVDA unusual options activity (long-dated): call-side skew", "Vol regime shift proxy: SPY RV20 20.0% > 1.25x RV60 15.0%"],
+                focus_symbol="NVDA",
+                options_state="ON_FREE",
+                options_summary={"freeScore": 83, "sourceFreshness": "fresh"},
+                options_watchlist=watch,
+                quotes=quotes,
+                hist=hist,
+                mp={"poc": 505.0, "val": 500.0, "vah": 510.0},
+                data_errors=[],
+            )
+        finally:
+            hr.fetch_symbol_technical_snapshot = old_fetch_tech
+            hr.collect_fundamental_confirmations = old_collect_fund
+
+        self.assertGreaterEqual(raw_conf, 40)
+        self.assertLessEqual(raw_conf, 85)
+        names = {row.get("name") for row in (meta.get("components") or [])}
+        self.assertIn("optionsFlow", names)
+        self.assertIn("technical", names)
+        self.assertIn("macroProfile", names)
+        self.assertIn("fundamental", names)
+        self.assertIn("preCalibrationConfidence", meta)
+
     def test_reason_codes_drive_signal_bucket_selection(self):
         codes = hr.build_reason_codes(
             ["SLV unusual options activity: put volume jump +25000 vs prior scan"],
