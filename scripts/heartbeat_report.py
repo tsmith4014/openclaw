@@ -495,8 +495,8 @@ def load_state():
         if os.path.exists(STATE_PATH):
             with open(STATE_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[heartbeat] state load warning: {_err_text(e)}", file=sys.stderr)
     return {
         "date": None,
         "alertsSent": 0,
