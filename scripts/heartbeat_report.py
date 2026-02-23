@@ -15,6 +15,10 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None
 
 STOOQ_QUOTE = "https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
 STOOQ_DAILY = "https://stooq.com/q/d/l/?s={sym}&i=d"
@@ -96,6 +100,21 @@ YAHOO_OPTIONS_MAX_EXPIRIES = max(1, int(os.getenv("HB_YAHOO_MAX_EXPIRIES", "2"))
 YAHOO_OPTIONS_CACHE_PATH = "data/yahoo_options_cache.json"
 YAHOO_OPTIONS_CACHE_TTL_SEC = max(60, int(os.getenv("HB_YAHOO_CACHE_TTL_SEC", "900")))
 YAHOO_OPTIONS_CACHE_STALE_MAX_SEC = max(YAHOO_OPTIONS_CACHE_TTL_SEC, int(os.getenv("HB_YAHOO_CACHE_STALE_MAX_SEC", "21600")))
+OPTIONS_FLOW_SYMBOLS = tuple(
+    s.strip().upper()
+    for s in (os.getenv("HB_OPTIONS_SYMBOLS", "SLV,SPY,QQQ,IWM,GLD,TLT,UUP") or "").split(",")
+    if s.strip()
+)
+OPTIONS_FLOW_WATCHLIST_MAX = max(1, int(os.getenv("HB_OPTIONS_WATCHLIST_MAX", "6")))
+OPTIONS_FLOW_LONG_DTE_MIN = max(21, int(os.getenv("HB_OPTIONS_LONG_DTE_MIN", "60")))
+OPTIONS_FLOW_LONG_TOTAL_VOL_MIN = max(1000, int(os.getenv("HB_OPTIONS_LONG_TOTAL_VOL_MIN", "30000")))
+OPTIONS_FLOW_LONG_PUTCALL_BEARISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BEARISH", "1.35"))
+OPTIONS_FLOW_LONG_PUTCALL_BULLISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BULLISH", "0.74"))
+OPTIONS_FLOW_LONG_DELTA_VOL_MIN = max(500, int(os.getenv("HB_OPTIONS_LONG_DELTA_VOL_MIN", "15000")))
+OPTIONS_FLOW_STALE_MAX_MINUTES = max(30, int(os.getenv("HB_OPTIONS_STALE_MAX_MINUTES", "1560")))
+OPTIONS_SESSION_FREEZE_PATH = "data/options_session_freeze.json"
+OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BASELINE", True)
+NY_TZ = ZoneInfo("America/New_York") if ZoneInfo else timezone(timedelta(hours=-5))
 
 # Wider rotating coverage with strict timing controls
 UNIVERSE_SCAN_BATCH_SIZE = 12
@@ -798,11 +817,13 @@ def infer_direction_bias(triggers):
         or "below 61.8% fib" in trigger_text
         or "put volume jump" in trigger_text
         or "put/call vol skew" in trigger_text
+        or "put-side skew" in trigger_text
     ):
         return "bearish"
     if (
         "above 23.6% fib resistance" in trigger_text
         or "call volume jump" in trigger_text
+        or "call-side skew" in trigger_text
     ):
         return "bullish"
     return "neutral"
@@ -988,11 +1009,12 @@ def append_alert_outcome_stub(out):
         local_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         triggers = out.get("triggers", [])
         direction_bias = out.get("directionBias") or infer_direction_bias(triggers)
+        focus_symbol = str(out.get("focusSymbol") or "SLV").upper()
 
         row = {
             "timestamp_ct": local_ts,
             "alert_id": out.get("eventId") or out.get("asOf"),
-            "symbol": "SLV",
+            "symbol": focus_symbol,
             "trigger_family": infer_trigger_family(triggers),
             "regime": out.get("trafficLight", "Neutral"),
             "direction_bias": direction_bias,
@@ -1030,6 +1052,7 @@ def store_signal_event_and_outcome_stub(out):
         constraints = rg.get("constraints") or {}
         invalidation = out.get("invalidationLevel")
         reason_codes = out.get("reasonCodes") or []
+        focus_symbol = str(out.get("focusSymbol") or "SLV").upper()
         cur.execute(
             """
             INSERT OR REPLACE INTO signal_events (
@@ -1043,7 +1066,7 @@ def store_signal_event_and_outcome_stub(out):
             (
                 event_id,
                 out.get("asOf"),
-                "SLV",
+                focus_symbol,
                 out.get("trafficLight"),
                 out.get("directionBias"),
                 out.get("confidence"),
@@ -1080,7 +1103,7 @@ def store_signal_event_and_outcome_stub(out):
                 (
                     event_id,
                     out.get("asOf"),
-                    "SLV",
+                    focus_symbol,
                     out.get("trafficLight"),
                     out.get("signalBucket"),
                     out.get("triggerFamily"),
@@ -1156,6 +1179,326 @@ def _to_int(v):
     return int(fv)
 
 
+def _parse_dt_utc(raw, assume_tz=timezone.utc):
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+            if val < 10**8:
+                return None
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        except Exception:
+            return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{9,12}", s):
+        try:
+            return datetime.fromtimestamp(float(s), tz=timezone.utc)
+        except Exception:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", s):
+        s = s.replace(" ", "T")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=assume_tz or timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_nasdaq_last_trade_asof(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    m = re.search(r"AS OF\s+([A-Z]{3}\s+\d{1,2},\s+\d{4})(?:,\s*([0-9: ]+[AP]M))?", s.upper())
+    if not m:
+        return None
+    try:
+        d = datetime.strptime(m.group(1).title(), "%b %d, %Y")
+    except Exception:
+        return None
+    t_raw = (m.group(2) or "").strip()
+    if t_raw:
+        parsed = None
+        for fmt in ("%I:%M %p", "%I:%M:%S %p"):
+            try:
+                parsed = datetime.strptime(t_raw, fmt)
+                break
+            except Exception:
+                continue
+        if parsed is not None:
+            d = d.replace(hour=parsed.hour, minute=parsed.minute, second=parsed.second)
+        else:
+            d = d.replace(hour=16, minute=0, second=0)
+    else:
+        d = d.replace(hour=16, minute=0, second=0)
+    return d.replace(tzinfo=NY_TZ).astimezone(timezone.utc)
+
+
+def _compute_source_freshness(source_asof_utc, run_ts_utc):
+    if not isinstance(source_asof_utc, datetime):
+        return {
+            "status": "unknown",
+            "ageMinutes": None,
+            "sessionDate": run_ts_utc.date().isoformat(),
+        }
+    age_minutes = int(max(0, round((run_ts_utc - source_asof_utc).total_seconds() / 60.0)))
+    if age_minutes <= 180:
+        status = "fresh"
+    elif age_minutes <= OPTIONS_FLOW_STALE_MAX_MINUTES:
+        status = "delayed"
+    else:
+        status = "stale"
+    return {
+        "status": status,
+        "ageMinutes": age_minutes,
+        "sessionDate": source_asof_utc.date().isoformat(),
+    }
+
+
+def _parse_expiry_utc(expiry, expiry_label=None):
+    direct = _parse_dt_utc(expiry, assume_tz=NY_TZ)
+    if isinstance(direct, datetime):
+        return direct
+    s = str(expiry or "").strip()
+    if re.fullmatch(r"\d{6}", s):
+        try:
+            return datetime.strptime(s, "%y%m%d").replace(tzinfo=NY_TZ).astimezone(timezone.utc)
+        except Exception:
+            return None
+    label = str(expiry_label or "").strip()
+    if label:
+        for fmt in ("%b %d %Y", "%b %d, %Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(label, fmt).replace(tzinfo=NY_TZ).astimezone(timezone.utc)
+            except Exception:
+                continue
+    return None
+
+
+def _summarize_expiry_flow(expiry_rows, asof_utc):
+    long_call = long_put = long_oi_call = long_oi_put = 0
+    near_call = near_put = near_oi_call = near_oi_put = 0
+    parsed_rows = 0
+    unknown_rows = 0
+    for row in expiry_rows or []:
+        exp_dt = _parse_expiry_utc(row.get("expiry"), row.get("expiryLabel"))
+        if not isinstance(exp_dt, datetime):
+            unknown_rows += 1
+            continue
+        parsed_rows += 1
+        dte = (exp_dt.date() - asof_utc.date()).days
+        call_vol = int(row.get("callVol") or 0)
+        put_vol = int(row.get("putVol") or 0)
+        call_oi = int(row.get("callOI") or 0)
+        put_oi = int(row.get("putOI") or 0)
+        if dte >= OPTIONS_FLOW_LONG_DTE_MIN:
+            long_call += call_vol
+            long_put += put_vol
+            long_oi_call += call_oi
+            long_oi_put += put_oi
+        else:
+            near_call += call_vol
+            near_put += put_vol
+            near_oi_call += call_oi
+            near_oi_put += put_oi
+    long_total = long_call + long_put
+    near_total = near_call + near_put
+    all_total = long_total + near_total
+    return {
+        "longDteMin": OPTIONS_FLOW_LONG_DTE_MIN,
+        "rowsParsed": parsed_rows,
+        "rowsUnknown": unknown_rows,
+        "longDte": {
+            "callVol": int(long_call),
+            "putVol": int(long_put),
+            "callOI": int(long_oi_call),
+            "putOI": int(long_oi_put),
+            "totalVol": int(long_total),
+            "totalOI": int(long_oi_call + long_oi_put),
+        },
+        "nearDte": {
+            "callVol": int(near_call),
+            "putVol": int(near_put),
+            "callOI": int(near_oi_call),
+            "putOI": int(near_oi_put),
+            "totalVol": int(near_total),
+            "totalOI": int(near_oi_call + near_oi_put),
+        },
+        "longPutCallVol": (long_put / long_call) if long_call else None,
+        "longShareVol": round((long_total / max(1, all_total)), 4),
+    }
+
+
+def _build_frozen_session_record(summary, state):
+    if not isinstance(summary, dict):
+        return None
+    session_date = summary.get("sourceSessionDate")
+    if not session_date:
+        return None
+    return {
+        "sessionDate": session_date,
+        "source": summary.get("source"),
+        "state": state,
+        "runTsUtc": summary.get("capturedAtUtc"),
+        "sourceAsOfUtc": summary.get("sourceAsOfUtc"),
+        "sourceFreshness": summary.get("sourceFreshness"),
+        "sourceAgeMinutes": summary.get("sourceAgeMinutes"),
+        "callVol": summary.get("callVol"),
+        "putVol": summary.get("putVol"),
+        "callOI": summary.get("callOI"),
+        "putOI": summary.get("putOI"),
+        "putCallVol": summary.get("putCallVol"),
+        "totalVol": summary.get("totalVol"),
+        "totalOI": summary.get("totalOI"),
+        "expiryFlow": summary.get("expiryFlow"),
+    }
+
+
+def _load_options_session_freeze():
+    try:
+        if not os.path.exists(OPTIONS_SESSION_FREEZE_PATH):
+            return {"symbols": {}}
+        with open(OPTIONS_SESSION_FREEZE_PATH, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+        if not isinstance(blob, dict):
+            return {"symbols": {}}
+        symbols = blob.get("symbols")
+        if not isinstance(symbols, dict):
+            blob["symbols"] = {}
+        return blob
+    except Exception:
+        return {"symbols": {}}
+
+
+def _save_options_session_freeze(freeze_blob):
+    if not isinstance(freeze_blob, dict):
+        return False
+    try:
+        os.makedirs(os.path.dirname(OPTIONS_SESSION_FREEZE_PATH), exist_ok=True)
+        with open(OPTIONS_SESSION_FREEZE_PATH, "w", encoding="utf-8") as f:
+            json.dump(freeze_blob, f)
+        return True
+    except Exception:
+        return False
+
+
+def _freeze_get_prior_session(freeze_blob, symbol, current_session_date):
+    symbols = (freeze_blob or {}).get("symbols") or {}
+    row = symbols.get(symbol) or {}
+    previous = row.get("previous")
+    current = row.get("current")
+    if isinstance(previous, dict) and str(previous.get("sessionDate") or "") < str(current_session_date or ""):
+        return previous
+    if isinstance(current, dict) and str(current.get("sessionDate") or "") < str(current_session_date or ""):
+        return current
+    return None
+
+
+def _freeze_upsert_session(freeze_blob, symbol, session_record):
+    if not isinstance(session_record, dict):
+        return
+    session_date = str(session_record.get("sessionDate") or "")
+    if not session_date:
+        return
+    symbols = freeze_blob.setdefault("symbols", {})
+    row = symbols.setdefault(symbol, {})
+    current = row.get("current")
+    previous = row.get("previous")
+    current_date = str((current or {}).get("sessionDate") or "")
+    previous_date = str((previous or {}).get("sessionDate") or "")
+    if not isinstance(current, dict):
+        row["current"] = session_record
+        return
+    if session_date > current_date:
+        row["previous"] = current
+        row["current"] = session_record
+        return
+    if session_date == current_date:
+        cur_ts = str(current.get("runTsUtc") or "")
+        new_ts = str(session_record.get("runTsUtc") or "")
+        if new_ts >= cur_ts:
+            row["current"] = session_record
+        return
+    if not isinstance(previous, dict) or session_date > previous_date:
+        row["previous"] = session_record
+
+
+def _attach_prior_session_delta(summary, prior_session):
+    if not isinstance(summary, dict):
+        return {}
+    if not isinstance(prior_session, dict):
+        return {}
+    curr_flow = (summary.get("expiryFlow") or {}).get("longDte") or {}
+    prev_flow = (prior_session.get("expiryFlow") or {}).get("longDte") or {}
+    delta = {
+        "sessionDate": prior_session.get("sessionDate"),
+        "callVol": (summary.get("callVol") or 0) - (prior_session.get("callVol") or 0),
+        "putVol": (summary.get("putVol") or 0) - (prior_session.get("putVol") or 0),
+        "totalVol": (summary.get("totalVol") or 0) - (prior_session.get("totalVol") or 0),
+        "longCallVol": (curr_flow.get("callVol") or 0) - (prev_flow.get("callVol") or 0),
+        "longPutVol": (curr_flow.get("putVol") or 0) - (prev_flow.get("putVol") or 0),
+        "longTotalVol": (curr_flow.get("totalVol") or 0) - (prev_flow.get("totalVol") or 0),
+    }
+    summary["deltaVsPriorSession"] = delta
+    return delta
+
+
+def _compute_options_watch_signal(symbol, state, summary):
+    if state != "ON_FREE" or not isinstance(summary, dict):
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": []}
+    freshness = str(summary.get("sourceFreshness") or "unknown")
+    if freshness == "stale":
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": ["stale-source"]}
+    expiry_flow = summary.get("expiryFlow") or {}
+    long_flow = expiry_flow.get("longDte") or {}
+    long_total = int(long_flow.get("totalVol") or 0)
+    long_pcv = expiry_flow.get("longPutCallVol")
+    delta = summary.get("deltaVsPriorSession") or {}
+    score = 0.0
+    reasons = []
+    bias = "neutral"
+    if long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN:
+        score += min(40.0, 10.0 + (math.log10(max(1, long_total)) * 8.0))
+        reasons.append(f"longVol={long_total}")
+    if isinstance(long_pcv, (int, float)):
+        if long_pcv >= OPTIONS_FLOW_LONG_PUTCALL_BEARISH:
+            score += min(28.0, (float(long_pcv) - OPTIONS_FLOW_LONG_PUTCALL_BEARISH) * 22.0 + 10.0)
+            reasons.append(f"bearSkew={long_pcv:.2f}")
+            bias = "bearish"
+        elif long_pcv <= OPTIONS_FLOW_LONG_PUTCALL_BULLISH:
+            score += min(28.0, (OPTIONS_FLOW_LONG_PUTCALL_BULLISH - float(long_pcv)) * 28.0 + 10.0)
+            reasons.append(f"bullSkew={long_pcv:.2f}")
+            bias = "bullish"
+    long_put_delta = int(delta.get("longPutVol") or 0)
+    long_call_delta = int(delta.get("longCallVol") or 0)
+    if OPTIONS_USE_PRIOR_SESSION_BASELINE and delta:
+        if long_put_delta >= OPTIONS_FLOW_LONG_DELTA_VOL_MIN and long_put_delta > max(1, long_call_delta) * 1.2:
+            score += min(22.0, (long_put_delta / max(1.0, OPTIONS_FLOW_LONG_DELTA_VOL_MIN)) * 8.0)
+            reasons.append(f"putDelta={long_put_delta}")
+            bias = "bearish"
+        if long_call_delta >= OPTIONS_FLOW_LONG_DELTA_VOL_MIN and long_call_delta > max(1, long_put_delta) * 1.2:
+            score += min(22.0, (long_call_delta / max(1.0, OPTIONS_FLOW_LONG_DELTA_VOL_MIN)) * 8.0)
+            reasons.append(f"callDelta={long_call_delta}")
+            bias = "bullish"
+    trigger = None
+    if score >= 24.0 and long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN and reasons:
+        if bias == "bearish":
+            trigger = (
+                f"{symbol} unusual options activity (long-dated): put-side skew (put/call vol skew {float(long_pcv or 0.0):.2f}) "
+                f"with long-dated volume {long_total}"
+            )
+        elif bias == "bullish":
+            trigger = (
+                f"{symbol} unusual options activity (long-dated): call-side skew (put/call vol skew {float(long_pcv or 0.0):.2f}) "
+                f"with long-dated volume {long_total}"
+            )
+    return {"score": round(score, 2), "bias": bias, "trigger": trigger, "reasons": reasons}
+
+
 def fetch_nasdaq_options_summary(symbol="SLV"):
     try:
         url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}/option-chain?assetclass=etf"
@@ -1166,9 +1509,12 @@ def fetch_nasdaq_options_summary(symbol="SLV"):
             "Referer": "https://www.nasdaq.com/",
         }
         data = _json_get_with_backoff(url, timeout=25, provider="nasdaq", headers=headers)
-        rows = (((data or {}).get("data") or {}).get("table") or {}).get("rows") or []
+        data_node = (data or {}).get("data") or {}
+        rows = ((data_node.get("table") or {}).get("rows")) or []
         if not rows:
             return None
+        source_asof_raw = data_node.get("lastTrade")
+        source_asof_utc = _parse_nasdaq_last_trade_asof(source_asof_raw)
 
         call_vol = put_vol = call_oi = put_oi = 0
         expiry_map = {}
@@ -1214,6 +1560,8 @@ def fetch_nasdaq_options_summary(symbol="SLV"):
             "atmIvTermSlope": None,
             "expiryRows": exp_rows,
             "cache": {"used": False, "stale": False, "ageSec": 0},
+            "sourceAsOfRaw": source_asof_raw,
+            "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
         }
     except Exception:
         return None
@@ -1223,9 +1571,15 @@ def fetch_cboe_options_summary(symbol="SLV"):
     try:
         url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(symbol)}.json"
         data = _json_get_with_backoff(url, timeout=30, provider="cboe")
-        options = (((data or {}).get("data") or {}).get("options")) or []
+        data_node = (data or {}).get("data") or {}
+        options = (data_node.get("options")) or []
         if not options:
             return None
+        source_asof_raw = data_node.get("last_trade_time")
+        source_asof_utc = _parse_dt_utc(source_asof_raw, assume_tz=NY_TZ)
+        source_timestamp_raw = data.get("timestamp") if isinstance(data, dict) else None
+        if not isinstance(source_asof_utc, datetime):
+            source_asof_utc = _parse_dt_utc(source_timestamp_raw, assume_tz=NY_TZ)
 
         call_vol = put_vol = call_oi = put_oi = 0
         exp_iv = {}
@@ -1300,6 +1654,8 @@ def fetch_cboe_options_summary(symbol="SLV"):
             "atmIvTermSlope": iv_term_slope,
             "expiryRows": out_rows,
             "cache": {"used": False, "stale": False, "ageSec": 0},
+            "sourceAsOfRaw": source_asof_raw or source_timestamp_raw,
+            "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
         }
     except Exception:
         return None
@@ -1325,6 +1681,8 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
 
         quote = result.get("quote") or {}
         spot = quote.get("regularMarketPrice")
+        source_asof_raw = quote.get("regularMarketTime")
+        source_asof_utc = _parse_dt_utc(source_asof_raw, assume_tz=timezone.utc)
         effective_max_expiries = max(1, min(int(max_expiries), YAHOO_OPTIONS_MAX_EXPIRIES))
         expiries = list((result.get("expirationDates") or [])[:effective_max_expiries])
 
@@ -1405,6 +1763,8 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             "atmIvTermSlope": iv_term_slope,
             "expiryRows": expiry_rows,
             "cache": {"used": False, "stale": False, "ageSec": 0},
+            "sourceAsOfRaw": source_asof_raw,
+            "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
         }
         _save_yahoo_options_cache(symbol, out)
         return out
@@ -1541,6 +1901,190 @@ def load_options_source_health(lookback_runs=24):
         "onFreeRate": round(on_free / max(1, len(rows)), 3),
         "offRate": round(off / max(1, len(rows)), 3),
         "bySource": source_rows,
+    }
+
+
+def collect_options_universe(symbols, run_ts_utc):
+    rows = []
+    freeze_blob = _load_options_session_freeze()
+    for symbol in symbols:
+        options_mode = "fallback-proxy"
+        options_state = "OFF"
+        options_summary = None
+        options_free_score = 0
+        prev_opt = latest_options_flow_snapshot(symbol)
+        options_sources_attempted = ["cboe-delayed", "nasdaq-chain", "yahoo-chain"]
+
+        opt = fetch_cboe_options_summary(symbol)
+        if not opt:
+            opt = fetch_nasdaq_options_summary(symbol)
+        if not opt:
+            opt = fetch_yahoo_options_summary(symbol, max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
+
+        if opt:
+            options_mode = str(opt.get("source") or "free-chain")
+            pcv = opt.get("putCallVol")
+            tot_vol = opt.get("totalVol") or 0
+            total_oi = opt.get("totalOI") or ((opt.get("callOI") or 0) + (opt.get("putOI") or 0))
+            completeness = float(opt.get("chainCompleteness") or 0.0)
+            cache_meta = opt.get("cache") or {}
+            cache_used = bool(cache_meta.get("used"))
+            cache_stale = bool(cache_meta.get("stale"))
+            source_asof_utc = _parse_dt_utc(opt.get("sourceAsOfUtc"), assume_tz=NY_TZ)
+            freshness = _compute_source_freshness(source_asof_utc, run_ts_utc)
+            session_date = freshness.get("sessionDate")
+
+            put_vol_chg = None
+            call_vol_chg = None
+            put_call_skew_chg = None
+            oi_shift_abs = None
+            if prev_opt:
+                put_vol_chg = (opt.get("putVol") or 0) - (prev_opt.get("putVol") or 0)
+                call_vol_chg = (opt.get("callVol") or 0) - (prev_opt.get("callVol") or 0)
+                prev_oi_total = (prev_opt.get("callOI") or 0) + (prev_opt.get("putOI") or 0)
+                oi_shift_abs = abs(total_oi - prev_oi_total)
+                if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
+                    put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
+
+            if cache_stale or freshness.get("status") == "stale":
+                options_state = "DEGRADED"
+            elif completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
+                options_state = "ON_FREE"
+            elif completeness > 0.0:
+                options_state = "DEGRADED"
+            else:
+                options_state = "OFF"
+
+            score = 0
+            score += int(clamp(completeness * 35, 0, 35))
+            score += int(clamp((math.log10(max(1, tot_vol)) - 3.5) * 18, 0, 18))
+            score += int(clamp((math.log10(max(1, total_oi)) - 4.5) * 18, 0, 18))
+            score += 12 if isinstance(opt.get("atmIvTermSlope"), (int, float)) else 0
+            score += 10 if isinstance(pcv, (int, float)) else 0
+            score += 7 if isinstance(opt.get("oiSkew"), (int, float)) else 0
+            options_free_score = int(clamp(score, 0, 100))
+
+            options_summary = {
+                "symbol": symbol,
+                "source": options_mode,
+                "state": options_state,
+                "sourcesAttempted": options_sources_attempted,
+                "freeScore": options_free_score,
+                "callVol": opt.get("callVol"),
+                "putVol": opt.get("putVol"),
+                "callOI": opt.get("callOI"),
+                "putOI": opt.get("putOI"),
+                "putCallVol": pcv,
+                "oiSkew": opt.get("oiSkew"),
+                "atmIvTermSlope": opt.get("atmIvTermSlope"),
+                "chainCompleteness": completeness,
+                "expiriesRequested": opt.get("expiriesRequested"),
+                "expiriesAnalyzed": opt.get("expiriesAnalyzed"),
+                "totalVol": tot_vol,
+                "totalOI": total_oi,
+                "expiryRows": opt.get("expiryRows") or [],
+                "sourceAsOfRaw": opt.get("sourceAsOfRaw"),
+                "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
+                "sourceSessionDate": session_date,
+                "sourceFreshness": freshness.get("status"),
+                "sourceAgeMinutes": freshness.get("ageMinutes"),
+                "capturedAtUtc": run_ts_utc.isoformat(),
+                "cache": cache_meta,
+                "note": "Using cached free options snapshot" if cache_used else None,
+                "deltaVsPrevRun": {
+                    "callVol": call_vol_chg,
+                    "putVol": put_vol_chg,
+                    "putCallVol": put_call_skew_chg,
+                    "oiShiftAbs": oi_shift_abs,
+                    "prevTs": prev_opt.get("ts") if prev_opt else None,
+                },
+            }
+            options_summary["expiryFlow"] = _summarize_expiry_flow(options_summary.get("expiryRows"), run_ts_utc)
+            prior_session = _freeze_get_prior_session(freeze_blob, symbol, session_date)
+            _attach_prior_session_delta(options_summary, prior_session)
+            if prior_session:
+                options_summary["priorSession"] = {
+                    "sessionDate": prior_session.get("sessionDate"),
+                    "runTsUtc": prior_session.get("runTsUtc"),
+                    "source": prior_session.get("source"),
+                }
+            freeze_record = _build_frozen_session_record(options_summary, options_state)
+            if options_state == "ON_FREE" and freeze_record:
+                _freeze_upsert_session(freeze_blob, symbol, freeze_record)
+            store_options_flow_snapshot(symbol, f"{options_mode}:{options_state.lower()}", options_summary)
+        else:
+            options_summary = {
+                "symbol": symbol,
+                "source": "fallback-proxy",
+                "sourcesAttempted": options_sources_attempted,
+                "state": "OFF",
+                "freeScore": 0,
+                "sourceFreshness": "unknown",
+                "sourceSessionDate": run_ts_utc.date().isoformat(),
+                "sourceAgeMinutes": None,
+                "capturedAtUtc": run_ts_utc.isoformat(),
+                "note": "No live options chain available on this run",
+                "deltaVsPrevRun": {"prevTs": prev_opt.get("ts") if prev_opt else None},
+            }
+
+        watch = _compute_options_watch_signal(symbol, options_state, options_summary)
+        rows.append({
+            "symbol": symbol,
+            "mode": options_mode,
+            "state": options_state,
+            "freeScore": options_free_score,
+            "summary": options_summary,
+            "watch": watch,
+        })
+
+    _save_options_session_freeze(freeze_blob)
+    if not rows:
+        return {
+            "primary": None,
+            "watchlist": [],
+            "bySymbol": {},
+            "notes": ["Options universe scan returned no symbols"],
+        }
+
+    def _rank_key(row):
+        state_rank = 3 if row.get("state") == "ON_FREE" else 2 if row.get("state") == "DEGRADED" else 1
+        watch_score = float((row.get("watch") or {}).get("score") or 0.0)
+        total_vol = float(((row.get("summary") or {}).get("totalVol") or 0.0))
+        return (state_rank, watch_score, total_vol)
+
+    ranked = sorted(rows, key=_rank_key, reverse=True)
+    primary = ranked[0]
+    watchlist = []
+    for row in ranked[:OPTIONS_FLOW_WATCHLIST_MAX]:
+        summary = row.get("summary") or {}
+        expiry_flow = summary.get("expiryFlow") or {}
+        long_flow = expiry_flow.get("longDte") or {}
+        watch = row.get("watch") or {}
+        watchlist.append({
+            "symbol": row.get("symbol"),
+            "state": row.get("state"),
+            "mode": row.get("mode"),
+            "freeScore": row.get("freeScore"),
+            "sourceFreshness": summary.get("sourceFreshness"),
+            "sourceAgeMinutes": summary.get("sourceAgeMinutes"),
+            "sourceSessionDate": summary.get("sourceSessionDate"),
+            "putCallVol": summary.get("putCallVol"),
+            "totalVol": summary.get("totalVol"),
+            "longDteMin": expiry_flow.get("longDteMin"),
+            "longDteTotalVol": long_flow.get("totalVol"),
+            "longDtePutCallVol": expiry_flow.get("longPutCallVol"),
+            "longDteShareVol": expiry_flow.get("longShareVol"),
+            "anomalyScore": watch.get("score"),
+            "bias": watch.get("bias"),
+            "trigger": watch.get("trigger"),
+            "reasons": watch.get("reasons"),
+            "deltaVsPriorSession": summary.get("deltaVsPriorSession"),
+        })
+    return {
+        "primary": primary,
+        "watchlist": watchlist,
+        "bySymbol": {r.get("symbol"): r.get("summary") for r in rows},
+        "notes": [],
     }
 
 
@@ -7786,103 +8330,46 @@ def main():
     if mp:
         drivers.append(f"SPY profile POC {mp['poc']} | VA {mp['val']}-{mp['vah']}")
 
-    options_mode = "fallback-proxy"
-    options_state = "OFF"
-    options_summary = None
-    options_free_score = 0
-    prev_opt = latest_options_flow_snapshot("SLV")
-    options_sources_attempted = ["cboe-delayed", "nasdaq-chain", "yahoo-chain"]
-    opt = fetch_cboe_options_summary("SLV")
-    if not opt:
-        opt = fetch_nasdaq_options_summary("SLV")
-    if not opt:
-        opt = fetch_yahoo_options_summary("SLV", max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
+    run_ts_utc = datetime.now(timezone.utc)
+    options_symbols = OPTIONS_FLOW_SYMBOLS or ("SLV",)
+    options_universe = collect_options_universe(options_symbols, run_ts_utc)
+    options_primary = options_universe.get("primary") or {}
+    options_watchlist = options_universe.get("watchlist") or []
+    options_by_symbol = options_universe.get("bySymbol") or {}
 
-    if opt:
-        options_mode = str(opt.get("source") or "free-chain")
-        pcv = opt.get("putCallVol")
-        tot_vol = opt.get("totalVol") or 0
-        total_oi = opt.get("totalOI") or ((opt.get("callOI") or 0) + (opt.get("putOI") or 0))
-        completeness = float(opt.get("chainCompleteness") or 0.0)
-        cache_meta = opt.get("cache") or {}
-        cache_used = bool(cache_meta.get("used"))
-        cache_stale = bool(cache_meta.get("stale"))
+    options_mode = str(options_primary.get("mode") or "fallback-proxy")
+    options_state = str(options_primary.get("state") or "OFF")
+    options_summary = dict(options_primary.get("summary") or {})
+    options_free_score = int(options_primary.get("freeScore") or 0)
+    options_primary_symbol = str(options_primary.get("symbol") or "SLV")
+    focus_symbol = options_primary_symbol
+    for row in options_watchlist:
+        if row.get("trigger"):
+            focus_symbol = str(row.get("symbol") or options_primary_symbol)
+            break
 
-        put_vol_chg = None
-        call_vol_chg = None
-        put_call_skew_chg = None
-        oi_shift_abs = None
-        if prev_opt:
-            put_vol_chg = (opt.get("putVol") or 0) - (prev_opt.get("putVol") or 0)
-            call_vol_chg = (opt.get("callVol") or 0) - (prev_opt.get("callVol") or 0)
-            prev_oi_total = (prev_opt.get("callOI") or 0) + (prev_opt.get("putOI") or 0)
-            oi_shift_abs = abs(total_oi - prev_oi_total)
-            if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
-                put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
-
-        if cache_stale:
-            options_state = "DEGRADED"
-        elif completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
-            options_state = "ON_FREE"
-        elif completeness > 0.0:
-            options_state = "DEGRADED"
-        else:
-            options_state = "OFF"
-
-        score = 0
-        score += int(clamp(completeness * 35, 0, 35))
-        score += int(clamp((math.log10(max(1, tot_vol)) - 3.5) * 18, 0, 18))
-        score += int(clamp((math.log10(max(1, total_oi)) - 4.5) * 18, 0, 18))
-        score += 12 if isinstance(opt.get("atmIvTermSlope"), (int, float)) else 0
-        score += 10 if isinstance(pcv, (int, float)) else 0
-        score += 7 if isinstance(opt.get("oiSkew"), (int, float)) else 0
-        options_free_score = int(clamp(score, 0, 100))
-
+    if not options_summary:
         options_summary = {
-            "source": options_mode,
-            "state": options_state,
-            "sourcesAttempted": options_sources_attempted,
-            "freeScore": options_free_score,
-            "callVol": opt.get("callVol"),
-            "putVol": opt.get("putVol"),
-            "callOI": opt.get("callOI"),
-            "putOI": opt.get("putOI"),
-            "putCallVol": pcv,
-            "oiSkew": opt.get("oiSkew"),
-            "atmIvTermSlope": opt.get("atmIvTermSlope"),
-            "chainCompleteness": completeness,
-            "expiriesRequested": opt.get("expiriesRequested"),
-            "expiriesAnalyzed": opt.get("expiriesAnalyzed"),
-            "totalVol": tot_vol,
-            "totalOI": total_oi,
-            "cache": cache_meta,
-            "note": "Using cached free options snapshot" if cache_used else None,
-            "deltaVsPrev": {
-                "callVol": call_vol_chg,
-                "putVol": put_vol_chg,
-                "putCallVol": put_call_skew_chg,
-                "oiShiftAbs": oi_shift_abs,
-                "prevTs": prev_opt.get("ts") if prev_opt else None,
-            },
+            "symbol": options_primary_symbol,
+            "source": "fallback-proxy",
+            "state": "OFF",
+            "freeScore": 0,
+            "sourceFreshness": "unknown",
+            "sourceSessionDate": run_ts_utc.date().isoformat(),
+            "sourceAgeMinutes": None,
+            "note": "No live options chain available on this run",
         }
 
-        # Only treat free-chain options as trigger-grade when state is ON_FREE.
-        if options_state == "ON_FREE":
-            if tot_vol >= 50000 and pcv is not None and (pcv >= 1.8 or pcv <= 0.55):
-                triggers.append(f"SLV unusual options activity: put/call vol skew {pcv:.2f} on high chain volume")
-
-            if tot_vol >= 50000 and put_vol_chg is not None and call_vol_chg is not None:
-                if put_vol_chg >= 25000 and put_vol_chg > max(1, call_vol_chg) * 1.5:
-                    triggers.append(f"SLV unusual options activity: put volume jump +{int(put_vol_chg)} vs prior scan")
-                if call_vol_chg >= 25000 and call_vol_chg > max(1, put_vol_chg) * 1.5:
-                    triggers.append(f"SLV unusual options activity: call volume jump +{int(call_vol_chg)} vs prior scan")
-
-            if isinstance(oi_shift_abs, (int, float)) and oi_shift_abs >= 120000:
-                triggers.append(f"SLV unusual options activity: OI shock +{int(oi_shift_abs)} contracts vs prior scan")
-
-        drivers.append(f"SLV options[{options_state}] C/P vol {opt.get('callVol',0)}/{opt.get('putVol',0)} | freeScore {options_free_score}")
-        store_options_flow_snapshot("SLV", f"{options_mode}:{options_state.lower()}", opt)
-
+    if options_watchlist:
+        top = options_watchlist[0]
+        drivers.append(
+            f"Options watchlist top {top.get('symbol')}[{top.get('state')}] longDTE vol {top.get('longDteTotalVol', 0)} "
+            f"pcv {top.get('longDtePutCallVol')}"
+        )
+        for row in options_watchlist[:2]:
+            trigger = row.get("trigger")
+            if trigger:
+                triggers.append(trigger)
     elif slv and len(slv_hist) >= 6 and slv["volume"]:
         recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
         if recent:
@@ -7891,16 +8378,6 @@ def main():
                 drivers.append(
                     "Options proxy signal observed (underlying volume shock), but proxy triggers are disabled."
                 )
-
-    if options_summary is None:
-        options_summary = {
-            "source": "fallback-proxy",
-            "sourcesAttempted": options_sources_attempted,
-            "state": "OFF",
-            "freeScore": 0,
-            "note": "No live options chain available on this run",
-            "deltaVsPrev": {"prevTs": prev_opt.get("ts") if prev_opt else None},
-        }
 
     strict_issues = strict_data_issues(
         quotes=quotes,
@@ -7921,7 +8398,11 @@ def main():
             "dataQuality": {"errors": data_errors, "errorCount": len(data_errors), "details": data_error_details},
             "optionsState": options_state,
             "optionsMode": options_mode,
+            "optionsPrimarySymbol": options_primary_symbol,
+            "focusSymbol": focus_symbol,
             "optionsSummary": options_summary,
+            "optionsWatchlist": options_watchlist,
+            "optionsUniverseBySymbol": options_by_symbol,
             "requiredSymbols": STRICT_REQUIRED_SYMBOLS,
             "requiredHistoryBars": STRICT_REQUIRED_HIST_BARS,
             "notes": [
@@ -8039,7 +8520,7 @@ def main():
     signal_bucket = infer_signal_bucket(options_state, reason_codes)
     expected_horizon_sessions = derive_expected_horizon_sessions(trigger_family)
     invalidation_level = derive_invalidation_level(triggers, slv)
-    risk_load = current_actionable_signal_load(symbol="SLV", lookback_hours=RISK_LOOKBACK_HOURS)
+    risk_load = current_actionable_signal_load(symbol=focus_symbol, lookback_hours=RISK_LOOKBACK_HOURS)
     risk_guardrails = build_risk_guardrails(
         should_alert=should_alert,
         critical=critical,
@@ -8052,13 +8533,16 @@ def main():
     )
     trade_decision = risk_guardrails.get("decision")
     actionability = risk_guardrails.get("actionability")
-    run_ts = datetime.now(timezone.utc).isoformat()
+    run_ts = run_ts_utc.isoformat()
     event_id = f"{run_ts}::{uuid.uuid4().hex[:12]}"
 
     leaders, laggards, sampled, universe_scan_meta = analyze_universe_batch(state)
     save_state(state)
 
-    options_status_line = f"Options: {options_state} (mode={options_mode}, score={options_free_score})"
+    options_status_line = (
+        f"Options[{options_primary_symbol}]: {options_state} "
+        f"(mode={options_mode}, score={options_free_score}, freshness={options_summary.get('sourceFreshness')})"
+    )
     data_mode_line = (
         "Strict mode: ON (fail-fast; no degraded/fallback options data accepted)."
         if STRICT_DATA_MODE
@@ -8071,6 +8555,7 @@ def main():
         "eventId": event_id,
         "executionMode": EXECUTION_MODE,
         "humanExecutionOnly": True,
+        "focusSymbol": focus_symbol,
         "strictDataMode": STRICT_DATA_MODE,
         "trafficLight": light,
         "confidence": conf,
@@ -8093,7 +8578,10 @@ def main():
         "optionsMode": options_mode,
         "optionsState": options_state,
         "optionsFreeScore": options_free_score,
+        "optionsPrimarySymbol": options_primary_symbol,
         "optionsSummary": options_summary,
+        "optionsWatchlist": options_watchlist,
+        "optionsUniverseBySymbol": options_by_symbol,
         "optionsSourceHealth": options_source_health,
         "universeLeaders": leaders,
         "universeLaggards": laggards,
@@ -8113,6 +8601,7 @@ def main():
         "notes": [
             options_status_line,
             data_mode_line,
+            f"Options universe scanned: {', '.join(options_symbols)}",
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }

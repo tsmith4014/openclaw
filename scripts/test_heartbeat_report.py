@@ -4,6 +4,7 @@ import sys
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 import heartbeat_report as hr
@@ -6217,12 +6218,18 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_db_path = hr.DB_PATH
         self._old_backup_db_path = hr.BACKUP_DB_PATH
+        self._old_alert_outcome_log_path = hr.ALERT_OUTCOME_LOG_PATH
+        self._old_options_session_freeze_path = hr.OPTIONS_SESSION_FREEZE_PATH
         hr.DB_PATH = os.path.join(self._tmp.name, "heartbeat_test.sqlite")
         hr.BACKUP_DB_PATH = ""
+        hr.ALERT_OUTCOME_LOG_PATH = os.path.join(self._tmp.name, "alert_outcome_log.csv")
+        hr.OPTIONS_SESSION_FREEZE_PATH = os.path.join(self._tmp.name, "options_session_freeze.json")
 
     def tearDown(self):
         hr.DB_PATH = self._old_db_path
         hr.BACKUP_DB_PATH = self._old_backup_db_path
+        hr.ALERT_OUTCOME_LOG_PATH = self._old_alert_outcome_log_path
+        hr.OPTIONS_SESSION_FREEZE_PATH = self._old_options_session_freeze_path
         self._tmp.cleanup()
 
     def test_init_db_creates_signal_event_and_trade_outcome_tables(self):
@@ -6328,6 +6335,93 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
 
         self.assertEqual(signal_row, ("actionable", "WATCHLIST_ALERT"))
         self.assertEqual(outcome_row, ("WATCHLIST_ALERT", 0))
+
+    def test_store_signal_event_and_outcome_stub_uses_focus_symbol_when_present(self):
+        payload = {
+            "eventId": "evt-focus-001",
+            "asOf": "2026-02-23T18:00:00+00:00",
+            "focusSymbol": "SPY",
+            "trafficLight": "Neutral",
+            "directionBias": "neutral",
+            "confidence": 60,
+            "triggers": ["SPY unusual options activity (long-dated): put-side skew (put/call vol skew 1.80) with long-dated volume 70000"],
+            "expectedHorizonSessions": 3,
+            "invalidationLevel": None,
+            "triggerFamily": "options",
+            "reasonCodes": ["OPTIONS_FLOW_ANOMALY"],
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsFreeScore": 88,
+            "signalBucket": "options_enhanced",
+            "shouldAlert": True,
+            "critical": False,
+            "playbookAction": "no_trade",
+            "riskGuardrails": {
+                "actionability": "actionable",
+                "decision": "WATCHLIST_ALERT",
+                "decisionReason": "Meets confidence/trigger/risk constraints for human review",
+                "constraints": {"humanExecutionOnly": True},
+            },
+        }
+        ok = hr.store_signal_event_and_outcome_stub(payload)
+        self.assertTrue(ok)
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT symbol FROM signal_events WHERE event_id = ?", (payload["eventId"],))
+        signal_symbol = cur.fetchone()
+        cur.execute("SELECT symbol FROM trade_outcomes WHERE event_id = ?", (payload["eventId"],))
+        outcome_symbol = cur.fetchone()
+        conn.close()
+        self.assertEqual(signal_symbol, ("SPY",))
+        self.assertEqual(outcome_symbol, ("SPY",))
+
+    def test_append_alert_outcome_stub_uses_focus_symbol(self):
+        out = {
+            "eventId": "evt-focus-002",
+            "asOf": "2026-02-23T18:00:00+00:00",
+            "focusSymbol": "QQQ",
+            "trafficLight": "Neutral",
+            "directionBias": "bullish",
+            "confidence": 61,
+            "triggers": ["QQQ unusual options activity (long-dated): call-side skew (put/call vol skew 0.55) with long-dated volume 80000"],
+            "triggerFamily": "options",
+            "playbookAction": "no_trade",
+            "shouldAlert": True,
+        }
+        ok = hr.append_alert_outcome_stub(out)
+        self.assertTrue(ok)
+        with open(hr.ALERT_OUTCOME_LOG_PATH, "r", encoding="utf-8") as f:
+            lines = f.read().strip().splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertIn(",QQQ,", lines[1])
+
+    def test_summarize_expiry_flow_splits_long_and_near_dte(self):
+        asof = datetime(2026, 2, 20, tzinfo=timezone.utc)
+        flow = hr._summarize_expiry_flow(
+            [
+                {"expiry": "260228", "callVol": 1000, "putVol": 800, "callOI": 2000, "putOI": 1500},
+                {"expiry": "260620", "callVol": 3000, "putVol": 6000, "callOI": 4000, "putOI": 5000},
+            ],
+            asof,
+        )
+        self.assertEqual((flow.get("nearDte") or {}).get("totalVol"), 1800)
+        self.assertEqual((flow.get("longDte") or {}).get("totalVol"), 9000)
+        self.assertAlmostEqual(float(flow.get("longPutCallVol")), 2.0, places=2)
+
+    def test_compute_options_watch_signal_flags_long_dated_bearish_skew(self):
+        summary = {
+            "sourceFreshness": "fresh",
+            "expiryFlow": {
+                "longDte": {"totalVol": 50000, "callVol": 15000, "putVol": 35000},
+                "longPutCallVol": 2.33,
+                "longShareVol": 0.42,
+            },
+            "deltaVsPriorSession": {"longPutVol": 22000, "longCallVol": 7000},
+        }
+        out = hr._compute_options_watch_signal("IWM", "ON_FREE", summary)
+        self.assertEqual(out.get("bias"), "bearish")
+        self.assertGreater(float(out.get("score") or 0.0), 20.0)
+        self.assertIn("IWM unusual options activity", str(out.get("trigger")))
 
     def test_reason_codes_drive_signal_bucket_selection(self):
         codes = hr.build_reason_codes(

@@ -10,6 +10,7 @@
 /data/labeling_latest.json
 /data/scorecard_weekly.json
 /data/walkforward_latest.json
+/data/options_session_freeze.json
 /data/alert_outcome_log.csv
 /memory/heartbeat-state.json
 /scripts/__pycache__/
