@@ -8136,7 +8136,7 @@ def main():
                 f"DB backup warning: configured mirror copy failed ({backup_err or 'unknown error'})"
             )
     except Exception as e:
-        out.setdefault("notes", []).append(f"DB write warning: {e}")
+        out.setdefault("notes", []).append(f"DB write warning: {_err_text(e)}")
 
     snapshot_ok, snapshot_err = write_latest_snapshot(out)
     if not snapshot_ok:
