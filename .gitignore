@@ -3,6 +3,8 @@
 /data/*.sqlite-shm
 /data/*.sqlite-wal
 /data/latest_heartbeat.json
+/data/latest_heartbeat_launchd.json
+/data/latest_heartbeat_launchd_summary.json
 /data/latest_heartbeat_error.json
 /data/latest_heartbeat_context.json
 /data/market_qna_context.json
