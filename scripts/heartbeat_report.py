@@ -114,9 +114,10 @@ OPTIONS_FLOW_LONG_DELTA_VOL_MIN = max(500, int(os.getenv("HB_OPTIONS_LONG_DELTA_
 OPTIONS_FLOW_STALE_MAX_MINUTES = max(30, int(os.getenv("HB_OPTIONS_STALE_MAX_MINUTES", "1560")))
 OPTIONS_SESSION_FREEZE_PATH = "data/options_session_freeze.json"
 OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BASELINE", True)
-OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "14")))
-OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "2")))
+OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "120")))
+OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "12")))
 OPTIONS_CONFIRMATION_TOP = max(1, int(os.getenv("HB_OPTIONS_CONFIRMATION_TOP", "3")))
+OPTIONS_SCAN_SYMBOLS_FILE = str(os.getenv("HB_OPTIONS_SCAN_SYMBOLS_FILE", "") or "").strip()
 YAHOO_FUNDAMENTAL_CACHE_PATH = "data/yahoo_fundamental_cache.json"
 YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = max(300, int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_TTL_SEC", "21600")))
 YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = max(
@@ -253,8 +254,77 @@ UNIVERSE_BUCKETS = {
 }
 
 
+OPTIONS_SCAN_BUCKETS = {
+    "MEGA_TECH": [
+        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "ORCL", "ADBE",
+        "CRM", "NOW", "INTU", "PANW", "SNOW", "CRWD", "DDOG", "NET",
+    ],
+    "AI_SEMI_INFRA": [
+        "AMD", "AVGO", "MRVL", "MU", "ARM", "ASML", "TSM", "AMAT",
+        "LRCX", "KLAC", "ON", "SMCI", "ANET", "MCHP", "TXN", "NXPI",
+    ],
+    "SOFTWARE_FINTECH": [
+        "SQ", "PYPL", "AFRM", "HOOD", "SOFI", "UPST", "BILL", "HUBS",
+        "SHOP", "TEAM", "MDB", "ZS", "OKTA", "DOCU", "TWLO", "U",
+    ],
+    "BIOTECH_MEDTECH": [
+        "MRNA", "BNTX", "REGN", "GILD", "VRTX", "BIIB", "ALNY", "CRSP",
+        "EXEL", "NBIX", "SRPT", "IOVA", "TMDX", "ILMN", "DXCM", "HIMS",
+    ],
+    "ENERGY_MATERIALS": [
+        "XOM", "CVX", "COP", "EOG", "OXY", "SLB", "HAL", "DVN",
+        "FANG", "APA", "NEM", "FCX", "AA", "MP", "TECK", "CLF",
+    ],
+    "INDUSTRIAL_DEFENSE": [
+        "BA", "RTX", "LMT", "NOC", "GD", "CAT", "DE", "ETN",
+        "GE", "HON", "PH", "URI", "TT", "PWR", "EME", "JCI",
+    ],
+    "CONSUMER_TRAVEL": [
+        "TSLA", "GM", "F", "RIVN", "NIO", "DKNG", "ABNB", "MAR",
+        "RCL", "CCL", "NCLH", "WYNN", "LVS", "CZR", "CHWY", "TPR",
+    ],
+    "SMID_GROWTH": [
+        "CELH", "CAVA", "APP", "RDDT", "PLTR", "IONQ", "ASTS", "RKLB",
+        "SOUN", "TEM", "DUOL", "ELF", "ONON", "CROX", "RBLX", "W",
+    ],
+    "EVENT_DRIVEN": [
+        "GME", "AMC", "CVNA", "COIN", "MSTR", "RIOT", "MARA", "CLSK",
+        "HUT", "BBAI", "QBTS", "LAZR", "SPCE", "DNA", "ENVX", "FUBO",
+    ],
+    "GLOBAL_ADR": [
+        "BABA", "PDD", "BIDU", "JD", "BEKE", "LI", "XPEV", "TME",
+        "FUTU", "BILI", "TIGR", "NVO", "SE", "GCT", "NVTS", "ALAB",
+    ],
+}
+
+
 def universe_bucket_defaults(v=0):
     return {k: v for k in UNIVERSE_BUCKETS.keys()}
+
+
+def options_scan_bucket_defaults(v=0):
+    return {k: v for k in OPTIONS_SCAN_BUCKETS.keys()}
+
+
+def _load_symbols_from_file(path):
+    p = str(path or "").strip()
+    if not p:
+        return []
+    try:
+        if not os.path.exists(p):
+            return []
+        with open(p, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except Exception:
+        return []
+    parts = []
+    for line in raw.splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        clean = clean.replace(",", " ")
+        parts.extend(chunk.strip().upper() for chunk in clean.split() if chunk.strip())
+    return _dedupe_symbols(parts)
 
 
 def _dedupe_symbols(symbols):
@@ -284,16 +354,22 @@ def resolve_stooq_symbol(symbol):
 def build_options_scan_universe(base_symbols, state):
     state = state if isinstance(state, dict) else {}
     base = _dedupe_symbols(base_symbols)
+    file_symbols = _load_symbols_from_file(OPTIONS_SCAN_SYMBOLS_FILE)
     recent = _dedupe_symbols(state.get("optionsLastWatchSymbols") or [])
+    full_bucket_symbols = _dedupe_symbols(
+        symbol
+        for bucket in OPTIONS_SCAN_BUCKETS.values()
+        for symbol in (bucket or [])
+    )
     offsets = state.get("optionsBucketOffsets")
     if not isinstance(offsets, dict):
-        offsets = universe_bucket_defaults(0)
-    for bucket_name in UNIVERSE_BUCKETS.keys():
+        offsets = options_scan_bucket_defaults(0)
+    for bucket_name in OPTIONS_SCAN_BUCKETS.keys():
         offsets.setdefault(bucket_name, 0)
 
     rotated = []
-    for bucket_name, bucket in UNIVERSE_BUCKETS.items():
-        tickers = [str(t or "").strip().upper() for t in bucket.keys() if str(t or "").strip()]
+    for bucket_name, bucket in OPTIONS_SCAN_BUCKETS.items():
+        tickers = [str(t or "").strip().upper() for t in (bucket or []) if str(t or "").strip()]
         if not tickers:
             continue
         off = int(offsets.get(bucket_name, 0) or 0) % len(tickers)
@@ -302,14 +378,17 @@ def build_options_scan_universe(base_symbols, state):
             rotated.append(tickers[(off + i) % len(tickers)])
         offsets[bucket_name] = (off + take) % len(tickers)
 
-    merged = _dedupe_symbols(recent + base + rotated)
+    merged = _dedupe_symbols(recent + file_symbols + base + rotated)
     if len(merged) > OPTIONS_SCAN_MAX_SYMBOLS:
         merged = merged[:OPTIONS_SCAN_MAX_SYMBOLS]
     state["optionsBucketOffsets"] = offsets
     return merged, {
         "baseSymbols": base,
         "recentSymbols": recent[:OPTIONS_CONFIRMATION_TOP],
+        "fileSymbolsCount": len(file_symbols),
+        "fileSymbolsPath": OPTIONS_SCAN_SYMBOLS_FILE or None,
         "rotatedSymbols": rotated,
+        "candidateUniverseSize": len(_dedupe_symbols(base + recent + file_symbols + full_bucket_symbols)),
         "maxSymbols": OPTIONS_SCAN_MAX_SYMBOLS,
         "perBucket": OPTIONS_SCAN_PER_BUCKET,
         "selectedCount": len(merged),
@@ -594,7 +673,7 @@ def load_state():
         "date": None,
         "alertsSent": 0,
         "prevConfidence": 52,
-        "optionsBucketOffsets": universe_bucket_defaults(0),
+        "optionsBucketOffsets": options_scan_bucket_defaults(0),
         "optionsLastWatchSymbols": [],
         "universeOffsets": universe_bucket_defaults(0),
         "universeBatchSize": 8,
@@ -2748,6 +2827,85 @@ def compute_confidence_composite(
             "marketProfileSPY": mp,
         },
         "optionsFlow": options_component,
+    }
+
+
+def build_human_readable_sections(
+    *,
+    focus_symbol,
+    confidence,
+    options_primary_symbol,
+    options_state,
+    options_mode,
+    options_watchlist,
+    triggers,
+    confidence_composite,
+):
+    components = confidence_composite.get("components") if isinstance(confidence_composite, dict) else []
+    comp_map = {
+        str(row.get("name")): row
+        for row in (components or [])
+        if isinstance(row, dict)
+    }
+    top_watch = (options_watchlist or [])[:3]
+    watch_lines = []
+    for row in top_watch:
+        symbol = row.get("symbol")
+        state = row.get("state")
+        pcv = row.get("longDtePutCallVol")
+        long_vol = row.get("longDteTotalVol")
+        fresh = row.get("sourceFreshness")
+        signal = "TRIGGER" if row.get("trigger") else "observe"
+        watch_lines.append(
+            f"{symbol}: {signal}, state={state}, longDTEvol={long_vol}, longDTE put/call={pcv}, freshness={fresh}"
+        )
+    if not watch_lines:
+        watch_lines.append("No options watchlist candidates on this run.")
+
+    summary_lines = [
+        f"Focus {focus_symbol} | Confidence {confidence}% | Options {options_primary_symbol} {options_state} ({options_mode}).",
+        (
+            "Component scores: "
+            f"options={comp_map.get('optionsFlow', {}).get('score')}, "
+            f"technical={comp_map.get('technical', {}).get('score')}, "
+            f"macro={comp_map.get('macroProfile', {}).get('score')}, "
+            f"fundamental={comp_map.get('fundamental', {}).get('score')}."
+        ),
+        f"Triggers detected: {len(triggers or [])}.",
+    ]
+
+    legend = {
+        "optionsState": {
+            "ON_FREE": "Fresh/usable free options chain.",
+            "DEGRADED": "Stale or partial chain; lower trust.",
+            "OFF": "No usable options chain this run.",
+        },
+        "watchlistFields": {
+            "longDteTotalVol": "Total options volume in long-dated expiries (>= HB_OPTIONS_LONG_DTE_MIN days).",
+            "longDtePutCallVol": "Long-dated put/call volume skew (>1 put-heavy, <1 call-heavy).",
+            "sourceFreshness": "Feed recency label based on source as-of timestamp.",
+        },
+        "confidenceModel": (
+            "Confidence is a weighted aggregate of options-flow, technical, macro profile, and fundamentals, "
+            "then adjusted by SQLite calibration from realized historical outcomes."
+        ),
+    }
+
+    details = {
+        "watchlistTop3": watch_lines,
+        "confidence": {
+            "prePenaltyScore": confidence_composite.get("prePenaltyScore") if isinstance(confidence_composite, dict) else None,
+            "preCalibrationConfidence": confidence_composite.get("preCalibrationConfidence") if isinstance(confidence_composite, dict) else None,
+            "postCalibrationConfidence": confidence_composite.get("postCalibrationConfidence") if isinstance(confidence_composite, dict) else None,
+            "smoothedConfidence": confidence_composite.get("smoothedConfidence") if isinstance(confidence_composite, dict) else None,
+            "penalties": confidence_composite.get("penalties") if isinstance(confidence_composite, dict) else None,
+        },
+    }
+
+    return {
+        "summaryLines": summary_lines,
+        "legend": legend,
+        "details": details,
     }
 
 
@@ -8996,7 +9154,7 @@ def main():
     state = load_state()
     state.setdefault("universeBucketFailStreak", universe_bucket_defaults(0))
     state.setdefault("universeStableRuns", 0)
-    state.setdefault("optionsBucketOffsets", universe_bucket_defaults(0))
+    state.setdefault("optionsBucketOffsets", options_scan_bucket_defaults(0))
     state.setdefault("optionsLastWatchSymbols", [])
     today = datetime.now().strftime("%Y-%m-%d")
     if state.get("date") != today:
@@ -9004,7 +9162,7 @@ def main():
             "date": today,
             "alertsSent": 0,
             "prevConfidence": 52,
-            "optionsBucketOffsets": state.get("optionsBucketOffsets", universe_bucket_defaults(0)),
+            "optionsBucketOffsets": state.get("optionsBucketOffsets", options_scan_bucket_defaults(0)),
             "optionsLastWatchSymbols": state.get("optionsLastWatchSymbols", []),
             "universeOffsets": state.get("universeOffsets", universe_bucket_defaults(0)),
             "universeBatchSize": state.get("universeBatchSize", 8),
@@ -9247,6 +9405,16 @@ def main():
         else "Strict mode: OFF (degraded/fallback proxy paths allowed)."
     )
     options_source_health = load_options_source_health(lookback_runs=36)
+    human_readable = build_human_readable_sections(
+        focus_symbol=focus_symbol,
+        confidence=conf,
+        options_primary_symbol=options_primary_symbol,
+        options_state=options_state,
+        options_mode=options_mode,
+        options_watchlist=options_watchlist,
+        triggers=triggers,
+        confidence_composite=confidence_composite,
+    )
 
     out = {
         "asOf": run_ts,
@@ -9299,10 +9467,12 @@ def main():
         "paidDataGaps": paid_data_gaps,
         "confidenceComposite": confidence_composite,
         "confidenceCalibration": cal_meta,
+        "humanReadable": human_readable,
         "notes": [
             options_status_line,
             data_mode_line,
             f"Options wide-net scan ({len(options_symbols)} symbols) then watchlist whittle: {', '.join(options_symbols)}",
+            f"Options candidate universe size: {int(options_scan_meta.get('candidateUniverseSize') or 0)} symbols.",
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
         ],
     }

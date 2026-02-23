@@ -6425,7 +6425,7 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
 
     def test_build_options_scan_universe_rotates_bucket_offsets(self):
         state = {
-            "optionsBucketOffsets": hr.universe_bucket_defaults(0),
+            "optionsBucketOffsets": hr.options_scan_bucket_defaults(0),
             "optionsLastWatchSymbols": ["NVDA", "AAPL"],
         }
         symbols, meta = hr.build_options_scan_universe(("SLV", "SPY"), state)
@@ -6433,8 +6433,27 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("SLV", symbols)
         self.assertLessEqual(len(symbols), hr.OPTIONS_SCAN_MAX_SYMBOLS)
         self.assertEqual(meta.get("perBucket"), hr.OPTIONS_SCAN_PER_BUCKET)
-        self.assertIn("SPX", state.get("optionsBucketOffsets", {}))
-        self.assertGreaterEqual(state["optionsBucketOffsets"]["SPX"], 0)
+        self.assertIn("MEGA_TECH", state.get("optionsBucketOffsets", {}))
+        self.assertGreaterEqual(state["optionsBucketOffsets"]["MEGA_TECH"], 0)
+
+    def test_build_options_scan_universe_loads_symbols_file(self):
+        path = os.path.join(self._tmp.name, "options_symbols.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("ABCD, EFGH\n# comment\nIJKL\n")
+        old_file = hr.OPTIONS_SCAN_SYMBOLS_FILE
+        try:
+            hr.OPTIONS_SCAN_SYMBOLS_FILE = path
+            state = {
+                "optionsBucketOffsets": hr.options_scan_bucket_defaults(0),
+                "optionsLastWatchSymbols": [],
+            }
+            symbols, meta = hr.build_options_scan_universe(("SLV",), state)
+        finally:
+            hr.OPTIONS_SCAN_SYMBOLS_FILE = old_file
+        self.assertIn("ABCD", symbols)
+        self.assertIn("EFGH", symbols)
+        self.assertIn("IJKL", symbols)
+        self.assertEqual(meta.get("fileSymbolsCount"), 3)
 
     def test_score_fundamental_snapshot_handles_etf_and_equity(self):
         etf = hr.score_fundamental_snapshot({
@@ -6517,6 +6536,43 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("macroProfile", names)
         self.assertIn("fundamental", names)
         self.assertIn("preCalibrationConfidence", meta)
+
+    def test_build_human_readable_sections_includes_legend_and_watch_details(self):
+        section = hr.build_human_readable_sections(
+            focus_symbol="NVDA",
+            confidence=62,
+            options_primary_symbol="NVDA",
+            options_state="ON_FREE",
+            options_mode="cboe-delayed",
+            options_watchlist=[{
+                "symbol": "NVDA",
+                "state": "ON_FREE",
+                "longDteTotalVol": 94000,
+                "longDtePutCallVol": 0.66,
+                "sourceFreshness": "fresh",
+                "trigger": "NVDA unusual options activity",
+            }],
+            triggers=["NVDA unusual options activity"],
+            confidence_composite={
+                "components": [
+                    {"name": "optionsFlow", "score": 72.0},
+                    {"name": "technical", "score": 61.0},
+                    {"name": "macroProfile", "score": 56.0},
+                    {"name": "fundamental", "score": 67.0},
+                ],
+                "prePenaltyScore": 63.2,
+                "preCalibrationConfidence": 63,
+                "postCalibrationConfidence": 61,
+                "smoothedConfidence": 62,
+                "penalties": [],
+            },
+        )
+        self.assertIn("summaryLines", section)
+        self.assertIn("legend", section)
+        self.assertIn("details", section)
+        self.assertIn("confidenceModel", section.get("legend", {}))
+        watch_lines = (section.get("details", {}) or {}).get("watchlistTop3") or []
+        self.assertTrue(any("NVDA" in line for line in watch_lines))
 
     def test_reason_codes_drive_signal_bucket_selection(self):
         codes = hr.build_reason_codes(
