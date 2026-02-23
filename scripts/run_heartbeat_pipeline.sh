@@ -101,10 +101,22 @@ if [[ -n "${SLACK_TARGET}" && "${SLACK_SEND}" == "1" ]]; then
   STEP="format-slack"
   if command -v jq >/dev/null 2>&1; then
     MESSAGE="$(jq -r '
+      . as $root |
+      ($root.optionsWatchlist[0] // {}) as $top |
       "Heartbeat daily (" + (.asOf // "n/a") + ")\n\n" +
       "Scan: " + ((.optionsScanMeta.selectedCount // 0) | tostring) + " symbols (universe " + ((.optionsScanMeta.candidateUniverseSize // 0) | tostring) + ")\n" +
       "Options: " + (.optionsState // "OFF") + " / " + (.optionsMode // "unknown") + " / freshness " + ((.optionsSummary.sourceFreshness // "unknown") | tostring) + "\n" +
-      "Confidence: " + ((.confidence // 0) | tostring) + "% | shouldAlert=" + ((.shouldAlert // false) | tostring) + "\n\n" +
+      "Confidence: " + ((.confidence // 0) | tostring) + "% | shouldAlert=" + ((.shouldAlert // false) | tostring) + "\n" +
+      "Confidence path: prePenalty=" + ((.confidenceComposite.prePenaltyScore // 0) | tostring) +
+      " -> preCal=" + ((.confidenceComposite.preCalibrationConfidence // 0) | tostring) +
+      " -> postCal=" + ((.confidenceComposite.postCalibrationConfidence // 0) | tostring) +
+      " -> smoothed=" + ((.confidenceComposite.smoothedConfidence // (.confidence // 0)) | tostring) + "\n\n" +
+      "Top watch: " + (($top.symbol // "n/a") | tostring) +
+      " | longDTE vol " + (($top.longDteTotalVol // 0) | tostring) +
+      " | longDTE premium~$" + ((($top.longDteTotalPremiumNotional // 0) / 1000000) | tostring) + "M" +
+      " | skew(vol) " + (($top.longDtePutCallVol // 0) | tostring) +
+      " | skew(prem) " + (($top.longDtePutCallPremium // 0) | tostring) +
+      " | directionConf " + (($top.directionalConfidencePct // 0) | tostring) + "%\n\n" +
       "Top triggers:\n" +
       (
         if ((.triggers // []) | length) == 0 then

@@ -6399,22 +6399,35 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         asof = datetime(2026, 2, 20, tzinfo=timezone.utc)
         flow = hr._summarize_expiry_flow(
             [
-                {"expiry": "260228", "callVol": 1000, "putVol": 800, "callOI": 2000, "putOI": 1500},
-                {"expiry": "260620", "callVol": 3000, "putVol": 6000, "callOI": 4000, "putOI": 5000},
+                {"expiry": "260228", "callVol": 1000, "putVol": 800, "callOI": 2000, "putOI": 1500, "callPremiumNotional": 850000.0, "putPremiumNotional": 920000.0},
+                {"expiry": "260620", "callVol": 3000, "putVol": 6000, "callOI": 4000, "putOI": 5000, "callPremiumNotional": 4200000.0, "putPremiumNotional": 11400000.0},
             ],
             asof,
         )
         self.assertEqual((flow.get("nearDte") or {}).get("totalVol"), 1800)
         self.assertEqual((flow.get("longDte") or {}).get("totalVol"), 9000)
         self.assertAlmostEqual(float(flow.get("longPutCallVol")), 2.0, places=2)
+        self.assertEqual((flow.get("longDte") or {}).get("totalPremiumNotional"), 15600000.0)
+        self.assertAlmostEqual(float(flow.get("longPutCallPremium")), 2.714, places=2)
 
     def test_compute_options_watch_signal_flags_long_dated_bearish_skew(self):
         summary = {
             "sourceFreshness": "fresh",
+            "putCallVol": 1.21,
+            "oiSkew": 0.14,
             "expiryFlow": {
-                "longDte": {"totalVol": 50000, "callVol": 15000, "putVol": 35000},
+                "longDte": {
+                    "totalVol": 50000,
+                    "callVol": 15000,
+                    "putVol": 35000,
+                    "totalPremiumNotional": 28500000.0,
+                    "callPremiumNotional": 8700000.0,
+                    "putPremiumNotional": 19800000.0,
+                },
                 "longPutCallVol": 2.33,
+                "longPutCallPremium": 2.27,
                 "longShareVol": 0.42,
+                "longSharePremium": 0.55,
             },
             "deltaVsPriorSession": {"longPutVol": 22000, "longCallVol": 7000},
         }
@@ -6422,6 +6435,45 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertEqual(out.get("bias"), "bearish")
         self.assertGreater(float(out.get("score") or 0.0), 20.0)
         self.assertIn("IWM unusual options activity", str(out.get("trigger")))
+        self.assertIn("est premium notional", str(out.get("trigger")))
+        self.assertGreaterEqual(int(((out.get("directionalEvidence") or {}).get("confidencePct") or 0)), hr.OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN)
+        self.assertIn(out.get("significanceTier"), {"high", "extreme"})
+
+    def test_compute_options_watch_signal_blocks_trigger_when_directional_evidence_is_weak(self):
+        summary = {
+            "sourceFreshness": "fresh",
+            "putCallVol": 0.60,
+            "oiSkew": -0.22,
+            "expiryFlow": {
+                "longDte": {
+                    "totalVol": 70000,
+                    "callVol": 35000,
+                    "putVol": 35000,
+                    "totalPremiumNotional": 11200000.0,
+                    "callPremiumNotional": 8600000.0,
+                    "putPremiumNotional": 2600000.0,
+                },
+                "longPutCallVol": 1.00,
+                "longPutCallPremium": 0.30,
+                "longShareVol": 0.24,
+                "longSharePremium": 0.10,
+            },
+            "deltaVsPriorSession": {"longPutVol": 30000, "longCallVol": 2000},
+        }
+        out = hr._compute_options_watch_signal("XYZ", "ON_FREE", summary)
+        self.assertGreater(float(out.get("score") or 0.0), 24.0)
+        self.assertIsNone(out.get("trigger"))
+        self.assertLess(int(((out.get("directionalEvidence") or {}).get("confidencePct") or 100)), hr.OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN)
+
+    def test_yahoo_chain_totals_includes_premium_notional(self):
+        totals = hr._yahoo_chain_totals(
+            [{"volume": 100, "openInterest": 200, "lastPrice": 2.5}],
+            [{"volume": 120, "openInterest": 250, "bid": 3.0, "ask": 3.4}],
+        )
+        self.assertEqual(totals.get("callVol"), 100)
+        self.assertEqual(totals.get("putVol"), 120)
+        self.assertGreater(float(totals.get("totalPremiumNotional") or 0.0), 60000.0)
+        self.assertIsInstance(totals.get("putCallPremium"), float)
 
     def test_compute_options_watch_signal_allows_offhours_prior_session_stale_data(self):
         summary = {

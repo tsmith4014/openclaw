@@ -108,12 +108,22 @@ OPTIONS_FLOW_SYMBOLS = tuple(
 OPTIONS_FLOW_WATCHLIST_MAX = max(1, int(os.getenv("HB_OPTIONS_WATCHLIST_MAX", "6")))
 OPTIONS_FLOW_LONG_DTE_MIN = max(21, int(os.getenv("HB_OPTIONS_LONG_DTE_MIN", "60")))
 OPTIONS_FLOW_LONG_TOTAL_VOL_MIN = max(1000, int(os.getenv("HB_OPTIONS_LONG_TOTAL_VOL_MIN", "30000")))
+OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN = max(
+    500_000,
+    int(os.getenv("HB_OPTIONS_LONG_PREMIUM_NOTIONAL_MIN", "15000000")),
+)
 OPTIONS_FLOW_LONG_PUTCALL_BEARISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BEARISH", "1.35"))
 OPTIONS_FLOW_LONG_PUTCALL_BULLISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BULLISH", "0.74"))
 OPTIONS_FLOW_LONG_DELTA_VOL_MIN = max(500, int(os.getenv("HB_OPTIONS_LONG_DELTA_VOL_MIN", "15000")))
+OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN = max(
+    250_000,
+    int(os.getenv("HB_OPTIONS_LONG_DELTA_PREMIUM_MIN", "6000000")),
+)
+OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN = int(os.getenv("HB_OPTIONS_DIRECTION_CONFIDENCE_MIN", "54"))
 OPTIONS_FLOW_STALE_MAX_MINUTES = max(30, int(os.getenv("HB_OPTIONS_STALE_MAX_MINUTES", "1560")))
 OPTIONS_SESSION_FREEZE_PATH = "data/options_session_freeze.json"
 OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BASELINE", True)
+OPTIONS_CONTRACT_MULTIPLIER = max(1, int(os.getenv("HB_OPTIONS_CONTRACT_MULTIPLIER", "100")))
 OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "120")))
 OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "12")))
 OPTIONS_CONFIRMATION_TOP = max(1, int(os.getenv("HB_OPTIONS_CONFIRMATION_TOP", "3")))
@@ -1313,18 +1323,48 @@ def _nearest_atm_iv(calls, puts, spot):
 
 
 def _yahoo_chain_totals(calls, puts):
-    call_vol = sum(x.get("volume") or 0 for x in (calls or []))
-    put_vol = sum(x.get("volume") or 0 for x in (puts or []))
-    call_oi = sum(x.get("openInterest") or 0 for x in (calls or []))
-    put_oi = sum(x.get("openInterest") or 0 for x in (puts or []))
+    call_vol = put_vol = call_oi = put_oi = 0
+    call_prem = put_prem = 0.0
+
+    for row in calls or []:
+        vol = _to_int(row.get("volume"))
+        oi = _to_int(row.get("openInterest"))
+        px = _estimate_option_contract_price(
+            last_price=row.get("lastPrice"),
+            bid=row.get("bid"),
+            ask=row.get("ask"),
+            mark=row.get("mark"),
+        )
+        call_vol += vol
+        call_oi += oi
+        call_prem += _estimate_contract_premium_notional(vol, px)
+
+    for row in puts or []:
+        vol = _to_int(row.get("volume"))
+        oi = _to_int(row.get("openInterest"))
+        px = _estimate_option_contract_price(
+            last_price=row.get("lastPrice"),
+            bid=row.get("bid"),
+            ask=row.get("ask"),
+            mark=row.get("mark"),
+        )
+        put_vol += vol
+        put_oi += oi
+        put_prem += _estimate_contract_premium_notional(vol, px)
+
     total_oi = call_oi + put_oi
     oi_skew = ((put_oi - call_oi) / total_oi) if total_oi else None
+    total_prem = float(call_prem + put_prem)
     return {
         "callVol": int(call_vol),
         "putVol": int(put_vol),
         "callOI": int(call_oi),
         "putOI": int(put_oi),
         "putCallVol": (put_vol / call_vol) if call_vol else None,
+        "callPremiumNotional": round(float(call_prem), 2),
+        "putPremiumNotional": round(float(put_prem), 2),
+        "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
+        "totalPremiumNotional": round(total_prem, 2),
         "oiSkew": oi_skew,
     }
 
@@ -1348,6 +1388,58 @@ def _to_int(v):
     if fv is None:
         return 0
     return int(fv)
+
+
+def _estimate_option_contract_price(*, last_price=None, bid=None, ask=None, mark=None):
+    last_v = _to_float(last_price)
+    bid_v = _to_float(bid)
+    ask_v = _to_float(ask)
+    mark_v = _to_float(mark)
+    if isinstance(bid_v, (int, float)) and isinstance(ask_v, (int, float)) and bid_v > 0 and ask_v > 0:
+        return float((bid_v + ask_v) / 2.0)
+    for candidate in (last_v, mark_v, ask_v, bid_v):
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            return float(candidate)
+    return None
+
+
+def _estimate_contract_premium_notional(volume, contract_price):
+    vol = _to_int(volume)
+    px = _to_float(contract_price)
+    if vol <= 0 or not isinstance(px, (int, float)) or px <= 0:
+        return 0.0
+    return float(vol * px * OPTIONS_CONTRACT_MULTIPLIER)
+
+
+def _fmt_usd_compact(v):
+    val = _to_float(v)
+    if not isinstance(val, (int, float)) or val <= 0:
+        return "$0"
+    abs_v = abs(float(val))
+    if abs_v >= 1_000_000_000:
+        return f"${abs_v / 1_000_000_000:.2f}B"
+    if abs_v >= 1_000_000:
+        return f"${abs_v / 1_000_000:.2f}M"
+    if abs_v >= 1_000:
+        return f"${abs_v / 1_000:.1f}K"
+    return f"${abs_v:.0f}"
+
+
+def _options_significance_tier(*, long_total_vol, long_premium_notional):
+    vol = int(long_total_vol or 0)
+    prem = _to_float(long_premium_notional) or 0.0
+    score = 0.0
+    if vol > 0:
+        score += min(2.4, math.log10(max(1, vol)) - 3.6)
+    if prem > 0:
+        score += min(2.4, math.log10(max(1.0, prem)) - 6.2)
+    if score >= 2.7:
+        return "extreme"
+    if score >= 1.8:
+        return "high"
+    if score >= 1.0:
+        return "medium"
+    return "low"
 
 
 def _parse_dt_utc(raw, assume_tz=timezone.utc):
@@ -1480,6 +1572,8 @@ def _parse_expiry_utc(expiry, expiry_label=None):
 def _summarize_expiry_flow(expiry_rows, asof_utc):
     long_call = long_put = long_oi_call = long_oi_put = 0
     near_call = near_put = near_oi_call = near_oi_put = 0
+    long_call_prem = long_put_prem = 0.0
+    near_call_prem = near_put_prem = 0.0
     parsed_rows = 0
     unknown_rows = 0
     for row in expiry_rows or []:
@@ -1493,19 +1587,28 @@ def _summarize_expiry_flow(expiry_rows, asof_utc):
         put_vol = int(row.get("putVol") or 0)
         call_oi = int(row.get("callOI") or 0)
         put_oi = int(row.get("putOI") or 0)
+        call_prem = float(row.get("callPremiumNotional") or 0.0)
+        put_prem = float(row.get("putPremiumNotional") or 0.0)
         if dte >= OPTIONS_FLOW_LONG_DTE_MIN:
             long_call += call_vol
             long_put += put_vol
             long_oi_call += call_oi
             long_oi_put += put_oi
+            long_call_prem += call_prem
+            long_put_prem += put_prem
         else:
             near_call += call_vol
             near_put += put_vol
             near_oi_call += call_oi
             near_oi_put += put_oi
+            near_call_prem += call_prem
+            near_put_prem += put_prem
     long_total = long_call + long_put
     near_total = near_call + near_put
     all_total = long_total + near_total
+    long_total_prem = float(long_call_prem + long_put_prem)
+    near_total_prem = float(near_call_prem + near_put_prem)
+    all_total_prem = float(long_total_prem + near_total_prem)
     return {
         "longDteMin": OPTIONS_FLOW_LONG_DTE_MIN,
         "rowsParsed": parsed_rows,
@@ -1517,6 +1620,10 @@ def _summarize_expiry_flow(expiry_rows, asof_utc):
             "putOI": int(long_oi_put),
             "totalVol": int(long_total),
             "totalOI": int(long_oi_call + long_oi_put),
+            "callPremiumNotional": round(float(long_call_prem), 2),
+            "putPremiumNotional": round(float(long_put_prem), 2),
+            "totalPremiumNotional": round(float(long_total_prem), 2),
+            "avgPremiumPerContract": round((float(long_total_prem) / max(1.0, float(long_total))), 2),
         },
         "nearDte": {
             "callVol": int(near_call),
@@ -1525,9 +1632,18 @@ def _summarize_expiry_flow(expiry_rows, asof_utc):
             "putOI": int(near_oi_put),
             "totalVol": int(near_total),
             "totalOI": int(near_oi_call + near_oi_put),
+            "callPremiumNotional": round(float(near_call_prem), 2),
+            "putPremiumNotional": round(float(near_put_prem), 2),
+            "totalPremiumNotional": round(float(near_total_prem), 2),
+            "avgPremiumPerContract": round((float(near_total_prem) / max(1.0, float(near_total))), 2),
         },
         "longPutCallVol": (long_put / long_call) if long_call else None,
+        "longPutCallPremium": (float(long_put_prem) / float(long_call_prem)) if long_call_prem > 0 else None,
         "longShareVol": round((long_total / max(1, all_total)), 4),
+        "longSharePremium": round((long_total_prem / max(1.0, all_total_prem)), 4),
+        "longPremiumNotional": round(float(long_total_prem), 2),
+        "longPremiumThreshold": OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN,
+        "longPremiumThresholdMet": bool(long_total_prem >= float(OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN)),
     }
 
 
@@ -1550,6 +1666,10 @@ def _build_frozen_session_record(summary, state):
         "callOI": summary.get("callOI"),
         "putOI": summary.get("putOI"),
         "putCallVol": summary.get("putCallVol"),
+        "callPremiumNotional": summary.get("callPremiumNotional"),
+        "putPremiumNotional": summary.get("putPremiumNotional"),
+        "putCallPremium": summary.get("putCallPremium"),
+        "totalPremiumNotional": summary.get("totalPremiumNotional"),
         "totalVol": summary.get("totalVol"),
         "totalOI": summary.get("totalOI"),
         "expiryFlow": summary.get("expiryFlow"),
@@ -1636,28 +1756,195 @@ def _attach_prior_session_delta(summary, prior_session):
         "sessionDate": prior_session.get("sessionDate"),
         "callVol": (summary.get("callVol") or 0) - (prior_session.get("callVol") or 0),
         "putVol": (summary.get("putVol") or 0) - (prior_session.get("putVol") or 0),
+        "callPremiumNotional": (summary.get("callPremiumNotional") or 0.0) - (prior_session.get("callPremiumNotional") or 0.0),
+        "putPremiumNotional": (summary.get("putPremiumNotional") or 0.0) - (prior_session.get("putPremiumNotional") or 0.0),
+        "totalPremiumNotional": (summary.get("totalPremiumNotional") or 0.0) - (prior_session.get("totalPremiumNotional") or 0.0),
         "totalVol": (summary.get("totalVol") or 0) - (prior_session.get("totalVol") or 0),
         "longCallVol": (curr_flow.get("callVol") or 0) - (prev_flow.get("callVol") or 0),
         "longPutVol": (curr_flow.get("putVol") or 0) - (prev_flow.get("putVol") or 0),
         "longTotalVol": (curr_flow.get("totalVol") or 0) - (prev_flow.get("totalVol") or 0),
+        "longCallPremiumNotional": (curr_flow.get("callPremiumNotional") or 0.0) - (prev_flow.get("callPremiumNotional") or 0.0),
+        "longPutPremiumNotional": (curr_flow.get("putPremiumNotional") or 0.0) - (prev_flow.get("putPremiumNotional") or 0.0),
+        "longTotalPremiumNotional": (curr_flow.get("totalPremiumNotional") or 0.0) - (prev_flow.get("totalPremiumNotional") or 0.0),
     }
     summary["deltaVsPriorSession"] = delta
     return delta
 
 
+def _compute_directional_bias_evidence(summary, bias_hint):
+    if not isinstance(summary, dict):
+        return {"bias": "neutral", "confidencePct": 50, "supporting": [], "contradicting": [], "availableSignals": 0}
+    expiry_flow = summary.get("expiryFlow") or {}
+    long_pcv = expiry_flow.get("longPutCallVol")
+    long_pcp = expiry_flow.get("longPutCallPremium")
+    total_pcv = summary.get("putCallVol")
+    oi_skew = summary.get("oiSkew")
+    long_share_vol = expiry_flow.get("longShareVol")
+    long_share_prem = expiry_flow.get("longSharePremium")
+
+    candidate_biases = []
+    if str(bias_hint or "").lower() in {"bearish", "bullish"}:
+        candidate_biases.append(str(bias_hint).lower())
+    if not candidate_biases:
+        for candidate in ("bearish", "bullish"):
+            if candidate not in candidate_biases:
+                candidate_biases.append(candidate)
+
+    scored = []
+    for bias in candidate_biases:
+        points = 0.0
+        supporting = []
+        contradicting = []
+        available = 0
+
+        def _mark(name, supportive, detail, pts_support=0.0, pts_contra=0.0):
+            nonlocal points, available
+            available += 1
+            payload = {"name": name, "detail": detail}
+            if supportive is True:
+                supporting.append(payload)
+                points += float(pts_support)
+            elif supportive is False:
+                contradicting.append(payload)
+                points -= float(pts_contra)
+
+        if isinstance(long_pcv, (int, float)):
+            if bias == "bearish":
+                if float(long_pcv) >= OPTIONS_FLOW_LONG_PUTCALL_BEARISH:
+                    _mark(
+                        "longPutCallVol",
+                        True,
+                        f"{float(long_pcv):.2f} >= {OPTIONS_FLOW_LONG_PUTCALL_BEARISH:.2f}",
+                        pts_support=30.0 + min(8.0, (float(long_pcv) - OPTIONS_FLOW_LONG_PUTCALL_BEARISH) * 6.0),
+                    )
+                else:
+                    _mark(
+                        "longPutCallVol",
+                        False,
+                        f"{float(long_pcv):.2f} < {OPTIONS_FLOW_LONG_PUTCALL_BEARISH:.2f}",
+                        pts_contra=20.0,
+                    )
+            else:
+                if float(long_pcv) <= OPTIONS_FLOW_LONG_PUTCALL_BULLISH:
+                    _mark(
+                        "longPutCallVol",
+                        True,
+                        f"{float(long_pcv):.2f} <= {OPTIONS_FLOW_LONG_PUTCALL_BULLISH:.2f}",
+                        pts_support=30.0 + min(8.0, (OPTIONS_FLOW_LONG_PUTCALL_BULLISH - float(long_pcv)) * 10.0),
+                    )
+                else:
+                    _mark(
+                        "longPutCallVol",
+                        False,
+                        f"{float(long_pcv):.2f} > {OPTIONS_FLOW_LONG_PUTCALL_BULLISH:.2f}",
+                        pts_contra=20.0,
+                    )
+
+        if isinstance(long_pcp, (int, float)):
+            if bias == "bearish":
+                if float(long_pcp) >= OPTIONS_FLOW_LONG_PUTCALL_BEARISH:
+                    _mark(
+                        "longPutCallPremium",
+                        True,
+                        f"{float(long_pcp):.2f} >= {OPTIONS_FLOW_LONG_PUTCALL_BEARISH:.2f}",
+                        pts_support=16.0,
+                    )
+                else:
+                    _mark(
+                        "longPutCallPremium",
+                        False,
+                        f"{float(long_pcp):.2f} < {OPTIONS_FLOW_LONG_PUTCALL_BEARISH:.2f}",
+                        pts_contra=10.0,
+                    )
+            else:
+                if float(long_pcp) <= OPTIONS_FLOW_LONG_PUTCALL_BULLISH:
+                    _mark(
+                        "longPutCallPremium",
+                        True,
+                        f"{float(long_pcp):.2f} <= {OPTIONS_FLOW_LONG_PUTCALL_BULLISH:.2f}",
+                        pts_support=16.0,
+                    )
+                else:
+                    _mark(
+                        "longPutCallPremium",
+                        False,
+                        f"{float(long_pcp):.2f} > {OPTIONS_FLOW_LONG_PUTCALL_BULLISH:.2f}",
+                        pts_contra=10.0,
+                    )
+
+        if isinstance(total_pcv, (int, float)):
+            if bias == "bearish":
+                if float(total_pcv) >= 1.05:
+                    _mark("totalPutCallVol", True, f"{float(total_pcv):.2f} >= 1.05", pts_support=9.0)
+                elif float(total_pcv) <= 0.95:
+                    _mark("totalPutCallVol", False, f"{float(total_pcv):.2f} <= 0.95", pts_contra=8.0)
+                else:
+                    _mark("totalPutCallVol", None, f"{float(total_pcv):.2f} neutral")
+            else:
+                if float(total_pcv) <= 0.95:
+                    _mark("totalPutCallVol", True, f"{float(total_pcv):.2f} <= 0.95", pts_support=9.0)
+                elif float(total_pcv) >= 1.05:
+                    _mark("totalPutCallVol", False, f"{float(total_pcv):.2f} >= 1.05", pts_contra=8.0)
+                else:
+                    _mark("totalPutCallVol", None, f"{float(total_pcv):.2f} neutral")
+
+        if isinstance(oi_skew, (int, float)):
+            if bias == "bearish":
+                if float(oi_skew) >= 0.05:
+                    _mark("oiSkew", True, f"{float(oi_skew):+.2f} >= +0.05", pts_support=8.0)
+                elif float(oi_skew) <= -0.05:
+                    _mark("oiSkew", False, f"{float(oi_skew):+.2f} <= -0.05", pts_contra=8.0)
+                else:
+                    _mark("oiSkew", None, f"{float(oi_skew):+.2f} neutral")
+            else:
+                if float(oi_skew) <= -0.05:
+                    _mark("oiSkew", True, f"{float(oi_skew):+.2f} <= -0.05", pts_support=8.0)
+                elif float(oi_skew) >= 0.05:
+                    _mark("oiSkew", False, f"{float(oi_skew):+.2f} >= +0.05", pts_contra=8.0)
+                else:
+                    _mark("oiSkew", None, f"{float(oi_skew):+.2f} neutral")
+
+        if isinstance(long_share_vol, (int, float)):
+            if float(long_share_vol) >= 0.20:
+                _mark("longShareVol", True, f"{float(long_share_vol):.2f} >= 0.20", pts_support=5.0)
+            else:
+                _mark("longShareVol", None, f"{float(long_share_vol):.2f} < 0.20")
+        if isinstance(long_share_prem, (int, float)):
+            if float(long_share_prem) >= 0.20:
+                _mark("longSharePremium", True, f"{float(long_share_prem):.2f} >= 0.20", pts_support=5.0)
+            else:
+                _mark("longSharePremium", None, f"{float(long_share_prem):.2f} < 0.20")
+
+        confidence = int(clamp(round(50.0 + points), 5, 95))
+        scored.append({
+            "bias": bias,
+            "confidencePct": confidence,
+            "supporting": supporting,
+            "contradicting": contradicting,
+            "availableSignals": available,
+        })
+
+    chosen = max(scored, key=lambda row: (int(row.get("confidencePct") or 0), len(row.get("supporting") or [])))
+    if int(chosen.get("confidencePct") or 0) < 52:
+        chosen["bias"] = "neutral"
+    return chosen
+
+
 def _compute_options_watch_signal(symbol, state, summary):
     if not isinstance(summary, dict):
-        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": []}
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": [], "directionalEvidence": None}
     offhours_prior = _allow_offhours_prior_session(summary)
     if state != "ON_FREE" and not offhours_prior:
-        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": []}
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": [], "directionalEvidence": None}
     freshness = str(summary.get("sourceFreshness") or "unknown")
     if freshness == "stale" and not offhours_prior:
-        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": ["stale-source"]}
+        return {"score": 0, "bias": "neutral", "trigger": None, "reasons": ["stale-source"], "directionalEvidence": None}
     expiry_flow = summary.get("expiryFlow") or {}
     long_flow = expiry_flow.get("longDte") or {}
     long_total = int(long_flow.get("totalVol") or 0)
+    long_prem = float(long_flow.get("totalPremiumNotional") or 0.0)
     long_pcv = expiry_flow.get("longPutCallVol")
+    long_pcp = expiry_flow.get("longPutCallPremium")
     delta = summary.get("deltaVsPriorSession") or {}
     score = 0.0
     reasons = []
@@ -1665,6 +1952,9 @@ def _compute_options_watch_signal(symbol, state, summary):
     if long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN:
         score += min(40.0, 10.0 + (math.log10(max(1, long_total)) * 8.0))
         reasons.append(f"longVol={long_total}")
+    if long_prem >= float(OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN):
+        score += min(18.0, 6.0 + (math.log10(max(1.0, long_prem)) - 6.0) * 3.6)
+        reasons.append(f"longPrem={_fmt_usd_compact(long_prem)}")
     if isinstance(long_pcv, (int, float)):
         if long_pcv >= OPTIONS_FLOW_LONG_PUTCALL_BEARISH:
             score += min(28.0, (float(long_pcv) - OPTIONS_FLOW_LONG_PUTCALL_BEARISH) * 22.0 + 10.0)
@@ -1676,6 +1966,8 @@ def _compute_options_watch_signal(symbol, state, summary):
             bias = "bullish"
     long_put_delta = int(delta.get("longPutVol") or 0)
     long_call_delta = int(delta.get("longCallVol") or 0)
+    long_put_prem_delta = float(delta.get("longPutPremiumNotional") or 0.0)
+    long_call_prem_delta = float(delta.get("longCallPremiumNotional") or 0.0)
     if OPTIONS_USE_PRIOR_SESSION_BASELINE and delta:
         if long_put_delta >= OPTIONS_FLOW_LONG_DELTA_VOL_MIN and long_put_delta > max(1, long_call_delta) * 1.2:
             score += min(22.0, (long_put_delta / max(1.0, OPTIONS_FLOW_LONG_DELTA_VOL_MIN)) * 8.0)
@@ -1685,24 +1977,61 @@ def _compute_options_watch_signal(symbol, state, summary):
             score += min(22.0, (long_call_delta / max(1.0, OPTIONS_FLOW_LONG_DELTA_VOL_MIN)) * 8.0)
             reasons.append(f"callDelta={long_call_delta}")
             bias = "bullish"
+        if (
+            long_put_prem_delta >= OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN
+            and long_put_prem_delta > max(1.0, long_call_prem_delta) * 1.2
+        ):
+            score += min(14.0, (long_put_prem_delta / max(1.0, float(OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN))) * 4.0)
+            reasons.append(f"putPremDelta={_fmt_usd_compact(long_put_prem_delta)}")
+            bias = "bearish"
+        if (
+            long_call_prem_delta >= OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN
+            and long_call_prem_delta > max(1.0, long_put_prem_delta) * 1.2
+        ):
+            score += min(14.0, (long_call_prem_delta / max(1.0, float(OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN))) * 4.0)
+            reasons.append(f"callPremDelta={_fmt_usd_compact(long_call_prem_delta)}")
+            bias = "bullish"
+    directional = _compute_directional_bias_evidence(summary, bias if bias in {"bearish", "bullish"} else None)
+    direction_conf = int(directional.get("confidencePct") or 50)
+    direction_bias = str(directional.get("bias") or "neutral")
+    if direction_bias in {"bearish", "bullish"}:
+        bias = direction_bias
+    score += clamp((direction_conf - 50.0) * 0.22, -7.5, 9.0)
+    reasons.append(f"directionConf={direction_conf}")
+    if isinstance(long_pcp, (int, float)):
+        reasons.append(f"longPremSkew={float(long_pcp):.2f}")
     if offhours_prior:
         score *= 0.82
         reasons.append("offhoursPriorSession")
     trigger = None
-    if score >= 24.0 and long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN and reasons:
+    if (
+        score >= 24.0
+        and long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN
+        and direction_conf >= OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN
+        and reasons
+    ):
+        long_prem_text = _fmt_usd_compact(long_prem)
         if bias == "bearish":
             trigger = (
                 f"{symbol} unusual options activity (long-dated): put-side skew (put/call vol skew {float(long_pcv or 0.0):.2f}) "
-                f"with long-dated volume {long_total}"
+                f"with long-dated volume {long_total} and est premium notional {long_prem_text}"
             )
         elif bias == "bullish":
             trigger = (
                 f"{symbol} unusual options activity (long-dated): call-side skew (put/call vol skew {float(long_pcv or 0.0):.2f}) "
-                f"with long-dated volume {long_total}"
+                f"with long-dated volume {long_total} and est premium notional {long_prem_text}"
             )
         if trigger and offhours_prior:
             trigger = f"{trigger} [off-hours prior-session]"
-    return {"score": round(score, 2), "bias": bias, "trigger": trigger, "reasons": reasons}
+    return {
+        "score": round(score, 2),
+        "bias": bias,
+        "trigger": trigger,
+        "reasons": reasons,
+        "directionalEvidence": directional,
+        "longPremiumNotional": round(float(long_prem), 2),
+        "significanceTier": _options_significance_tier(long_total_vol=long_total, long_premium_notional=long_prem),
+    }
 
 
 def fetch_nasdaq_options_summary(symbol="SLV"):
@@ -1723,6 +2052,7 @@ def fetch_nasdaq_options_summary(symbol="SLV"):
         source_asof_utc = _parse_nasdaq_last_trade_asof(source_asof_raw)
 
         call_vol = put_vol = call_oi = put_oi = 0
+        call_prem = put_prem = 0.0
         expiry_map = {}
         for row in rows:
             strike = _to_float(row.get("strike"))
@@ -1733,20 +2063,55 @@ def fetch_nasdaq_options_summary(symbol="SLV"):
             p_v = _to_int(row.get("p_Volume"))
             c_oi = _to_int(row.get("c_Openinterest"))
             p_oi = _to_int(row.get("p_Openinterest"))
+            c_px = _estimate_option_contract_price(
+                last_price=row.get("c_Last") or row.get("c_LastSale"),
+                bid=row.get("c_Bid"),
+                ask=row.get("c_Ask"),
+                mark=row.get("c_Mark"),
+            )
+            p_px = _estimate_option_contract_price(
+                last_price=row.get("p_Last") or row.get("p_LastSale"),
+                bid=row.get("p_Bid"),
+                ask=row.get("p_Ask"),
+                mark=row.get("p_Mark"),
+            )
             call_vol += c_v
             put_vol += p_v
             call_oi += c_oi
             put_oi += p_oi
-            exp_row = expiry_map.setdefault(exp, {"callVol": 0, "putVol": 0, "callOI": 0, "putOI": 0})
+            call_prem += _estimate_contract_premium_notional(c_v, c_px)
+            put_prem += _estimate_contract_premium_notional(p_v, p_px)
+            exp_row = expiry_map.setdefault(
+                exp,
+                {
+                    "callVol": 0,
+                    "putVol": 0,
+                    "callOI": 0,
+                    "putOI": 0,
+                    "callPremiumNotional": 0.0,
+                    "putPremiumNotional": 0.0,
+                },
+            )
             exp_row["callVol"] += c_v
             exp_row["putVol"] += p_v
             exp_row["callOI"] += c_oi
             exp_row["putOI"] += p_oi
+            exp_row["callPremiumNotional"] += _estimate_contract_premium_notional(c_v, c_px)
+            exp_row["putPremiumNotional"] += _estimate_contract_premium_notional(p_v, p_px)
 
         total_oi = call_oi + put_oi
         exp_rows = []
         for i, (exp, vals) in enumerate(expiry_map.items()):
-            exp_rows.append({"expiry": i, "expiryLabel": exp, "atmIV": None, **vals})
+            exp_rows.append({
+                "expiry": i,
+                "expiryLabel": exp,
+                "atmIV": None,
+                **vals,
+                "totalPremiumNotional": round(float((vals.get("callPremiumNotional") or 0.0) + (vals.get("putPremiumNotional") or 0.0)), 2),
+                "putCallPremium": (
+                    float(vals.get("putPremiumNotional") or 0.0) / float(vals.get("callPremiumNotional") or 0.0)
+                ) if float(vals.get("callPremiumNotional") or 0.0) > 0 else None,
+            })
 
         return {
             "source": "nasdaq-chain",
@@ -1761,6 +2126,10 @@ def fetch_nasdaq_options_summary(symbol="SLV"):
             "putOI": int(put_oi),
             "putCallVol": (put_vol / call_vol) if call_vol else None,
             "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "callPremiumNotional": round(float(call_prem), 2),
+            "putPremiumNotional": round(float(put_prem), 2),
+            "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
+            "totalPremiumNotional": round(float(call_prem + put_prem), 2),
             "totalVol": int(call_vol + put_vol),
             "totalOI": int(total_oi),
             "atmIvTermSlope": None,
@@ -1788,6 +2157,7 @@ def fetch_cboe_options_summary(symbol="SLV"):
             source_asof_utc = _parse_dt_utc(source_timestamp_raw, assume_tz=NY_TZ)
 
         call_vol = put_vol = call_oi = put_oi = 0
+        call_prem = put_prem = 0.0
         exp_iv = {}
         exp_rows = {}
         spot_hint = None
@@ -1802,21 +2172,41 @@ def fetch_cboe_options_summary(symbol="SLV"):
             vol = _to_int(row.get("volume"))
             oi = _to_int(row.get("open_interest"))
             iv = _to_float(row.get("iv"))
+            px = _estimate_option_contract_price(
+                last_price=row.get("last_trade_price"),
+                bid=row.get("bid"),
+                ask=row.get("ask"),
+                mark=row.get("mark"),
+            )
 
             if cp == "C":
                 call_vol += vol
                 call_oi += oi
+                call_prem += _estimate_contract_premium_notional(vol, px)
             else:
                 put_vol += vol
                 put_oi += oi
+                put_prem += _estimate_contract_premium_notional(vol, px)
 
-            er = exp_rows.setdefault(exp, {"callVol": 0, "putVol": 0, "callOI": 0, "putOI": 0})
+            er = exp_rows.setdefault(
+                exp,
+                {
+                    "callVol": 0,
+                    "putVol": 0,
+                    "callOI": 0,
+                    "putOI": 0,
+                    "callPremiumNotional": 0.0,
+                    "putPremiumNotional": 0.0,
+                },
+            )
             if cp == "C":
                 er["callVol"] += vol
                 er["callOI"] += oi
+                er["callPremiumNotional"] += _estimate_contract_premium_notional(vol, px)
             else:
                 er["putVol"] += vol
                 er["putOI"] += oi
+                er["putPremiumNotional"] += _estimate_contract_premium_notional(vol, px)
 
             if isinstance(iv, (int, float)) and iv > 0:
                 exp_iv.setdefault(exp, []).append(float(iv))
@@ -1831,10 +2221,14 @@ def fetch_cboe_options_summary(symbol="SLV"):
         out_rows = []
         for exp in expiry_keys:
             ivs = exp_iv.get(exp, [])
+            c_prem = float((exp_rows[exp] or {}).get("callPremiumNotional") or 0.0)
+            p_prem = float((exp_rows[exp] or {}).get("putPremiumNotional") or 0.0)
             out_rows.append({
                 "expiry": exp,
                 "atmIV": float(statistics.fmean(ivs)) if ivs else None,
                 **exp_rows[exp],
+                "totalPremiumNotional": round(float(c_prem + p_prem), 2),
+                "putCallPremium": (float(p_prem) / float(c_prem)) if c_prem > 0 else None,
             })
 
         iv_term_slope = None
@@ -1855,6 +2249,10 @@ def fetch_cboe_options_summary(symbol="SLV"):
             "putOI": int(put_oi),
             "putCallVol": (put_vol / call_vol) if call_vol else None,
             "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "callPremiumNotional": round(float(call_prem), 2),
+            "putPremiumNotional": round(float(put_prem), 2),
+            "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
+            "totalPremiumNotional": round(float(call_prem + put_prem), 2),
             "totalVol": int(call_vol + put_vol),
             "totalOI": int(total_oi),
             "atmIvTermSlope": iv_term_slope,
@@ -1941,6 +2339,8 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
         put_vol = sum(r.get("putVol") or 0 for r in expiry_rows)
         call_oi = sum(r.get("callOI") or 0 for r in expiry_rows)
         put_oi = sum(r.get("putOI") or 0 for r in expiry_rows)
+        call_prem = sum(float(r.get("callPremiumNotional") or 0.0) for r in expiry_rows)
+        put_prem = sum(float(r.get("putPremiumNotional") or 0.0) for r in expiry_rows)
         total_oi = call_oi + put_oi
 
         # Near-ATM IV term slope proxy: back minus front (positive => upward term structure)
@@ -1964,6 +2364,10 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             "putOI": int(put_oi),
             "putCallVol": (put_vol / call_vol) if call_vol else None,
             "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+            "callPremiumNotional": round(float(call_prem), 2),
+            "putPremiumNotional": round(float(put_prem), 2),
+            "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
+            "totalPremiumNotional": round(float(call_prem + put_prem), 2),
             "totalVol": int(call_vol + put_vol),
             "totalOI": int(total_oi),
             "atmIvTermSlope": iv_term_slope,
@@ -2233,6 +2637,10 @@ def collect_options_universe(symbols, run_ts_utc):
                 "callOI": opt.get("callOI"),
                 "putOI": opt.get("putOI"),
                 "putCallVol": pcv,
+                "callPremiumNotional": opt.get("callPremiumNotional"),
+                "putPremiumNotional": opt.get("putPremiumNotional"),
+                "putCallPremium": opt.get("putCallPremium"),
+                "totalPremiumNotional": opt.get("totalPremiumNotional"),
                 "oiSkew": opt.get("oiSkew"),
                 "atmIvTermSlope": opt.get("atmIvTermSlope"),
                 "chainCompleteness": completeness,
@@ -2287,6 +2695,10 @@ def collect_options_universe(symbols, run_ts_utc):
                 "sourceFreshness": "unknown",
                 "sourceSessionDate": run_ts_utc.date().isoformat(),
                 "sourceAgeMinutes": None,
+                "callPremiumNotional": 0.0,
+                "putPremiumNotional": 0.0,
+                "putCallPremium": None,
+                "totalPremiumNotional": 0.0,
                 "capturedAtUtc": run_ts_utc.isoformat(),
                 "note": missing_note,
                 "deltaVsPrevRun": {"prevTs": prev_opt.get("ts") if prev_opt else None},
@@ -2340,10 +2752,17 @@ def collect_options_universe(symbols, run_ts_utc):
             "totalVol": summary.get("totalVol"),
             "longDteMin": expiry_flow.get("longDteMin"),
             "longDteTotalVol": long_flow.get("totalVol"),
+            "longDteTotalPremiumNotional": long_flow.get("totalPremiumNotional"),
+            "longDteAvgPremiumPerContract": long_flow.get("avgPremiumPerContract"),
             "longDtePutCallVol": expiry_flow.get("longPutCallVol"),
+            "longDtePutCallPremium": expiry_flow.get("longPutCallPremium"),
             "longDteShareVol": expiry_flow.get("longShareVol"),
+            "longDteSharePremium": expiry_flow.get("longSharePremium"),
             "anomalyScore": watch.get("score"),
             "bias": watch.get("bias"),
+            "significanceTier": watch.get("significanceTier"),
+            "directionalEvidence": watch.get("directionalEvidence"),
+            "directionalConfidencePct": (watch.get("directionalEvidence") or {}).get("confidencePct"),
             "trigger": watch.get("trigger"),
             "reasons": watch.get("reasons"),
             "deltaVsPriorSession": summary.get("deltaVsPriorSession"),
@@ -2832,18 +3251,33 @@ def compute_options_flow_component(options_state, options_summary, options_watch
     watch = options_watchlist if isinstance(options_watchlist, list) else []
     free_score = float(summary.get("freeScore") or 0.0)
     top_anomaly = 0.0
+    top_direction_conf = 0.0
+    top_long_prem = 0.0
     triggered = 0
     fresh = 0
     for row in watch:
         a = row.get("anomalyScore")
         if isinstance(a, (int, float)):
             top_anomaly = max(top_anomaly, float(a))
+        d = row.get("directionalConfidencePct")
+        if isinstance(d, (int, float)):
+            top_direction_conf = max(top_direction_conf, float(d))
+        lp = row.get("longDteTotalPremiumNotional")
+        if isinstance(lp, (int, float)):
+            top_long_prem = max(top_long_prem, float(lp))
         if row.get("trigger"):
             triggered += 1
         if str(row.get("sourceFreshness") or "").lower() == "fresh":
             fresh += 1
     freshness = str(summary.get("sourceFreshness") or "").lower()
-    score = (free_score * 0.58) + (top_anomaly * 0.65) + (min(triggered, 3) * 6.0)
+    score = (
+        (free_score * 0.54)
+        + (top_anomaly * 0.62)
+        + (min(triggered, 3) * 6.0)
+        + clamp((top_direction_conf - 50.0) * 0.20, -6.0, 8.0)
+    )
+    if top_long_prem >= float(OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN):
+        score += min(7.0, (math.log10(max(1.0, top_long_prem)) - 6.5) * 2.2)
     if freshness == "stale":
         score -= 8.0
     elif freshness == "fresh":
@@ -2855,10 +3289,14 @@ def compute_options_flow_component(options_state, options_summary, options_watch
         quality *= 0.82
     if watch:
         quality *= clamp(0.78 + (0.22 * (fresh / max(1, len(watch)))), 0.72, 1.0)
+        if top_direction_conf > 0:
+            quality *= clamp(0.72 + (0.28 * (top_direction_conf / 100.0)), 0.68, 1.0)
     return {
         "score": round(float(clamp(score, 20.0, 92.0)), 2),
         "quality": round(float(clamp(quality, 0.35, 1.0)), 3),
         "topAnomaly": round(top_anomaly, 2),
+        "topDirectionConfidencePct": int(round(top_direction_conf)) if top_direction_conf > 0 else None,
+        "topLongPremiumNotional": round(float(top_long_prem), 2),
         "triggeredSymbols": triggered,
         "freshSymbols": fresh,
         "watchlistSize": len(watch),
@@ -2922,6 +3360,7 @@ def compute_confidence_composite(
             "quality": round(quality, 3),
             "baseWeight": round(float(base_weight), 3),
             "effectiveWeight": round(float(eff_w), 3),
+            "weightedContribution": round(float(score * eff_w), 3),
         })
     pre_penalty = weighted_sum / max(1e-9, weight_sum)
 
@@ -2983,12 +3422,17 @@ def build_human_readable_sections(
         state = row.get("state")
         pcv = row.get("longDtePutCallVol")
         long_vol = row.get("longDteTotalVol")
+        long_prem = row.get("longDteTotalPremiumNotional")
         fresh = row.get("sourceFreshness")
+        dir_conf = row.get("directionalConfidencePct")
+        tier = row.get("significanceTier")
         reasons = row.get("reasons") if isinstance(row, dict) else []
         offhours_tag = " [prior-session]" if isinstance(reasons, list) and "offhoursPriorSession" in reasons else ""
         signal = "TRIGGER" if row.get("trigger") else "observe"
         watch_lines.append(
-            f"{symbol}: {signal}{offhours_tag}, state={state}, longDTEvol={long_vol}, longDTE put/call={pcv}, freshness={fresh}"
+            f"{symbol}: {signal}{offhours_tag}, state={state}, longDTEvol={long_vol}, "
+            f"longDTE premium~{_fmt_usd_compact(long_prem)}, longDTE put/call={pcv}, "
+            f"directionConf={dir_conf}, significance={tier}, freshness={fresh}"
         )
     if not watch_lines:
         watch_lines.append("No options watchlist candidates on this run.")
@@ -3002,6 +3446,13 @@ def build_human_readable_sections(
             f"macro={comp_map.get('macroProfile', {}).get('score')}, "
             f"fundamental={comp_map.get('fundamental', {}).get('score')}."
         ),
+        (
+            "Confidence path: "
+            f"prePenalty={confidence_composite.get('prePenaltyScore') if isinstance(confidence_composite, dict) else None}, "
+            f"preCal={confidence_composite.get('preCalibrationConfidence') if isinstance(confidence_composite, dict) else None}, "
+            f"postCal={confidence_composite.get('postCalibrationConfidence') if isinstance(confidence_composite, dict) else None}, "
+            f"smoothed={confidence_composite.get('smoothedConfidence') if isinstance(confidence_composite, dict) else confidence}."
+        ),
         f"Triggers detected: {len(triggers or [])}.",
     ]
 
@@ -3013,7 +3464,10 @@ def build_human_readable_sections(
         },
         "watchlistFields": {
             "longDteTotalVol": "Total options volume in long-dated expiries (>= HB_OPTIONS_LONG_DTE_MIN days).",
+            "longDteTotalPremiumNotional": "Estimated premium notional from traded contracts (volume * premium * contract multiplier).",
             "longDtePutCallVol": "Long-dated put/call volume skew (>1 put-heavy, <1 call-heavy).",
+            "longDtePutCallPremium": "Long-dated put/call premium skew (>1 put-premium-heavy, <1 call-premium-heavy).",
+            "directionalConfidencePct": "How strongly multi-factor options evidence supports bullish/bearish bias.",
             "sourceFreshness": "Feed recency label based on source as-of timestamp.",
             "prior-session marker": "[prior-session] means off-hours prior-session data was used with a confidence penalty.",
         },
@@ -9351,6 +9805,10 @@ def main():
             "sourceFreshness": "unknown",
             "sourceSessionDate": run_ts_utc.date().isoformat(),
             "sourceAgeMinutes": None,
+            "callPremiumNotional": 0.0,
+            "putPremiumNotional": 0.0,
+            "putCallPremium": None,
+            "totalPremiumNotional": 0.0,
             "note": "No live options chain available on this run",
         }
 
@@ -9476,6 +9934,11 @@ def main():
     state["prevConfidence"] = conf
     confidence_composite["postCalibrationConfidence"] = int(raw_conf)
     confidence_composite["smoothedConfidence"] = int(conf)
+    confidence_composite["smoothing"] = {
+        "prevConfidence": int(prev_conf),
+        "rawWeight": 0.28,
+        "prevWeight": 0.72,
+    }
 
     light = "Bear" if len(triggers) >= 3 else "Neutral"
 
@@ -9619,8 +10082,23 @@ def main():
             f"Options wide-net scan ({len(options_symbols)} symbols) then watchlist whittle: {', '.join(options_symbols)}",
             f"Options candidate universe size: {int(options_scan_meta.get('candidateUniverseSize') or 0)} symbols.",
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
+            (
+                "Confidence path: "
+                f"prePenalty={confidence_composite.get('prePenaltyScore')}, "
+                f"preCal={confidence_composite.get('preCalibrationConfidence')}, "
+                f"postCal={confidence_composite.get('postCalibrationConfidence')}, "
+                f"smoothed={confidence_composite.get('smoothedConfidence')}."
+            ),
         ],
     }
+    if options_watchlist:
+        top_watch = options_watchlist[0]
+        out["notes"].append(
+            "Top options watch significance: "
+            f"{top_watch.get('symbol')} tier={top_watch.get('significanceTier')} "
+            f"longPrem={_fmt_usd_compact(top_watch.get('longDteTotalPremiumNotional'))} "
+            f"directionConf={top_watch.get('directionalConfidencePct')}."
+        )
     if options_scan_notes:
         out["notes"].extend(options_scan_notes)
     if options_source_health.get("status") == "ok":
