@@ -7,7 +7,7 @@ A signal is only valuable if it improves decisions (entry quality, risk control,
 
 ## Weekly KPIs (must track)
 1. Alerts emitted
-2. Actionable alerts (% with clear playbook action)
+2. Actionable alerts (% that clear the tighter recommendation bar)
 3. Directional hit rate at T+1 and T+3 sessions
 4. Average forward move after alert (absolute and direction-adjusted)
 5. False-positive rate (signal fired, no follow-through)
@@ -26,13 +26,34 @@ A signal is only valuable if it improves decisions (entry quality, risk control,
 - Fast reaction: 1 session
 - Swing confirmation: 3 sessions
 
+## Current Automation
+- `trade_outcomes` is now auto-labeled from stored `signal_events` plus free Stooq daily closes.
+- Intraday alerts use the next session as the entry baseline to avoid same-day close lookahead.
+- Post-close alerts use the same completed session close as the baseline.
+- Heartbeat scorecard summaries are now scoped to `actionability='actionable'` by default so paper-trade tuning only reacts to recommendation-grade setups.
+- Recommendation thresholds now auto-tighten when actionable T+1/T+3 history degrades.
+- Current DB labels:
+  - `horizon_1s_move_pct`
+  - `horizon_3s_move_pct`
+  - `directional_hit_1s`
+  - `directional_hit_3s`
+  - `opportunity_1s`
+  - `opportunity_3s`
+  - `grade`
+- `grade` meaning:
+  - `A`: correct at T+1 and T+3 with meaningful follow-through
+  - `B`: correct, but follow-through is smaller or only partially mature
+  - `C`: mixed / partial confirmation
+  - `D`: wrong-way / low-information outcome
+
 ## Playbook Mapping (initial)
-- Fib break below 50% + volume/vol confirmation + bearish skew -> Put debit spread bias
-- Reclaim + hold above 50% + confirmation breadth -> Call debit spread bias
+- Bearish long-dated unusual-options setup with strong direction confirmation -> Put debit spread bias
+- Bullish long-dated unusual-options setup with strong direction confirmation -> Call debit spread bias
+- Trigger board hit but recommendation bar not cleared -> Watchlist only / no paper trade
 - Mixed signals / no confirmation -> No trade
 
 ## Process Rules
-- Freeze tuning for 2 weeks while measuring this scorecard.
+- Use controlled tuning only (no ad-hoc changes during a session).
 - Any parameter change must include:
   - reason
   - expected KPI impact

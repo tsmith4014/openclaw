@@ -358,6 +358,7 @@ class HeartbeatCalibrationTests(unittest.TestCase):
 class RotatingBatchTests(unittest.TestCase):
     def test_calm_soft_stop_requires_min_processed_ratio(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         original_build_batch = hr.build_rotating_batch
         original_monotonic = hr.time.monotonic
         try:
@@ -380,6 +381,7 @@ class RotatingBatchTests(unittest.TestCase):
                     }
                 return None
             hr.parse_quote = fake_quote
+            hr.parse_daily = lambda sym, timeout=3.0: []
 
             ticks = iter([0.0, 0.4, 0.9, 1.4, 1.9, 2.6, 3.2, 3.45, 3.7, 3.9, 4.1, 4.3])
             hr.time.monotonic = lambda: next(ticks, 4.5)
@@ -399,15 +401,18 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertFalse(meta.get("softBudgetStop"))
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
             hr.build_rotating_batch = original_build_batch
             hr.time.monotonic = original_monotonic
 
     def test_stressed_pressure_caps_bucket_attempts(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             state = {
                 "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeBatchSize": 12,
@@ -424,6 +429,7 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertLessEqual(meta["bucketCap"]["R3K"], hr.UNIVERSE_BUCKET_CAP_STRESSED)
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
 
     def test_calibration_reports_effective_samples_and_brier(self):
         rows = []
@@ -508,10 +514,12 @@ class RotatingBatchTests(unittest.TestCase):
 
     def test_analyze_advances_offsets_by_attempted_symbols(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             state = {
                 "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeBatchSize": 9,
@@ -525,6 +533,7 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertTrue(any(int(v) > 0 for v in second_offsets.values()))
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
 
     def test_coverage_bias_magnitude_can_shift_multiple_slots(self):
         state = {
@@ -735,12 +744,14 @@ class RotatingBatchTests(unittest.TestCase):
 
     def test_soft_stop_uses_active_batch_buckets_only(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         original_monotonic = hr.time.monotonic
         original_build_rotating_batch = hr.build_rotating_batch
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.4, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             hr.build_rotating_batch = lambda state: [("SPX", "JPM", "jpm.us"), ("SPX", "XOM", "xom.us")]
             ticks = {"n": 0}
             def fake_monotonic():
@@ -761,11 +772,13 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertFalse(meta.get("timedOut"))
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
             hr.time.monotonic = original_monotonic
             hr.build_rotating_batch = original_build_rotating_batch
 
     def test_soft_stop_waits_for_min_hit_breadth_in_calm_regime(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         original_monotonic = hr.time.monotonic
         try:
             ndx_syms = set(hr.UNIVERSE_BUCKETS.get("NDX", {}).values())
@@ -779,6 +792,7 @@ class RotatingBatchTests(unittest.TestCase):
                 }
 
             hr.parse_quote = flaky_quote
+            hr.parse_daily = lambda sym, timeout=3.0: []
             ticks = {"n": 0}
 
             def fake_monotonic():
@@ -800,10 +814,12 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertLess(sum(1 for v in meta.get("bucketHits", {}).values() if v > 0), 2)
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
             hr.time.monotonic = original_monotonic
 
     def test_calm_soft_stop_waits_for_attempted_coverage_ratio_floor(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         original_monotonic = hr.time.monotonic
         original_build_rotating_batch = hr.build_rotating_batch
         try:
@@ -817,6 +833,7 @@ class RotatingBatchTests(unittest.TestCase):
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
 
             ticks = iter([0.0, 0.3, 0.7, 1.0, 1.3, 1.6, 3.3, 3.5, 3.7, 3.9])
             hr.time.monotonic = lambda: next(ticks, 4.1)
@@ -834,15 +851,18 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertFalse(meta.get("timedOut"))
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
             hr.time.monotonic = original_monotonic
             hr.build_rotating_batch = original_build_rotating_batch
 
     def test_stressed_low_reliability_bucket_cap_is_tighter(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             state = {
                 "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeBatchSize": 12,
@@ -858,13 +878,16 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertLessEqual(meta["bucketCap"]["SPX"], 2)
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
 
     def test_runtime_min_attempts_per_bucket_reflected_in_scan_meta(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             state = {
                 "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeBatchSize": 9,
@@ -876,6 +899,7 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertEqual(meta.get("requiredAttemptsPerBucket"), {"SPX": 2, "NDX": 2, "R3K": 2})
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
 
     def test_calm_default_min_attempts_per_bucket_is_two(self):
         state = {
@@ -894,10 +918,12 @@ class RotatingBatchTests(unittest.TestCase):
 
     def test_runtime_bucket_share_guardrail_caps_bucket_attempts(self):
         original_parse_quote = hr.parse_quote
+        original_parse_daily = hr.parse_daily
         try:
             hr.parse_quote = lambda sym, timeout=2.5: {
                 "date": "2026-02-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000.0
             }
+            hr.parse_daily = lambda sym, timeout=3.0: []
             state = {
                 "universeOffsets": {"SPX": 0, "NDX": 0, "R3K": 0},
                 "universeBatchSize": 11,
@@ -910,6 +936,7 @@ class RotatingBatchTests(unittest.TestCase):
             self.assertLessEqual(meta["bucketCap"]["SPX"], 5)
         finally:
             hr.parse_quote = original_parse_quote
+            hr.parse_daily = original_parse_daily
 
 
     def test_coverage_catchup_bias_shortens_timeout_for_already_covered_bucket(self):
@@ -6294,6 +6321,23 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertEqual(rg.get("actionability"), "no_trade")
         self.assertIn("LOW_CONFIDENCE", rg.get("noTradeReasons", []))
 
+    def test_build_risk_guardrails_allows_single_trigger_options_override(self):
+        rg = hr.build_risk_guardrails(
+            should_alert=True,
+            critical=False,
+            confidence=62,
+            trigger_count=1,
+            options_state="ON_FREE",
+            trigger_family="options",
+            data_error_count=0,
+            risk_load={"lookbackHours": 24, "actionableSignals": 0, "symbolActionableSignals": 0},
+            recommendation_ready=True,
+            single_trigger_options_actionable=True,
+        )
+        self.assertEqual(rg.get("decision"), "WATCHLIST_ALERT")
+        self.assertEqual(rg.get("actionability"), "actionable")
+        self.assertEqual(rg.get("decisionReason"), "Single high-quality options trigger passed elevated actionability gate")
+
     def test_store_signal_event_and_outcome_stub_persists_rows(self):
         now = "2026-02-23T18:00:00+00:00"
         payload = {
@@ -6374,6 +6418,235 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         conn.close()
         self.assertEqual(signal_symbol, ("SPY",))
         self.assertEqual(outcome_symbol, ("SPY",))
+
+    def test_run_trade_outcome_labeling_updates_metrics_grade_and_structure(self):
+        payload = {
+            "eventId": "evt-label-001",
+            "asOf": "2026-03-03T21:15:00+00:00",
+            "focusSymbol": "PFE",
+            "trafficLight": "Bull",
+            "directionBias": "bullish",
+            "confidence": 68,
+            "triggers": ["PFE unusual options activity (long-dated): call-side skew with long-dated premium 26000000"],
+            "expectedHorizonSessions": 3,
+            "invalidationLevel": None,
+            "triggerFamily": "options",
+            "reasonCodes": ["OPTIONS_FLOW_ANOMALY"],
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsFreeScore": 89,
+            "signalBucket": "options_enhanced",
+            "shouldAlert": True,
+            "critical": False,
+            "playbookAction": "call_debit_spread",
+            "riskGuardrails": {
+                "actionability": "actionable",
+                "decision": "WATCHLIST_ALERT",
+                "decisionReason": "Meets confidence/trigger/risk constraints for human review",
+                "constraints": {"humanExecutionOnly": True},
+            },
+        }
+        ok = hr.store_signal_event_and_outcome_stub(payload)
+        self.assertTrue(ok)
+
+        old_parse_daily = hr.parse_daily
+        hr.parse_daily = lambda sym, timeout=3.0: [
+            {"date": "2026-03-03", "close": 100.0, "volume": 1.0},
+            {"date": "2026-03-04", "close": 104.0, "volume": 1.0},
+            {"date": "2026-03-05", "close": 106.0, "volume": 1.0},
+            {"date": "2026-03-06", "close": 112.0, "volume": 1.0},
+        ]
+        try:
+            result = hr.run_trade_outcome_labeling(max_rows=10, strict=False, now_utc=datetime(2026, 3, 6, tzinfo=timezone.utc))
+        finally:
+            hr.parse_daily = old_parse_daily
+
+        self.assertEqual(result.get("status"), "ok")
+        self.assertEqual(result.get("updatedRows"), 1)
+
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT horizon_1s_move_pct, horizon_3s_move_pct, directional_hit_1s, directional_hit_3s,
+                   opportunity_1s, opportunity_3s, trade_structure, entry_quality, grade
+            FROM trade_outcomes
+            WHERE event_id = ?
+            """,
+            (payload["eventId"],),
+        )
+        row = cur.fetchone()
+        conn.close()
+
+        self.assertAlmostEqual(row[0], 4.0, places=4)
+        self.assertAlmostEqual(row[1], 12.0, places=4)
+        self.assertEqual(row[2], 1)
+        self.assertEqual(row[3], 1)
+        self.assertEqual(row[4], 1)
+        self.assertEqual(row[5], 1)
+        self.assertEqual(row[6], "call_debit_spread")
+        self.assertEqual(row[7], "medium")
+        self.assertEqual(row[8], "A")
+
+    def test_run_trade_outcome_labeling_avoids_same_day_close_lookahead_for_intraday_signals(self):
+        payload = {
+            "eventId": "evt-label-002",
+            "asOf": "2026-03-03T15:00:00+00:00",
+            "focusSymbol": "SPY",
+            "trafficLight": "Bull",
+            "directionBias": "bullish",
+            "confidence": 63,
+            "triggers": ["SPY unusual options activity (long-dated): call-side skew with long-dated premium 25000000"],
+            "expectedHorizonSessions": 3,
+            "invalidationLevel": None,
+            "triggerFamily": "options",
+            "reasonCodes": ["OPTIONS_FLOW_ANOMALY"],
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsFreeScore": 88,
+            "signalBucket": "options_enhanced",
+            "shouldAlert": True,
+            "critical": False,
+            "playbookAction": "call_debit_spread",
+            "riskGuardrails": {
+                "actionability": "actionable",
+                "decision": "WATCHLIST_ALERT",
+                "decisionReason": "Meets confidence/trigger/risk constraints for human review",
+                "constraints": {"humanExecutionOnly": True},
+            },
+        }
+        ok = hr.store_signal_event_and_outcome_stub(payload)
+        self.assertTrue(ok)
+
+        old_parse_daily = hr.parse_daily
+        hr.parse_daily = lambda sym, timeout=3.0: [
+            {"date": "2026-03-03", "close": 100.0, "volume": 1.0},
+            {"date": "2026-03-04", "close": 102.0, "volume": 1.0},
+            {"date": "2026-03-05", "close": 103.0, "volume": 1.0},
+            {"date": "2026-03-06", "close": 105.0, "volume": 1.0},
+            {"date": "2026-03-09", "close": 106.0, "volume": 1.0},
+        ]
+        try:
+            result = hr.run_trade_outcome_labeling(max_rows=10, strict=False, now_utc=datetime(2026, 3, 9, tzinfo=timezone.utc))
+        finally:
+            hr.parse_daily = old_parse_daily
+
+        self.assertEqual(result.get("status"), "ok")
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT horizon_1s_move_pct, horizon_3s_move_pct FROM trade_outcomes WHERE event_id = ?", (payload["eventId"],))
+        row = cur.fetchone()
+        conn.close()
+
+        self.assertAlmostEqual(row[0], ((103.0 / 102.0) - 1.0) * 100.0, places=4)
+        self.assertAlmostEqual(row[1], ((106.0 / 102.0) - 1.0) * 100.0, places=4)
+
+    def test_strict_calibration_outcome_treats_single_trigger_override_as_strict(self):
+        self.assertEqual(
+            hr.strict_calibration_outcome(
+                {"trigger_count": 0, "critical": 0, "singleTriggerOptionsActionable": True}
+            ),
+            1.0,
+        )
+
+    def test_load_scorecard_summary_actionable_only_filters_non_actionable_rows(self):
+        actionable = {
+            "eventId": "evt-scorecard-001",
+            "asOf": "2026-03-03T22:00:00+00:00",
+            "focusSymbol": "IWM",
+            "trafficLight": "Bear",
+            "directionBias": "bearish",
+            "confidence": 69,
+            "triggers": ["IWM unusual options activity (long-dated): put-side skew"],
+            "expectedHorizonSessions": 3,
+            "invalidationLevel": None,
+            "triggerFamily": "options",
+            "reasonCodes": ["OPTIONS_FLOW_ANOMALY"],
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsFreeScore": 91,
+            "signalBucket": "options_enhanced",
+            "shouldAlert": True,
+            "critical": False,
+            "playbookAction": "put_debit_spread",
+            "riskGuardrails": {
+                "actionability": "actionable",
+                "decision": "WATCHLIST_ALERT",
+                "decisionReason": "Meets confidence/trigger/risk constraints for human review",
+                "constraints": {"humanExecutionOnly": True},
+            },
+        }
+        watch_only = dict(actionable)
+        watch_only["eventId"] = "evt-scorecard-002"
+        watch_only["focusSymbol"] = "QQQ"
+        watch_only["riskGuardrails"] = {
+            "actionability": "no_trade",
+            "decision": "NO_TRADE",
+            "decisionReason": "RECOMMENDATION_BAR_NOT_CLEARED",
+            "constraints": {"humanExecutionOnly": True},
+        }
+        self.assertTrue(hr.store_signal_event_and_outcome_stub(actionable))
+        self.assertTrue(hr.store_signal_event_and_outcome_stub(watch_only))
+
+        conn = sqlite3.connect(hr.DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE trade_outcomes SET directional_hit_1s = 1, directional_hit_3s = 0, grade = 'B' WHERE event_id = ?",
+            ("evt-scorecard-001",),
+        )
+        cur.execute(
+            "UPDATE trade_outcomes SET directional_hit_1s = 0, directional_hit_3s = 0, grade = 'D' WHERE event_id = ?",
+            ("evt-scorecard-002",),
+        )
+        conn.commit()
+        conn.close()
+
+        actionable_only = hr.load_scorecard_summary(
+            lookback_days=14,
+            actionable_only=True,
+            now_utc=datetime(2026, 3, 10, tzinfo=timezone.utc),
+        )
+        self.assertEqual(actionable_only.get("status"), "ok")
+        self.assertTrue(bool(actionable_only.get("actionableOnly")))
+        self.assertEqual(int(actionable_only.get("signals") or 0), 1)
+        self.assertEqual(int(actionable_only.get("signalsInWindow") or 0), 2)
+        self.assertEqual(int(actionable_only.get("actionable") or 0), 1)
+        self.assertAlmostEqual(float(actionable_only.get("directionalHitRate1s") or 0.0), 1.0, places=4)
+        self.assertEqual((actionable_only.get("gradeCounts") or {}).get("B"), 1)
+
+    def test_derive_options_recommendation_thresholds_tightens_on_weak_actionable_history(self):
+        out = hr.derive_options_recommendation_thresholds(
+            {
+                "status": "ok",
+                "actionableOnly": True,
+                "labeled1s": 12,
+                "labeled3s": 9,
+                "directionalHitRate1s": 0.33,
+                "directionalHitRate3s": 0.22,
+                "gradeCounts": {"A": 1, "B": 2, "C": 2, "D": 7},
+            }
+        )
+        self.assertEqual(out.get("status"), "tightened-hard")
+        self.assertGreater(float(out.get("scoreMin") or 0.0), hr.OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN)
+        self.assertEqual(out.get("requiredSignificanceTiers"), ["extreme"])
+
+    def test_derive_invalidation_level_uses_generic_directional_reference(self):
+        bearish = hr.derive_invalidation_level(
+            ["IWM unusual options activity (long-dated): put-side skew"],
+            "IWM",
+            {"close": 205.0},
+            {"symbol": "IWM", "bias": "bearish", "spot": 205.0},
+        )
+        bullish = hr.derive_invalidation_level(
+            ["TSLA unusual options activity (long-dated): call-side skew"],
+            "TSLA",
+            {"close": 255.0},
+            {"symbol": "TSLA", "bias": "bullish", "spot": 255.0},
+        )
+        self.assertEqual(bearish.get("rule"), "close_above")
+        self.assertAlmostEqual(float(bearish.get("price") or 0.0), 208.07, places=2)
+        self.assertEqual(bullish.get("rule"), "close_below")
+        self.assertAlmostEqual(float(bullish.get("price") or 0.0), 251.17, places=2)
 
     def test_append_alert_outcome_stub_uses_focus_symbol(self):
         out = {
@@ -6492,6 +6765,87 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("offhoursPriorSession", out.get("reasons") or [])
         self.assertIn("[off-hours prior-session]", str(out.get("trigger")))
 
+    def test_compute_source_freshness_marks_monday_premarket_friday_as_prior_session_grace(self):
+        run_ts = hr._parse_dt_utc("2026-02-23T05:01:16+00:00")  # Mon 00:01 ET
+        source_asof = hr._parse_dt_utc("2026-02-20T21:00:00+00:00")  # Fri 16:00 ET
+        out = hr._compute_source_freshness(source_asof, run_ts)
+        self.assertEqual(out.get("status"), "delayed")
+        self.assertTrue(out.get("priorSessionGrace"))
+
+    def test_compute_options_watch_signal_uses_no_penalty_for_prior_session_grace(self):
+        base = {
+            "sourceFreshness": "stale",
+            "sourceAgeMinutes": 3361,
+            "capturedAtUtc": "2026-02-23T05:01:16+00:00",
+            "expiryFlow": {
+                "longDte": {
+                    "totalVol": 31201,
+                    "callVol": 10171,
+                    "putVol": 21030,
+                    "totalPremiumNotional": 291900889.0,
+                    "callPremiumNotional": 95136772.0,
+                    "putPremiumNotional": 196764117.0,
+                },
+                "longPutCallVol": 2.067944936086529,
+                "longPutCallPremium": 2.0683232579091204,
+                "longShareVol": 0.31,
+                "longSharePremium": 0.34,
+            },
+            "deltaVsPriorSession": {"longPutVol": 18000, "longCallVol": 4000},
+        }
+        penalized = hr._compute_options_watch_signal("COIN", "DEGRADED", base)
+        relaxed = hr._compute_options_watch_signal("COIN", "DEGRADED", {**base, "priorSessionGrace": True})
+        self.assertIn("offhoursPriorSession", penalized.get("reasons") or [])
+        self.assertIn("offhoursPriorSessionNoPenalty", relaxed.get("reasons") or [])
+        self.assertGreater(float(relaxed.get("score") or 0.0), float(penalized.get("score") or 0.0))
+
+    def test_compute_options_watch_signal_allows_premium_gate_when_volume_is_below_min(self):
+        old_vol_min = hr.OPTIONS_FLOW_LONG_TOTAL_VOL_MIN
+        old_prem_gate = hr.OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN
+        old_score_min = hr.OPTIONS_FLOW_TRIGGER_SCORE_MIN
+        old_dir_min = hr.OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN
+        try:
+            hr.OPTIONS_FLOW_LONG_TOTAL_VOL_MIN = 30000
+            hr.OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN = 25_000_000
+            hr.OPTIONS_FLOW_TRIGGER_SCORE_MIN = 24.0
+            hr.OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN = 54
+            out = hr._compute_options_watch_signal(
+                "ADBE",
+                "ON_FREE",
+                {
+                    "sourceFreshness": "fresh",
+                    "capturedAtUtc": "2026-02-23T18:00:00+00:00",
+                    "expiryFlow": {
+                        "longDte": {
+                            "totalVol": 10032,
+                            "callVol": 6800,
+                            "putVol": 3232,
+                            "totalPremiumNotional": 47_370_000.0,
+                            "callPremiumNotional": 38_500_000.0,
+                            "putPremiumNotional": 8_870_000.0,
+                        },
+                        "longPutCallVol": 0.48,
+                        "longPutCallPremium": 0.24,
+                    },
+                    "deltaVsPriorSession": {
+                        "longCallVol": 20000,
+                        "longPutVol": 1500,
+                        "longCallPremiumNotional": 9_000_000.0,
+                        "longPutPremiumNotional": 900_000.0,
+                    },
+                },
+            )
+        finally:
+            hr.OPTIONS_FLOW_LONG_TOTAL_VOL_MIN = old_vol_min
+            hr.OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN = old_prem_gate
+            hr.OPTIONS_FLOW_TRIGGER_SCORE_MIN = old_score_min
+            hr.OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN = old_dir_min
+
+        self.assertTrue(bool(out.get("trigger")))
+        self.assertTrue(bool(out.get("longFlowGatePass")))
+        self.assertFalse(bool(out.get("longFlowGateVolumePass")))
+        self.assertTrue(bool(out.get("longFlowGatePremiumPass")))
+
     def test_strict_data_issues_allows_offhours_prior_session_when_market_closed(self):
         old_symbols = hr.STRICT_REQUIRED_SYMBOLS
         old_required_bars = hr.STRICT_REQUIRED_HIST_BARS
@@ -6525,6 +6879,8 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         old_store = hr.store_options_flow_snapshot
         old_nasdaq_limit = hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT
         old_yahoo_limit = hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT
+        old_rotation_mode = hr.OPTIONS_SOURCE_ROTATION_MODE
+        old_progress_path = hr.HEARTBEAT_PROGRESS_PATH
         try:
             hr.fetch_cboe_options_summary = lambda _symbol: None
             hr.fetch_nasdaq_options_summary = lambda _symbol: {
@@ -6552,8 +6908,10 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
             hr.store_options_flow_snapshot = lambda symbol, source, summary: True
             hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = 1
             hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = 0
-
-            out = hr.collect_options_universe(["AAA", "BBB"], datetime(2026, 2, 22, 18, 30, tzinfo=timezone.utc))
+            hr.OPTIONS_SOURCE_ROTATION_MODE = "cboe_first"
+            with tempfile.TemporaryDirectory() as td:
+                hr.HEARTBEAT_PROGRESS_PATH = os.path.join(td, "heartbeat_progress.json")
+                out = hr.collect_options_universe(["AAA", "BBB"], datetime(2026, 2, 22, 18, 30, tzinfo=timezone.utc))
         finally:
             hr.fetch_cboe_options_summary = old_cboe
             hr.fetch_nasdaq_options_summary = old_nasdaq
@@ -6562,6 +6920,8 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
             hr.store_options_flow_snapshot = old_store
             hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = old_nasdaq_limit
             hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = old_yahoo_limit
+            hr.OPTIONS_SOURCE_ROTATION_MODE = old_rotation_mode
+            hr.HEARTBEAT_PROGRESS_PATH = old_progress_path
 
         stats = out.get("scanStats") or {}
         self.assertEqual(int(stats.get("symbolsScanned") or 0), 2)
@@ -6573,6 +6933,186 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("BBB", by_symbol)
         skipped = (by_symbol.get("BBB") or {}).get("sourcesSkipped") or []
         self.assertIn("nasdaq-chain(limit)", skipped)
+
+    def test_collect_options_universe_skips_yahoo_when_disabled(self):
+        old_cboe = hr.fetch_cboe_options_summary
+        old_nasdaq = hr.fetch_nasdaq_options_summary
+        old_yahoo = hr.fetch_yahoo_options_summary
+        old_latest = hr.latest_options_flow_snapshot
+        old_store = hr.store_options_flow_snapshot
+        old_nasdaq_limit = hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT
+        old_yahoo_limit = hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT
+        old_rotation_mode = hr.OPTIONS_SOURCE_ROTATION_MODE
+        old_yahoo_enabled = hr.YAHOO_NETWORK_ENABLED
+        old_progress_path = hr.HEARTBEAT_PROGRESS_PATH
+        try:
+            hr.fetch_cboe_options_summary = lambda _symbol: None
+            hr.fetch_nasdaq_options_summary = lambda _symbol: None
+            hr.fetch_yahoo_options_summary = lambda _symbol, max_expiries=4: (_ for _ in ()).throw(
+                AssertionError("yahoo options should be disabled")
+            )
+            hr.latest_options_flow_snapshot = lambda _symbol: None
+            hr.store_options_flow_snapshot = lambda symbol, source, summary: True
+            hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = 0
+            hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = 8
+            hr.OPTIONS_SOURCE_ROTATION_MODE = "cboe_first"
+            hr.YAHOO_NETWORK_ENABLED = False
+            with tempfile.TemporaryDirectory() as td:
+                hr.HEARTBEAT_PROGRESS_PATH = os.path.join(td, "heartbeat_progress.json")
+                out = hr.collect_options_universe(["AAA"], datetime(2026, 2, 22, 18, 30, tzinfo=timezone.utc))
+        finally:
+            hr.fetch_cboe_options_summary = old_cboe
+            hr.fetch_nasdaq_options_summary = old_nasdaq
+            hr.fetch_yahoo_options_summary = old_yahoo
+            hr.latest_options_flow_snapshot = old_latest
+            hr.store_options_flow_snapshot = old_store
+            hr.OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = old_nasdaq_limit
+            hr.OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = old_yahoo_limit
+            hr.OPTIONS_SOURCE_ROTATION_MODE = old_rotation_mode
+            hr.YAHOO_NETWORK_ENABLED = old_yahoo_enabled
+            hr.HEARTBEAT_PROGRESS_PATH = old_progress_path
+
+        stats = out.get("scanStats") or {}
+        self.assertEqual(int(stats.get("yahooAttempts") or 0), 0)
+        self.assertEqual(int(stats.get("yahooSkippedByLimit") or 0), 1)
+        skipped = ((out.get("bySymbol") or {}).get("AAA") or {}).get("sourcesSkipped") or []
+        self.assertIn("yahoo-chain(disabled)", skipped)
+
+    def test_fetch_yahoo_fundamental_snapshot_uses_cache_when_disabled(self):
+        old_cache_path = hr.YAHOO_FUNDAMENTAL_CACHE_PATH
+        old_cache_ttl = hr.YAHOO_FUNDAMENTAL_CACHE_TTL_SEC
+        old_cache_stale = hr.YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC
+        old_yahoo_enabled = hr.YAHOO_NETWORK_ENABLED
+        old_json_get = hr._json_get_with_backoff
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cache_path = os.path.join(td, "yahoo_fundamental_cache.json")
+                ts = datetime.now(timezone.utc).timestamp() - 7200
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "ABC": {
+                            "ts": ts,
+                            "data": {
+                                "symbol": "ABC",
+                                "source": "yahoo-fundamental",
+                                "metrics": {"marketCap": 10_000_000},
+                            },
+                        }
+                    }, f)
+                hr.YAHOO_FUNDAMENTAL_CACHE_PATH = cache_path
+                hr.YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = 300
+                hr.YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = 86_400
+                hr.YAHOO_NETWORK_ENABLED = False
+                hr._json_get_with_backoff = lambda *args, **kwargs: (_ for _ in ()).throw(
+                    AssertionError("yahoo fundamental should be disabled")
+                )
+
+                out = hr.fetch_yahoo_fundamental_snapshot("ABC")
+        finally:
+            hr.YAHOO_FUNDAMENTAL_CACHE_PATH = old_cache_path
+            hr.YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = old_cache_ttl
+            hr.YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = old_cache_stale
+            hr.YAHOO_NETWORK_ENABLED = old_yahoo_enabled
+            hr._json_get_with_backoff = old_json_get
+
+        self.assertIsInstance(out, dict)
+        cache_meta = (out or {}).get("cache") or {}
+        self.assertTrue(bool(cache_meta.get("used")))
+        self.assertTrue(bool(cache_meta.get("stale")))
+
+    def test_collect_options_universe_full_scan_trigger_candidates_not_limited_by_watchlist(self):
+        old_cboe = hr.fetch_cboe_options_summary
+        old_nasdaq = hr.fetch_nasdaq_options_summary
+        old_yahoo = hr.fetch_yahoo_options_summary
+        old_latest = hr.latest_options_flow_snapshot
+        old_store = hr.store_options_flow_snapshot
+        old_watch_signal = hr._compute_options_watch_signal
+        old_watchlist_max = hr.OPTIONS_FLOW_WATCHLIST_MAX
+        old_trigger_candidates_max = hr.OPTIONS_TRIGGER_CANDIDATES_MAX
+        old_progress_path = hr.HEARTBEAT_PROGRESS_PATH
+        try:
+            def _fake_cboe(symbol):
+                source_asof = "2026-02-23T04:50:00+00:00" if symbol == "AAA" else "2026-02-20T21:00:00+00:00"
+                return {
+                    "source": "cboe-delayed",
+                    "symbol": symbol,
+                    "chainCompleteness": 1.0,
+                    "callVol": 32000,
+                    "putVol": 22000,
+                    "callOI": 90000,
+                    "putOI": 81000,
+                    "putCallVol": 0.70,
+                    "oiSkew": -0.05,
+                    "totalVol": 54000,
+                    "totalOI": 171000,
+                    "atmIvTermSlope": None,
+                    "expiriesRequested": 1,
+                    "expiriesAnalyzed": 1,
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-06-20",
+                        "strike": 50.0,
+                        "volume": 3200,
+                        "premiumNotional": 1280000.0,
+                        "dte": 117,
+                    },
+                    "expiryRows": [{"expiry": "260620", "callVol": 32000, "putVol": 22000, "callOI": 90000, "putOI": 81000}],
+                    "cache": {"used": False, "stale": False, "ageSec": 0},
+                    "sourceAsOfRaw": "Fri 04:00PM EST",
+                    "sourceAsOfUtc": source_asof,
+                }
+
+            def _fake_watch(symbol, state, summary):
+                if symbol == "AAA":
+                    return {"score": 4.0, "bias": "neutral", "trigger": None, "reasons": [], "directionalEvidence": {"confidencePct": 52}}
+                if symbol == "BBB":
+                    return {
+                        "score": 88.0,
+                        "bias": "bearish",
+                        "trigger": "BBB unusual options activity (long-dated): put-side skew",
+                        "reasons": ["offhoursPriorSessionNoPenalty"],
+                        "directionalEvidence": {"confidencePct": 79},
+                    }
+                return {
+                    "score": 71.0,
+                    "bias": "bullish",
+                    "trigger": "CCC unusual options activity (long-dated): call-side skew",
+                    "reasons": ["offhoursPriorSessionNoPenalty"],
+                    "directionalEvidence": {"confidencePct": 74},
+                }
+
+            hr.fetch_cboe_options_summary = _fake_cboe
+            hr.fetch_nasdaq_options_summary = lambda _symbol: None
+            hr.fetch_yahoo_options_summary = lambda _symbol, max_expiries=4: None
+            hr.latest_options_flow_snapshot = lambda _symbol: None
+            hr.store_options_flow_snapshot = lambda symbol, source, summary: True
+            hr._compute_options_watch_signal = _fake_watch
+            hr.OPTIONS_FLOW_WATCHLIST_MAX = 1
+            hr.OPTIONS_TRIGGER_CANDIDATES_MAX = 8
+            with tempfile.TemporaryDirectory() as td:
+                hr.HEARTBEAT_PROGRESS_PATH = os.path.join(td, "heartbeat_progress.json")
+                out = hr.collect_options_universe(["AAA", "BBB", "CCC"], datetime(2026, 2, 23, 5, 1, tzinfo=timezone.utc))
+        finally:
+            hr.fetch_cboe_options_summary = old_cboe
+            hr.fetch_nasdaq_options_summary = old_nasdaq
+            hr.fetch_yahoo_options_summary = old_yahoo
+            hr.latest_options_flow_snapshot = old_latest
+            hr.store_options_flow_snapshot = old_store
+            hr._compute_options_watch_signal = old_watch_signal
+            hr.OPTIONS_FLOW_WATCHLIST_MAX = old_watchlist_max
+            hr.OPTIONS_TRIGGER_CANDIDATES_MAX = old_trigger_candidates_max
+            hr.HEARTBEAT_PROGRESS_PATH = old_progress_path
+
+        watchlist = out.get("watchlist") or []
+        self.assertEqual(len(watchlist), 1)
+        self.assertEqual(watchlist[0].get("symbol"), "BBB")
+        self.assertEqual(((watchlist[0].get("largestLongDteTrade") or {}).get("side")), "CALL")
+        trigger_candidates = out.get("triggerCandidates") or []
+        self.assertEqual([row.get("symbol") for row in trigger_candidates[:2]], ["BBB", "CCC"])
+        self.assertTrue(all(row.get("trigger") for row in trigger_candidates[:2]))
+        watch_symbols = {row.get("symbol") for row in watchlist}
+        self.assertIn("CCC", [row.get("symbol") for row in trigger_candidates])
+        self.assertNotIn("CCC", watch_symbols)
 
     def test_build_options_scan_universe_rotates_bucket_offsets(self):
         state = {
@@ -6688,42 +7228,90 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
         self.assertIn("fundamental", names)
         self.assertIn("preCalibrationConfidence", meta)
 
-    def test_build_human_readable_sections_includes_legend_and_watch_details(self):
-        section = hr.build_human_readable_sections(
-            focus_symbol="NVDA",
-            confidence=62,
-            options_primary_symbol="NVDA",
-            options_state="ON_FREE",
-            options_mode="cboe-delayed",
-            options_watchlist=[{
-                "symbol": "NVDA",
-                "state": "ON_FREE",
-                "longDteTotalVol": 94000,
-                "longDtePutCallVol": 0.66,
-                "sourceFreshness": "fresh",
-                "trigger": "NVDA unusual options activity",
-            }],
-            triggers=["NVDA unusual options activity"],
-            confidence_composite={
-                "components": [
-                    {"name": "optionsFlow", "score": 72.0},
-                    {"name": "technical", "score": 61.0},
-                    {"name": "macroProfile", "score": 56.0},
-                    {"name": "fundamental", "score": 67.0},
-                ],
-                "prePenaltyScore": 63.2,
-                "preCalibrationConfidence": 63,
-                "postCalibrationConfidence": 61,
-                "smoothedConfidence": 62,
-                "penalties": [],
+    def test_build_human_readable_sections_uses_single_snapshot_model(self):
+        out = {
+            "asOf": "2026-03-06T21:00:00+00:00",
+            "confidence": 62,
+            "tradeDecision": "NO_TRADE",
+            "actionability": "no_trade",
+            "shouldAlert": True,
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsSummary": {"sourceFreshness": "fresh", "sourceAgeMinutes": 9},
+            "optionsWatchlist": [],
+            "optionsTriggerCandidates": [
+                {
+                    "symbol": "NVDA",
+                    "bias": "bullish",
+                    "state": "ON_FREE",
+                    "trigger": "NVDA unusual options activity",
+                    "anomalyScore": 47.0,
+                    "longDteTotalVol": 94000,
+                    "longDteTotalPremiumNotional": 148_500_000.0,
+                    "longDtePutCallVol": 0.66,
+                    "directionalConfidencePct": 72,
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-06-19",
+                        "strike": 140.0,
+                        "volume": 12000,
+                        "premiumNotional": 8_760_000.0,
+                        "contractPrice": 6.4,
+                        "dte": 105,
+                    },
+                }
+            ],
+            "recommendedOptionsSetups": [],
+            "optionsRecommendationCriteria": {
+                "status": "tightened-hard",
+                "scoreMin": 52.0,
+                "directionConfidenceMin": 76,
+                "confidenceMin": 64,
+                "requiredSignificanceTiers": ["extreme"],
             },
+            "optionsTriggerCriteria": {
+                "scoreMin": 24,
+                "longDteMin": 60,
+                "longDteTotalVolMin": 30000,
+                "longDteTotalPremiumNotionalMin": 25_000_000,
+                "longFlowGateMode": "volume_or_premium",
+                "directionConfidenceMin": 54,
+            },
+        }
+
+        section = hr.build_human_readable_sections(out)
+        self.assertIn("plainEnglish", section)
+        self.assertIn("actionCards", section)
+        self.assertIn("technicalAppendix", section)
+        self.assertNotIn("summaryLines", section)
+        self.assertTrue(any("watchlist only" in line.lower() for line in (section.get("plainEnglish") or [])))
+        self.assertTrue(any("No paper-trade card" in line for line in (section.get("actionCards") or [])))
+        self.assertTrue(any("Watchlist anchor prints to inspect" in line for line in (section.get("actionCards") or [])))
+
+    def test_pick_largest_long_dte_trade_prefers_higher_premium_notional(self):
+        winner = hr._pick_largest_long_dte_trade(
+            hr._build_long_dte_trade_candidate(
+                source="cboe-delayed",
+                expiry="260620",
+                side="C",
+                strike=150,
+                volume=1000,
+                contract_price=2.5,
+                asof_utc=datetime(2026, 2, 23, 15, 0, tzinfo=timezone.utc),
+            ),
+            hr._build_long_dte_trade_candidate(
+                source="cboe-delayed",
+                expiry="260620",
+                side="P",
+                strike=130,
+                volume=1500,
+                contract_price=4.0,
+                asof_utc=datetime(2026, 2, 23, 15, 0, tzinfo=timezone.utc),
+            ),
         )
-        self.assertIn("summaryLines", section)
-        self.assertIn("legend", section)
-        self.assertIn("details", section)
-        self.assertIn("confidenceModel", section.get("legend", {}))
-        watch_lines = (section.get("details", {}) or {}).get("watchlistTop3") or []
-        self.assertTrue(any("NVDA" in line for line in watch_lines))
+        self.assertEqual((winner or {}).get("side"), "PUT")
+        self.assertEqual((winner or {}).get("expiryDate"), "2026-06-20")
+        self.assertGreater(float((winner or {}).get("premiumNotional") or 0.0), 0.0)
 
     def test_reason_codes_drive_signal_bucket_selection(self):
         codes = hr.build_reason_codes(
@@ -6782,6 +7370,590 @@ class HeartbeatSignalGovernanceTests(unittest.TestCase):
             hr.STRICT_REQUIRED_SYMBOLS = old_symbols
             hr.STRICT_REQUIRED_HIST_BARS = old_required_bars
         self.assertEqual(issues, [])
+
+    def test_build_long_dte_trade_candidate_keeps_contract_open_interest(self):
+        trade = hr._build_long_dte_trade_candidate(
+            source="cboe-delayed",
+            expiry="260515",
+            side="C",
+            strike=470,
+            volume=4920,
+            contract_price=36.27,
+            contract_open_interest=10543,
+            asof_utc=datetime(2026, 2, 23, 15, 0, tzinfo=timezone.utc),
+            contract_symbol="GLD260515C00470000",
+        )
+        self.assertIsInstance(trade, dict)
+        self.assertEqual(trade.get("contractOpenInterest"), 10543)
+        self.assertEqual(trade.get("contractSymbol"), "GLD260515C00470000")
+
+    def test_options_trigger_followup_register_and_evaluate_next_session_oi(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_db_path = hr.DB_PATH
+            hr.DB_PATH = os.path.join(td, "market_heartbeat.sqlite")
+            try:
+                run_ts = datetime(2026, 2, 24, 14, 0, tzinfo=timezone.utc)
+                baseline_summary = {
+                    "capturedAtUtc": run_ts.isoformat(),
+                    "sourceSessionDate": "2026-02-24",
+                    "sourceFreshness": "fresh",
+                    "totalOI": 220000,
+                    "callOI": 140000,
+                    "putOI": 80000,
+                    "expiryFlow": {"longDte": {"callOI": 90000, "putOI": 42000}},
+                    "expiryRows": [
+                        {"expiry": "2026-05-15", "callOI": 12000, "putOI": 4000},
+                    ],
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "dte": 80,
+                        "volume": 4920,
+                        "premiumNotional": 17_850_000.0,
+                        "contractOpenInterest": 5100,
+                        "contractSymbol": "GLD260515C00470000",
+                    },
+                }
+                trigger_candidates = [
+                    {
+                        "symbol": "GLD",
+                        "trigger": "GLD unusual options activity",
+                        "bias": "bullish",
+                        "anomalyScore": 99.7,
+                        "directionalConfidencePct": 95,
+                        "sourceSessionDate": "2026-02-24",
+                        "largestLongDteTrade": dict(baseline_summary["largestLongDteTrade"]),
+                        "longDteTotalVol": 122423,
+                        "longDteTotalPremiumNotional": 386_570_000.0,
+                    }
+                ]
+
+                reg = hr.register_options_trigger_followups(run_ts, trigger_candidates, {"GLD": baseline_summary})
+                self.assertEqual(reg.get("registered"), 1)
+
+                same_session_eval = hr.evaluate_options_trigger_followups({"GLD": baseline_summary}, run_ts)
+                self.assertEqual(same_session_eval.get("checked"), 0)
+                self.assertGreaterEqual(same_session_eval.get("pending", 0), 1)
+
+                next_summary = dict(baseline_summary)
+                next_summary["sourceSessionDate"] = "2026-02-25"
+                next_summary["totalOI"] = 228500
+                next_summary["callOI"] = 146200
+                next_summary["putOI"] = 82300
+                next_summary["expiryRows"] = [
+                    {"expiry": "2026-05-15", "callOI": 14600, "putOI": 3900},
+                ]
+                next_summary["largestLongDteTrade"] = {
+                    "side": "CALL",
+                    "expiryDate": "2026-05-15",
+                    "strike": 470.0,
+                    "dte": 79,
+                    "volume": 5100,
+                    "premiumNotional": 18_240_000.0,
+                    "contractOpenInterest": 5600,
+                    "contractSymbol": "GLD260515C00470000",
+                }
+                next_summary["expiryFlow"] = {"longDte": {"callOI": 93500, "putOI": 41800}}
+
+                next_eval = hr.evaluate_options_trigger_followups(
+                    {"GLD": next_summary},
+                    datetime(2026, 2, 25, 14, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual(next_eval.get("checked"), 1)
+                self.assertEqual(next_eval.get("confirmed"), 1)
+                latest = (next_eval.get("latestEvaluations") or [{}])[0]
+                self.assertEqual(latest.get("symbol"), "GLD")
+                self.assertEqual(latest.get("status"), "confirmed")
+                self.assertGreater(int(latest.get("oiDeltaAnchorSide") or 0), 0)
+            finally:
+                hr.DB_PATH = old_db_path
+
+    def test_options_trigger_followup_evaluate_uses_stored_scan_history_when_symbol_not_in_current_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_db_path = hr.DB_PATH
+            hr.DB_PATH = os.path.join(td, "market_heartbeat.sqlite")
+            try:
+                run_ts = datetime(2026, 2, 24, 14, 0, tzinfo=timezone.utc)
+                baseline_summary = {
+                    "capturedAtUtc": run_ts.isoformat(),
+                    "sourceSessionDate": "2026-02-24",
+                    "sourceFreshness": "fresh",
+                    "totalOI": 220000,
+                    "callOI": 140000,
+                    "putOI": 80000,
+                    "expiryFlow": {"longDte": {"callOI": 90000, "putOI": 42000}},
+                    "expiryRows": [{"expiry": "2026-05-15", "callOI": 12000, "putOI": 4000}],
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "dte": 80,
+                        "volume": 4920,
+                        "premiumNotional": 17_850_000.0,
+                        "contractOpenInterest": 5100,
+                        "contractSymbol": "GLD260515C00470000",
+                    },
+                }
+                trigger_candidates = [
+                    {
+                        "symbol": "GLD",
+                        "trigger": "GLD unusual options activity",
+                        "bias": "bullish",
+                        "anomalyScore": 99.7,
+                        "directionalConfidencePct": 95,
+                        "sourceSessionDate": "2026-02-24",
+                        "largestLongDteTrade": dict(baseline_summary["largestLongDteTrade"]),
+                        "longDteTotalVol": 122423,
+                        "longDteTotalPremiumNotional": 386_570_000.0,
+                        "state": "ON_FREE",
+                        "mode": "cboe-delayed",
+                        "freeScore": 92,
+                    }
+                ]
+
+                reg = hr.register_options_trigger_followups(run_ts, trigger_candidates, {"GLD": baseline_summary})
+                self.assertEqual(reg.get("registered"), 1)
+
+                next_summary = dict(baseline_summary)
+                next_summary["sourceSessionDate"] = "2026-02-25"
+                next_summary["totalOI"] = 228500
+                next_summary["callOI"] = 146200
+                next_summary["putOI"] = 82300
+                next_summary["expiryRows"] = [{"expiry": "2026-05-15", "callOI": 14600, "putOI": 3900}]
+                next_summary["expiryFlow"] = {"longDte": {"callOI": 93500, "putOI": 41800}}
+                next_summary["largestLongDteTrade"] = {
+                    "side": "CALL",
+                    "expiryDate": "2026-05-15",
+                    "strike": 470.0,
+                    "dte": 79,
+                    "volume": 5100,
+                    "premiumNotional": 18_240_000.0,
+                    "contractOpenInterest": 5600,
+                    "contractSymbol": "GLD260515C00470000",
+                }
+                scan_row = {
+                    "symbol": "GLD",
+                    "state": "ON_FREE",
+                    "mode": "cboe-delayed",
+                    "freeScore": 93,
+                    "sourceFreshness": "fresh",
+                    "sourceAgeMinutes": 7,
+                    "sourceSessionDate": "2026-02-25",
+                    "longDteTotalVol": 126000,
+                    "longDteTotalPremiumNotional": 389_000_000.0,
+                    "longDtePutCallVol": 0.33,
+                    "longDtePutCallPremium": 0.21,
+                    "anomalyScore": 101.2,
+                    "bias": "bullish",
+                    "directionalConfidencePct": 95,
+                    "trigger": "GLD unusual options activity",
+                    "significanceTier": "extreme",
+                    "largestLongDteTrade": dict(next_summary["largestLongDteTrade"]),
+                }
+                persisted = hr.store_options_universe_scan_rows(
+                    datetime(2026, 2, 25, 14, 0, tzinfo=timezone.utc),
+                    [scan_row],
+                    {"GLD": next_summary},
+                )
+                self.assertEqual(int(persisted.get("stored") or 0), 1)
+
+                eval_out = hr.evaluate_options_trigger_followups(
+                    {},
+                    datetime(2026, 2, 25, 14, 5, tzinfo=timezone.utc),
+                )
+                self.assertEqual(eval_out.get("checked"), 1)
+                self.assertEqual(eval_out.get("confirmed"), 1)
+                self.assertEqual(int(eval_out.get("historyFallbackUsed") or 0), 1)
+                latest = (eval_out.get("latestEvaluations") or [{}])[0]
+                self.assertEqual(latest.get("evaluationSource"), "historical-scan")
+            finally:
+                hr.DB_PATH = old_db_path
+
+    def test_build_options_scan_universe_prioritizes_pending_followup_symbols(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_db_path = hr.DB_PATH
+            hr.DB_PATH = os.path.join(td, "market_heartbeat.sqlite")
+            try:
+                run_ts = datetime(2026, 2, 24, 14, 0, tzinfo=timezone.utc)
+                baseline_summary = {
+                    "capturedAtUtc": run_ts.isoformat(),
+                    "sourceSessionDate": "2026-02-24",
+                    "sourceFreshness": "fresh",
+                    "totalOI": 200000,
+                    "callOI": 130000,
+                    "putOI": 70000,
+                    "expiryFlow": {"longDte": {"callOI": 85000, "putOI": 39000}},
+                    "expiryRows": [{"expiry": "2026-05-15", "callOI": 12000, "putOI": 4000}],
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "dte": 80,
+                        "volume": 4000,
+                        "premiumNotional": 15_000_000.0,
+                        "contractOpenInterest": 5000,
+                        "contractSymbol": "GLD260515C00470000",
+                    },
+                }
+                trigger_candidates = [
+                    {
+                        "symbol": "GLD",
+                        "trigger": "GLD unusual options activity",
+                        "bias": "bullish",
+                        "anomalyScore": 90.0,
+                        "directionalConfidencePct": 95,
+                        "sourceSessionDate": "2026-02-24",
+                        "largestLongDteTrade": dict(baseline_summary["largestLongDteTrade"]),
+                        "longDteTotalVol": 120000,
+                        "longDteTotalPremiumNotional": 300_000_000.0,
+                        "state": "ON_FREE",
+                        "mode": "cboe-delayed",
+                        "freeScore": 90,
+                    }
+                ]
+                hr.register_options_trigger_followups(run_ts, trigger_candidates, {"GLD": baseline_summary})
+                symbols, meta = hr.build_options_scan_universe(["SLV"], {})
+                self.assertIn("GLD", symbols[:4])
+                self.assertGreaterEqual(int(meta.get("pendingFollowupCount") or 0), 1)
+            finally:
+                hr.DB_PATH = old_db_path
+
+    def test_options_trigger_followup_prefers_exact_contract_oi_over_expiry_side_oi(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_db_path = hr.DB_PATH
+            hr.DB_PATH = os.path.join(td, "market_heartbeat.sqlite")
+            try:
+                run_ts = datetime(2026, 2, 24, 14, 0, tzinfo=timezone.utc)
+                baseline_summary = {
+                    "capturedAtUtc": run_ts.isoformat(),
+                    "sourceSessionDate": "2026-02-24",
+                    "sourceFreshness": "fresh",
+                    "totalOI": 220000,
+                    "callOI": 140000,
+                    "putOI": 80000,
+                    "expiryFlow": {"longDte": {"callOI": 90000, "putOI": 42000}},
+                    "expiryRows": [{"expiry": "2026-05-15", "callOI": 12000, "putOI": 4000}],
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "dte": 80,
+                        "volume": 4920,
+                        "premiumNotional": 17_850_000.0,
+                        "contractOpenInterest": 5100,
+                        "contractSymbol": "GLD260515C00470000",
+                    },
+                }
+                trigger_candidates = [
+                    {
+                        "symbol": "GLD",
+                        "trigger": "GLD unusual options activity",
+                        "bias": "bullish",
+                        "anomalyScore": 99.7,
+                        "directionalConfidencePct": 95,
+                        "sourceSessionDate": "2026-02-24",
+                        "largestLongDteTrade": dict(baseline_summary["largestLongDteTrade"]),
+                        "longDteTotalVol": 122423,
+                        "longDteTotalPremiumNotional": 386_570_000.0,
+                        "state": "ON_FREE",
+                        "mode": "cboe-delayed",
+                        "freeScore": 92,
+                    }
+                ]
+                reg = hr.register_options_trigger_followups(run_ts, trigger_candidates, {"GLD": baseline_summary})
+                self.assertEqual(reg.get("registered"), 1)
+
+                next_summary = dict(baseline_summary)
+                next_summary["sourceSessionDate"] = "2026-02-25"
+                next_summary["expiryRows"] = [{"expiry": "2026-05-15", "callOI": 11960, "putOI": 4020}]
+                next_summary["expiryFlow"] = {"longDte": {"callOI": 89950, "putOI": 42100}}
+                next_contract = hr._build_long_dte_trade_candidate(
+                    source="cboe-delayed",
+                    symbol="GLD",
+                    expiry="260515",
+                    side="C",
+                    strike=470.0,
+                    volume=5100,
+                    contract_price=39.2,
+                    contract_open_interest=6400,
+                    asof_utc=datetime(2026, 2, 25, 14, 5, tzinfo=timezone.utc),
+                )
+
+                eval_out = hr.evaluate_options_trigger_followups(
+                    {"GLD": next_summary},
+                    datetime(2026, 2, 25, 14, 5, tzinfo=timezone.utc),
+                    contract_rows_by_symbol={"GLD": [next_contract]},
+                )
+                self.assertEqual(eval_out.get("checked"), 1)
+                self.assertEqual(eval_out.get("confirmed"), 1)
+                latest = (eval_out.get("latestEvaluations") or [{}])[0]
+                self.assertEqual(latest.get("verificationModel"), "contract-oi")
+                self.assertEqual(latest.get("contractEvaluationSource"), "current-run")
+                self.assertGreater(int(latest.get("oiDeltaAnchorContract") or 0), 0)
+                self.assertLess(int(latest.get("oiDeltaAnchorSide") or 0), 0)
+            finally:
+                hr.DB_PATH = old_db_path
+
+    def test_render_human_readable_slack_message_frontloads_quick_action_and_contract_followup(self):
+        out = {
+            "asOf": "2026-03-06T14:20:00+00:00",
+            "confidence": 68,
+            "shouldAlert": True,
+            "actionability": "watchlist_alert",
+            "tradeDecision": "WATCHLIST_ALERT",
+            "singleTriggerOptionsActionable": True,
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsSummary": {
+                "sourceFreshness": "fresh",
+                "sourceAgeMinutes": 9,
+                "sourceSessionDate": "2026-03-06",
+            },
+            "optionsScanMeta": {"selectedCount": 500, "candidateUniverseSize": 1241},
+            "optionsScanStats": {"cboeHits": 380, "nasdaqHits": 95, "yahooHits": 0, "noData": 25},
+            "optionsScanPersistence": {"stored": 500},
+            "optionsContractPersistence": {"stored": 12400},
+            "httpProviderStats": {
+                "cboe": {"http429Count": 0, "retryCount": 1},
+                "nasdaq": {"http429Count": 0, "retryCount": 0},
+            },
+            "optionsTriggerCandidates": [
+                {
+                    "symbol": "GLD",
+                    "bias": "bullish",
+                    "state": "ON_FREE",
+                    "trigger": "GLD unusual options activity",
+                    "anomalyScore": 99.76,
+                    "longDteTotalVol": 122423,
+                    "longDteTotalPremiumNotional": 386_570_000.0,
+                    "directionalConfidencePct": 95,
+                    "longDtePutCallVol": 0.33,
+                    "longDtePutCallPremium": 0.20,
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "volume": 4920,
+                        "premiumNotional": 17_850_000.0,
+                        "contractPrice": 36.27,
+                        "dte": 70,
+                    },
+                    "spot": 285.0,
+                    "deltaLongDteTotalVol": 122423,
+                    "deltaLongDteCallVol": 91717,
+                    "deltaLongDtePutVol": 30706,
+                    "deltaLongDteCallPremiumNotional": 323_100_000.0,
+                    "deltaLongDtePutPremiumNotional": 63_470_000.0,
+                    "supportingEvidenceCount": 6,
+                    "contradictingEvidenceCount": 0,
+                }
+            ],
+            "recommendedOptionsSetups": [
+                {
+                    "symbol": "GLD",
+                    "bias": "bullish",
+                    "state": "ON_FREE",
+                    "trigger": "GLD unusual options activity",
+                    "anomalyScore": 99.76,
+                    "longDteTotalVol": 122423,
+                    "longDteTotalPremiumNotional": 386_570_000.0,
+                    "directionalConfidencePct": 95,
+                    "longDtePutCallVol": 0.33,
+                    "longDtePutCallPremium": 0.20,
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-05-15",
+                        "strike": 470.0,
+                        "volume": 4920,
+                        "premiumNotional": 17_850_000.0,
+                        "contractPrice": 36.27,
+                        "dte": 70,
+                    },
+                    "spot": 285.0,
+                    "deltaLongDteTotalVol": 122423,
+                    "deltaLongDteCallVol": 91717,
+                    "deltaLongDtePutVol": 30706,
+                    "deltaLongDteCallPremiumNotional": 323_100_000.0,
+                    "deltaLongDtePutPremiumNotional": 63_470_000.0,
+                    "supportingEvidenceCount": 6,
+                    "contradictingEvidenceCount": 0,
+                }
+            ],
+            "optionsWatchlist": [],
+            "optionsTriggerFollowups": {
+                "checked": 1,
+                "confirmed": 1,
+                "rejected": 0,
+                "unresolved": 0,
+                "pending": 0,
+                "registered": 1,
+                "latestEvaluations": [
+                    {
+                        "symbol": "INTU",
+                        "status": "confirmed",
+                        "sourceSessionDate": "2026-03-05",
+                        "checkSessionDate": "2026-03-06",
+                        "contractEvaluationSource": "current-run",
+                        "verificationModel": "contract-oi",
+                        "anchor": {"side": "PUT", "expiryDate": "2026-06-18", "strike": 750.0},
+                        "oiDeltaAnchorContract": 1799,
+                        "oiDeltaAnchorSide": 2100,
+                        "oiDeltaAnchorSidePct": 0.28,
+                    }
+                ],
+            },
+            "tradeOutcomeLabeling": {"status": "ok", "updatedRows": 3},
+            "scorecardSummary": {
+                "status": "ok",
+                "lookbackDays": 14,
+                "actionableOnly": True,
+                "labeled1s": 8,
+                "labeled3s": 5,
+                "directionalHitRate1s": 0.625,
+                "directionalHitRate3s": 0.6,
+                "gradeCounts": {"A": 2, "B": 3, "C": 2, "D": 1},
+            },
+            "optionsRecommendationCriteria": {
+                "status": "base",
+                "scoreMin": 42.0,
+                "directionConfidenceMin": 68,
+                "confidenceMin": 58,
+                "requiredSignificanceTiers": ["high", "extreme"],
+            },
+            "optionsTriggerCriteria": {
+                "scoreMin": 24,
+                "longDteMin": 60,
+                "longDteTotalVolMin": 30000,
+                "longDteTotalPremiumNotionalMin": 25_000_000,
+                "longFlowGateMode": "volume_or_premium",
+                "directionConfidenceMin": 54,
+            },
+            "confidenceComposite": {
+                "components": [
+                    {"name": "optionsFlow", "score": 92.0},
+                    {"name": "technical", "score": 79.0},
+                    {"name": "macroProfile", "score": 53.0},
+                    {"name": "fundamental", "score": 50.0},
+                ],
+                "prePenaltyScore": 80.05,
+                "preCalibrationConfidence": 80,
+                "postCalibrationConfidence": 80,
+                "smoothedConfidence": 68,
+            },
+        }
+
+        msg = hr.render_human_readable_slack_message(out)
+
+        self.assertIn("Plain-English Plan (non-technical)", msg)
+        self.assertIn("Lead setup: GLD (BULLISH) | confidence 68% | posture paper-trade ready.", msg)
+        self.assertIn("Trade Cards (paper trade ideas)", msg)
+        self.assertIn("Verification Queue", msg)
+        self.assertIn("Technical Appendix (advanced)", msg)
+        self.assertIn("History capture: scans 500 | contracts 12,400", msg)
+        self.assertIn("same contract OI +1,799", msg)
+        self.assertIn("exact anchor-contract OI is preferred", msg)
+        self.assertIn("Reality check: over the last 14 days, 5 of 8 paper-trade setups were right the next session and 3 of 5 still held up by day 3.", msg)
+        self.assertIn("Scorecard refresh: labeled 3 older alert(s) this run.", msg)
+        self.assertIn("anchor CALL 2026-05-15 $470", msg)
+        self.assertIn("largest print CALL 2026-05-15 $470 x4,920 | est premium $17.85M | 70 DTE", msg)
+        self.assertIn("Recommendation bar: base | score>=42.00 | direction>=68% | confidence>=58% | tiers HIGH/EXTREME", msg)
+        self.assertIn("Scorecard actionable-only 14d: T+1 62%/8 | T+3 60%/5 | grades A:2 B:3 C:2 D:1", msg)
+        self.assertNotIn("How To Read Fields", msg)
+
+    def test_render_human_readable_slack_message_weekend_carry_calls_out_closed_market_and_anchor_prints(self):
+        out = {
+            "asOf": "2026-03-07T13:20:24.335364+00:00",
+            "confidence": 59,
+            "tradeDecision": "NO_TRADE",
+            "actionability": "no_trade",
+            "shouldAlert": True,
+            "optionsState": "ON_FREE",
+            "optionsMode": "cboe-delayed",
+            "optionsSummary": {
+                "sourceFreshness": "delayed",
+                "sourceAgeMinutes": 980,
+                "sourceSessionDate": "2026-03-06",
+                "weekendPriorSession": True,
+                "priorSessionGrace": True,
+                "capturedAtUtc": "2026-03-07T13:20:24.335364+00:00",
+            },
+            "optionsTriggerCandidates": [
+                {
+                    "symbol": "OXY",
+                    "bias": "bullish",
+                    "state": "ON_FREE",
+                    "trigger": "OXY unusual options activity",
+                    "anomalyScore": 74.97,
+                    "longDteTotalVol": 31126,
+                    "longDteTotalPremiumNotional": 10_172_949.0,
+                    "directionalConfidencePct": 95,
+                    "significanceTier": "medium",
+                    "largestLongDteTrade": {
+                        "side": "CALL",
+                        "expiryDate": "2026-06-18",
+                        "strike": 60.0,
+                        "volume": 8447,
+                        "premiumNotional": 1_993_492.0,
+                        "contractPrice": 2.36,
+                        "dte": 104,
+                    },
+                }
+            ],
+            "recommendedOptionsSetups": [],
+            "scorecardSummary": {
+                "status": "ok",
+                "lookbackDays": 14,
+                "actionableOnly": True,
+                "labeled1s": 16,
+                "labeled3s": 12,
+                "directionalHitRate1s": 0.375,
+                "directionalHitRate3s": 0.167,
+                "gradeCounts": {"A": 1, "B": 2, "C": 4, "D": 9},
+            },
+            "optionsRecommendationCriteria": {
+                "status": "tightened-hard",
+                "scoreMin": 52.0,
+                "directionConfidenceMin": 76,
+                "confidenceMin": 64,
+                "requiredSignificanceTiers": ["extreme"],
+            },
+            "optionsTriggerCriteria": {
+                "scoreMin": 24,
+                "longDteMin": 60,
+                "longDteTotalVolMin": 30000,
+                "longDteTotalPremiumNotionalMin": 25_000_000,
+                "longFlowGateMode": "volume_or_premium",
+                "directionConfidenceMin": 54,
+            },
+            "optionsTriggerFollowups": {"pending": 5, "registered": 1},
+            "tradeOutcomeLabeling": {"status": "ok", "updatedRows": 2},
+        }
+
+        msg = hr.render_human_readable_slack_message(out)
+
+        self.assertIn("Market status: US market is closed. This is the most recent completed session (2026-03-06)", msg)
+        self.assertIn("Reality check: over the last 14 days, 6 of 16 paper-trade setups were right the next session and 2 of 12 still held up by day 3. Until that improves, trade cards stay strict.", msg)
+        self.assertIn("Watchlist anchor prints to inspect:", msg)
+        self.assertIn("1. OXY | BULLISH | anchor print CALL 2026-06-18 $60 x8,447 | est premium $1.99M | 104 DTE", msg)
+
+    def test_render_human_readable_slack_message_targets_bias_not_anchor_side(self):
+        row = {
+            "symbol": "GLD",
+            "bias": "bullish",
+            "spot": 285.0,
+            "largestLongDteTrade": {
+                "side": "PUT",
+                "expiryDate": "2028-01-21",
+                "strike": 420.0,
+                "contractPrice": 32.9,
+                "dte": 686,
+            },
+        }
+        strike_lane, _duration_lane = hr._hr_retail_target_lane(row)
+        note = hr._hr_anchor_side_note(row)
+        self.assertTrue(strike_lane.startswith("calls:"))
+        self.assertIn("aggregated flow still scores BULLISH", note)
 
 
 if __name__ == "__main__":

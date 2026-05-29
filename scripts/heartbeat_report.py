@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 try:
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover
@@ -24,6 +25,11 @@ STOOQ_QUOTE = "https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
 STOOQ_DAILY = "https://stooq.com/q/d/l/?s={sym}&i=d"
 _FETCH_CACHE = {}
 _LAST_HTTP_TS = {}
+_HTTP_PROVIDER_COOLDOWN_UNTIL = {}
+_HTTP_PROVIDER_SKIP_DURING_COOLDOWN = {}
+_HTTP_PROVIDER_CONSEC_429 = {}
+_HTTP_PROVIDER_429_COUNT = {}
+_HTTP_PROVIDER_RETRY_COUNT = {}
 
 SYMS = {
     "SLV": "slv.us",
@@ -38,6 +44,8 @@ SYMS = {
     "TLT": "tlt.us",
     "VIXY": "vixy.us",
 }
+
+PRIMARY_MARKET_PROXY_SYMBOL = "SPY"
 
 FIB = {
     "slv_down_50": 68.20,
@@ -69,6 +77,57 @@ def _err_text(exc):
     return f"{type(exc).__name__}: {exc}"
 
 
+_LAST_PROGRESS_STDERR_TS = 0.0
+
+
+def _log_stderr(msg):
+    print(f"[heartbeat] {msg}", file=sys.stderr, flush=True)
+
+
+def _compact_http_url(url):
+    try:
+        p = urllib.parse.urlparse(str(url or ""))
+        if not p.scheme or not p.netloc:
+            return str(url or "")
+        path = p.path or "/"
+        return f"{p.scheme}://{p.netloc}{path}"
+    except Exception:
+        return str(url or "")
+
+
+def _write_heartbeat_progress(stage, payload=None, force_log=False):
+    global _LAST_PROGRESS_STDERR_TS
+    body = dict(payload or {})
+    body["stage"] = str(stage or "unknown")
+    body["tsUtc"] = datetime.now(timezone.utc).isoformat()
+    try:
+        os.makedirs(os.path.dirname(HEARTBEAT_PROGRESS_PATH), exist_ok=True)
+        with open(HEARTBEAT_PROGRESS_PATH, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+    except Exception:
+        pass
+    now = time.monotonic()
+    if force_log or (now - _LAST_PROGRESS_STDERR_TS) >= HEARTBEAT_PROGRESS_STDERR_INTERVAL_SEC:
+        _LAST_PROGRESS_STDERR_TS = now
+        stage_txt = body.get("stage")
+        scanned = body.get("scanned")
+        total = body.get("total")
+        elapsed = body.get("elapsedSec")
+        symbol = body.get("symbol")
+        stats = body.get("scanStats") if isinstance(body.get("scanStats"), dict) else {}
+        cboe_hits = int(stats.get("cboeHits") or 0)
+        nasdaq_hits = int(stats.get("nasdaqHits") or 0)
+        yahoo_hits = int(stats.get("yahooHits") or 0)
+        no_data = int(stats.get("noData") or 0)
+        if isinstance(scanned, int) and isinstance(total, int):
+            _log_stderr(
+                f"progress stage={stage_txt} scanned={scanned}/{total} symbol={symbol or '-'} "
+                f"hits(c/n/y)={cboe_hits}/{nasdaq_hits}/{yahoo_hits} noData={no_data} elapsed={elapsed}s"
+            )
+        else:
+            _log_stderr(f"progress stage={stage_txt} symbol={symbol or '-'} elapsed={elapsed}s")
+
+
 # Strict data mode is fail-fast by default: no fake confidence from degraded feeds.
 STRICT_DATA_MODE = _env_flag("HB_STRICT_DATA_MODE", True)
 STRICT_FAIL_EXIT_CODE = int(os.getenv("HB_STRICT_FAIL_EXIT_CODE", "2"))
@@ -77,7 +136,7 @@ STRICT_REQUIRE_NO_DATA_ERRORS = _env_flag("HB_STRICT_REQUIRE_NO_DATA_ERRORS", Tr
 STRICT_REQUIRED_HIST_BARS = max(20, int(os.getenv("HB_STRICT_REQUIRED_HIST_BARS", "80")))
 STRICT_REQUIRED_SYMBOLS = tuple(
     s.strip().upper()
-    for s in (os.getenv("HB_STRICT_REQUIRED_SYMBOLS", "SLV,SPY,QQQ,UUP,TLT") or "").split(",")
+    for s in (os.getenv("HB_STRICT_REQUIRED_SYMBOLS", "SPY,QQQ,IWM,UUP,TLT,GLD") or "").split(",")
     if s.strip()
 )
 
@@ -94,15 +153,20 @@ RISK_MAX_DATA_ERRORS_ACTIONABLE = int(os.getenv("HB_RISK_MAX_DATA_ERRORS_ACTIONA
 # Endpoint pressure controls (favor reliability over speed)
 HTTP_MIN_INTERVAL_SEC = max(0.05, float(os.getenv("HB_HTTP_MIN_INTERVAL_SEC", "0.12")))
 YAHOO_MIN_INTERVAL_SEC = max(0.3, float(os.getenv("HB_YAHOO_MIN_INTERVAL_SEC", "1.2")))
+CBOE_MIN_INTERVAL_SEC = max(0.05, float(os.getenv("HB_CBOE_MIN_INTERVAL_SEC", str(HTTP_MIN_INTERVAL_SEC))))
 HTTP_RETRY_MAX = max(1, int(os.getenv("HB_HTTP_RETRY_MAX", "4")))
 HTTP_BACKOFF_BASE_SEC = max(0.2, float(os.getenv("HB_HTTP_BACKOFF_BASE_SEC", "1.0")))
+HTTP_429_COOLDOWN_MIN_SEC = max(0.0, float(os.getenv("HB_HTTP_429_COOLDOWN_MIN_SEC", "5.0")))
+HTTP_429_COOLDOWN_MAX_SEC = max(HTTP_429_COOLDOWN_MIN_SEC, float(os.getenv("HB_HTTP_429_COOLDOWN_MAX_SEC", "90.0")))
+HTTP_429_CONSECUTIVE_SOFT_COOLDOWN = max(2, int(os.getenv("HB_HTTP_429_CONSECUTIVE_SOFT_COOLDOWN", "3")))
+HTTP_429_SOFT_COOLDOWN_SEC = max(0.0, float(os.getenv("HB_HTTP_429_SOFT_COOLDOWN_SEC", "45.0")))
 YAHOO_OPTIONS_MAX_EXPIRIES = max(1, int(os.getenv("HB_YAHOO_MAX_EXPIRIES", "2")))
 YAHOO_OPTIONS_CACHE_PATH = "data/yahoo_options_cache.json"
 YAHOO_OPTIONS_CACHE_TTL_SEC = max(60, int(os.getenv("HB_YAHOO_CACHE_TTL_SEC", "900")))
 YAHOO_OPTIONS_CACHE_STALE_MAX_SEC = max(YAHOO_OPTIONS_CACHE_TTL_SEC, int(os.getenv("HB_YAHOO_CACHE_STALE_MAX_SEC", "21600")))
 OPTIONS_FLOW_SYMBOLS = tuple(
     s.strip().upper()
-    for s in (os.getenv("HB_OPTIONS_SYMBOLS", "SLV,SPY,QQQ,IWM,GLD,TLT,UUP") or "").split(",")
+    for s in (os.getenv("HB_OPTIONS_SYMBOLS", "SPY,QQQ,IWM,GLD,TLT,UUP,SMH") or "").split(",")
     if s.strip()
 )
 OPTIONS_FLOW_WATCHLIST_MAX = max(1, int(os.getenv("HB_OPTIONS_WATCHLIST_MAX", "6")))
@@ -112,6 +176,10 @@ OPTIONS_FLOW_LONG_PREMIUM_NOTIONAL_MIN = max(
     500_000,
     int(os.getenv("HB_OPTIONS_LONG_PREMIUM_NOTIONAL_MIN", "15000000")),
 )
+OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN = max(
+    500_000,
+    int(os.getenv("HB_OPTIONS_LONG_PREMIUM_TRIGGER_MIN", "25000000")),
+)
 OPTIONS_FLOW_LONG_PUTCALL_BEARISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BEARISH", "1.35"))
 OPTIONS_FLOW_LONG_PUTCALL_BULLISH = float(os.getenv("HB_OPTIONS_LONG_PUTCALL_BULLISH", "0.74"))
 OPTIONS_FLOW_LONG_DELTA_VOL_MIN = max(500, int(os.getenv("HB_OPTIONS_LONG_DELTA_VOL_MIN", "15000")))
@@ -119,7 +187,16 @@ OPTIONS_FLOW_LONG_DELTA_PREMIUM_MIN = max(
     250_000,
     int(os.getenv("HB_OPTIONS_LONG_DELTA_PREMIUM_MIN", "6000000")),
 )
+OPTIONS_FLOW_TRIGGER_SCORE_MIN = float(os.getenv("HB_OPTIONS_TRIGGER_SCORE_MIN", "24"))
 OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN = int(os.getenv("HB_OPTIONS_DIRECTION_CONFIDENCE_MIN", "54"))
+OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN = float(os.getenv("HB_OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN", "42"))
+OPTIONS_SINGLE_ACTIONABLE_DIRECTION_CONFIDENCE_MIN = int(
+    os.getenv("HB_OPTIONS_SINGLE_ACTIONABLE_DIRECTION_CONFIDENCE_MIN", "68")
+)
+OPTIONS_SINGLE_ACTIONABLE_CONFIDENCE_MIN = int(os.getenv("HB_OPTIONS_SINGLE_ACTIONABLE_CONFIDENCE_MIN", "58"))
+OPTIONS_CRITICAL_SCORE_MIN = float(os.getenv("HB_OPTIONS_CRITICAL_SCORE_MIN", "72"))
+OPTIONS_CRITICAL_DIRECTION_CONFIDENCE_MIN = int(os.getenv("HB_OPTIONS_CRITICAL_DIRECTION_CONFIDENCE_MIN", "82"))
+OPTIONS_CRITICAL_PREMIUM_MIN = max(5_000_000, int(os.getenv("HB_OPTIONS_CRITICAL_PREMIUM_MIN", "75000000")))
 OPTIONS_FLOW_STALE_MAX_MINUTES = max(30, int(os.getenv("HB_OPTIONS_STALE_MAX_MINUTES", "1560")))
 OPTIONS_SESSION_FREEZE_PATH = "data/options_session_freeze.json"
 OPTIONS_USE_PRIOR_SESSION_BASELINE = _env_flag("HB_OPTIONS_USE_PRIOR_SESSION_BASELINE", True)
@@ -127,17 +204,53 @@ OPTIONS_CONTRACT_MULTIPLIER = max(1, int(os.getenv("HB_OPTIONS_CONTRACT_MULTIPLI
 OPTIONS_SCAN_MAX_SYMBOLS = max(len(OPTIONS_FLOW_SYMBOLS), int(os.getenv("HB_OPTIONS_SCAN_MAX_SYMBOLS", "120")))
 OPTIONS_SCAN_PER_BUCKET = max(1, int(os.getenv("HB_OPTIONS_SCAN_PER_BUCKET", "12")))
 OPTIONS_CONFIRMATION_TOP = max(1, int(os.getenv("HB_OPTIONS_CONFIRMATION_TOP", "3")))
+OPTIONS_TRIGGER_CANDIDATES_MAX = max(1, int(os.getenv("HB_OPTIONS_TRIGGER_CANDIDATES_MAX", "24")))
+OPTIONS_TRIGGER_FOLLOWUP_MAX_PER_RUN = max(1, int(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_MAX_PER_RUN", "12")))
+OPTIONS_TRIGGER_FOLLOWUP_PENDING_SCAN_LIMIT = max(25, int(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_PENDING_SCAN_LIMIT", "500")))
+OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_MIN = max(1, int(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_MIN", "50")))
+OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_PCT_MIN = max(0.0, float(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_PCT_MIN", "0.03")))
+OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_MIN = max(
+    1,
+    int(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_MIN", "10")),
+)
+OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_PCT_MIN = max(
+    0.0,
+    float(os.getenv("HB_OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_PCT_MIN", "0.02")),
+)
+OPTIONS_PENDING_FOLLOWUP_SYMBOLS_MAX = max(1, int(os.getenv("HB_OPTIONS_PENDING_FOLLOWUP_SYMBOLS_MAX", "36")))
 OPTIONS_SCAN_SYMBOLS_FILE = str(os.getenv("HB_OPTIONS_SCAN_SYMBOLS_FILE", "data/options_scan_symbols.txt") or "").strip()
 OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT = max(0, int(os.getenv("HB_OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT", "360")))
-OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = max(0, int(os.getenv("HB_OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT", "140")))
+OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT = max(0, int(os.getenv("HB_OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT", "0")))
+OPTIONS_SOURCE_ROTATION_MODE = str(os.getenv("HB_OPTIONS_SOURCE_ROTATION_MODE", "round_robin") or "round_robin").strip().lower()
 OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION = _env_flag("HB_OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION", True)
 OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS = max(24, int(os.getenv("HB_OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS", "84")))
+OPTIONS_WEEKEND_PRIOR_SESSION_AS_DELAYED = _env_flag("HB_OPTIONS_WEEKEND_PRIOR_SESSION_AS_DELAYED", True)
+OPTIONS_WEEKEND_PRIOR_SESSION_NO_PENALTY = _env_flag("HB_OPTIONS_WEEKEND_PRIOR_SESSION_NO_PENALTY", True)
+OPTIONS_PRIOR_SESSION_OPEN_GRACE_MIN = max(0, int(os.getenv("HB_OPTIONS_PRIOR_SESSION_OPEN_GRACE_MIN", "75")))
+OPTIONS_STATE_MIN_COMPLETENESS = max(0.20, min(1.0, float(os.getenv("HB_OPTIONS_STATE_MIN_COMPLETENESS", "0.72"))))
+OPTIONS_STATE_MIN_TOTAL_OI = max(1_000, int(os.getenv("HB_OPTIONS_STATE_MIN_TOTAL_OI", "22000")))
+OPTIONS_STATE_MIN_TOTAL_VOL = max(0, int(os.getenv("HB_OPTIONS_STATE_MIN_TOTAL_VOL", "2500")))
+OPTIONS_STATE_OPENING_MIN_TOTAL_VOL = max(0, int(os.getenv("HB_OPTIONS_STATE_OPENING_MIN_TOTAL_VOL", "250")))
+HEARTBEAT_PROGRESS_PATH = str(
+    os.getenv("HB_HEARTBEAT_PROGRESS_PATH", "data/heartbeat_progress.json") or "data/heartbeat_progress.json"
+).strip()
+HEARTBEAT_PROGRESS_EVERY_SYMBOLS = max(1, int(os.getenv("HB_HEARTBEAT_PROGRESS_EVERY_SYMBOLS", "20")))
+HEARTBEAT_PROGRESS_STDERR_INTERVAL_SEC = max(5, int(os.getenv("HB_HEARTBEAT_PROGRESS_STDERR_INTERVAL_SEC", "30")))
+HTTP_RETRY_LOG = _env_flag("HB_HTTP_RETRY_LOG", True)
 YAHOO_FUNDAMENTAL_CACHE_PATH = "data/yahoo_fundamental_cache.json"
 YAHOO_FUNDAMENTAL_CACHE_TTL_SEC = max(300, int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_TTL_SEC", "21600")))
 YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC = max(
     YAHOO_FUNDAMENTAL_CACHE_TTL_SEC,
     int(os.getenv("HB_YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC", "86400")),
 )
+YAHOO_NETWORK_ENABLED = not _env_flag("HB_DISABLE_YAHOO", False)
+TRADE_OUTCOME_LABEL_MAX_ROWS = max(1, int(os.getenv("HB_TRADE_OUTCOME_LABEL_MAX_ROWS", os.getenv("HB_LABEL_MAX_ROWS", "300"))))
+TRADE_OUTCOME_LABEL_STRICT = _env_flag("HB_TRADE_OUTCOME_LABEL_STRICT", _env_flag("HB_LABEL_STRICT", True))
+TRADE_OUTCOME_OPPORTUNITY_1S_PCT = float(os.getenv("HB_TRADE_OUTCOME_OPPORTUNITY_1S_PCT", os.getenv("HB_LABEL_OPPORTUNITY_1S_PCT", "0.35")))
+TRADE_OUTCOME_OPPORTUNITY_3S_PCT = float(os.getenv("HB_TRADE_OUTCOME_OPPORTUNITY_3S_PCT", os.getenv("HB_LABEL_OPPORTUNITY_3S_PCT", "0.75")))
+SCORECARD_LOOKBACK_DAYS = max(1, int(os.getenv("HB_SCORECARD_LOOKBACK_DAYS", "14")))
+SCORECARD_ACTIONABLE_ONLY = _env_flag("HB_SCORECARD_ACTIONABLE_ONLY", True)
+SCORECARD_RETUNE_MIN_SAMPLE = max(6, int(os.getenv("HB_SCORECARD_RETUNE_MIN_SAMPLE", "8")))
 CONFIDENCE_COMPONENT_WEIGHTS = {
     "optionsFlow": 0.42,
     "technical": 0.28,
@@ -353,6 +466,27 @@ def _dedupe_symbols(symbols):
     return out
 
 
+def load_pending_followup_symbols(limit=OPTIONS_PENDING_FOLLOWUP_SYMBOLS_MAX):
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT symbol
+            FROM options_trigger_followups
+            WHERE status = 'pending'
+            ORDER BY created_ts_utc ASC
+            LIMIT ?
+            """,
+            (int(max(1, limit)),),
+        )
+        rows = cur.fetchall()
+        conn.close()
+        return _dedupe_symbols((row[0] for row in rows if row and row[0]))
+    except Exception:
+        return []
+
+
 def resolve_stooq_symbol(symbol):
     s = str(symbol or "").strip().upper()
     if not s:
@@ -370,6 +504,7 @@ def build_options_scan_universe(base_symbols, state):
     base = _dedupe_symbols(base_symbols)
     file_symbols = _load_symbols_from_file(OPTIONS_SCAN_SYMBOLS_FILE)
     recent = _dedupe_symbols(state.get("optionsLastWatchSymbols") or [])
+    pending_followups = load_pending_followup_symbols(limit=OPTIONS_PENDING_FOLLOWUP_SYMBOLS_MAX)
     full_bucket_symbols = _dedupe_symbols(
         symbol
         for bucket in OPTIONS_SCAN_BUCKETS.values()
@@ -394,7 +529,7 @@ def build_options_scan_universe(base_symbols, state):
 
     # Keep anchor/base symbols first so coverage always includes core market proxies,
     # then inject file-driven expansion before bucket rotation.
-    universe_all = _dedupe_symbols(recent + base + file_symbols + rotated)
+    universe_all = _dedupe_symbols(recent + pending_followups + base + file_symbols + rotated)
     universe_offset = int(state.get("optionsUniverseOffset", 0) or 0)
     offset_used = 0
     if universe_all:
@@ -407,10 +542,12 @@ def build_options_scan_universe(base_symbols, state):
     return merged, {
         "baseSymbols": base,
         "recentSymbols": recent[:OPTIONS_CONFIRMATION_TOP],
+        "pendingFollowupSymbols": pending_followups[:OPTIONS_PENDING_FOLLOWUP_SYMBOLS_MAX],
+        "pendingFollowupCount": len(pending_followups),
         "fileSymbolsCount": len(file_symbols),
         "fileSymbolsPath": OPTIONS_SCAN_SYMBOLS_FILE or None,
         "rotatedSymbols": rotated,
-        "candidateUniverseSize": len(_dedupe_symbols(base + recent + file_symbols + full_bucket_symbols)),
+        "candidateUniverseSize": len(_dedupe_symbols(base + recent + pending_followups + file_symbols + full_bucket_symbols)),
         "offsetUsed": offset_used,
         "nextOffset": state.get("optionsUniverseOffset"),
         "maxSymbols": OPTIONS_SCAN_MAX_SYMBOLS,
@@ -543,8 +680,17 @@ def coverage_expansion_allowed(timeout_rate, broad_coverage_rate, avg_elapsed_ra
 
 def _throttle_http(provider="generic"):
     now = time.monotonic()
+    cooldown_until = _HTTP_PROVIDER_COOLDOWN_UNTIL.get(provider)
+    if isinstance(cooldown_until, (int, float)) and cooldown_until > now:
+        time.sleep(cooldown_until - now)
+        now = time.monotonic()
     last = _LAST_HTTP_TS.get(provider)
-    min_interval = YAHOO_MIN_INTERVAL_SEC if provider == "yahoo" else HTTP_MIN_INTERVAL_SEC
+    if provider == "yahoo":
+        min_interval = YAHOO_MIN_INTERVAL_SEC
+    elif provider == "cboe":
+        min_interval = CBOE_MIN_INTERVAL_SEC
+    else:
+        min_interval = HTTP_MIN_INTERVAL_SEC
     if last is not None:
         wait = min_interval - (now - last)
         if wait > 0:
@@ -552,31 +698,135 @@ def _throttle_http(provider="generic"):
     _LAST_HTTP_TS[provider] = time.monotonic()
 
 
+def _parse_retry_after_seconds(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        try:
+            return max(0.0, float(s))
+        except Exception:
+            return None
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, float(delta))
+    except Exception:
+        return None
+
+
+def _provider_stats_snapshot():
+    providers = set(_HTTP_PROVIDER_429_COUNT.keys()) | set(_HTTP_PROVIDER_RETRY_COUNT.keys()) | set(_HTTP_PROVIDER_CONSEC_429.keys())
+    out = {}
+    now = time.monotonic()
+    for provider in providers:
+        cooldown_until = _HTTP_PROVIDER_COOLDOWN_UNTIL.get(provider)
+        cooldown_remaining = 0.0
+        if isinstance(cooldown_until, (int, float)):
+            cooldown_remaining = max(0.0, float(cooldown_until) - now)
+        out[str(provider)] = {
+            "http429Count": int(_HTTP_PROVIDER_429_COUNT.get(provider) or 0),
+            "retryCount": int(_HTTP_PROVIDER_RETRY_COUNT.get(provider) or 0),
+            "consecutive429": int(_HTTP_PROVIDER_CONSEC_429.get(provider) or 0),
+            "cooldownRemainingSec": round(float(cooldown_remaining), 2),
+            "skipDuringCooldown": bool(_HTTP_PROVIDER_SKIP_DURING_COOLDOWN.get(provider)),
+        }
+    return out
+
+
 def _json_get_with_backoff(url, timeout=20, provider="generic", headers=None):
     last_err = None
     for attempt in range(1, HTTP_RETRY_MAX + 1):
+        cooldown_until = _HTTP_PROVIDER_COOLDOWN_UNTIL.get(provider)
+        if (
+            bool(_HTTP_PROVIDER_SKIP_DURING_COOLDOWN.get(provider))
+            and isinstance(cooldown_until, (int, float))
+            and cooldown_until > time.monotonic()
+        ):
+            remaining = max(0.0, float(cooldown_until) - time.monotonic())
+            if HTTP_RETRY_LOG:
+                _log_stderr(
+                    "http cooldown-skip "
+                    f"provider={provider} remaining={remaining:.2f}s url={_compact_http_url(url)}"
+                )
+            last_err = urllib.error.HTTPError(url, 429, "provider-cooldown-active", None, None)
+            break
         try:
             _throttle_http(provider)
             req = urllib.request.Request(url, headers=headers or {})
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                _HTTP_PROVIDER_CONSEC_429[provider] = 0
+                _HTTP_PROVIDER_SKIP_DURING_COOLDOWN[provider] = False
                 return json.load(r)
         except urllib.error.HTTPError as e:
             last_err = e
+            if int(e.code) == 429:
+                _HTTP_PROVIDER_429_COUNT[provider] = int(_HTTP_PROVIDER_429_COUNT.get(provider) or 0) + 1
             # Backoff aggressively on rate limits and temporary upstream issues.
             if e.code in (429, 500, 502, 503, 504) and attempt < HTTP_RETRY_MAX:
-                time.sleep(HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                wait = HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1))
+                retry_after = None
+                soft_cooldown = False
+                if int(e.code) == 429:
+                    _HTTP_PROVIDER_CONSEC_429[provider] = int(_HTTP_PROVIDER_CONSEC_429.get(provider) or 0) + 1
+                    retry_after = _parse_retry_after_seconds((e.headers or {}).get("Retry-After"))
+                    if retry_after is None and int(_HTTP_PROVIDER_CONSEC_429.get(provider) or 0) >= HTTP_429_CONSECUTIVE_SOFT_COOLDOWN:
+                        soft_cooldown = True
+                        retry_after = HTTP_429_SOFT_COOLDOWN_SEC
+                    if retry_after is not None:
+                        wait = max(wait, retry_after)
+                    wait = min(HTTP_429_COOLDOWN_MAX_SEC, max(wait, HTTP_429_COOLDOWN_MIN_SEC))
+                    cooldown_until = time.monotonic() + wait
+                    prev_until = _HTTP_PROVIDER_COOLDOWN_UNTIL.get(provider)
+                    if isinstance(prev_until, (int, float)):
+                        cooldown_until = max(float(prev_until), float(cooldown_until))
+                    _HTTP_PROVIDER_COOLDOWN_UNTIL[provider] = cooldown_until
+                    _HTTP_PROVIDER_SKIP_DURING_COOLDOWN[provider] = bool(soft_cooldown)
+                else:
+                    _HTTP_PROVIDER_CONSEC_429[provider] = 0
+                    _HTTP_PROVIDER_SKIP_DURING_COOLDOWN[provider] = False
+                _HTTP_PROVIDER_RETRY_COUNT[provider] = int(_HTTP_PROVIDER_RETRY_COUNT.get(provider) or 0) + 1
+                if HTTP_RETRY_LOG:
+                    retry_after_txt = f" retryAfter={retry_after:.2f}s" if isinstance(retry_after, (int, float)) else ""
+                    consec_txt = f" consec429={int(_HTTP_PROVIDER_CONSEC_429.get(provider) or 0)}" if int(e.code) == 429 else ""
+                    _log_stderr(
+                        "http retry "
+                        f"provider={provider} attempt={attempt}/{HTTP_RETRY_MAX} code={e.code} "
+                        f"wait={wait:.2f}s{retry_after_txt}{consec_txt} url={_compact_http_url(url)}"
+                    )
+                if soft_cooldown:
+                    if HTTP_RETRY_LOG:
+                        _log_stderr(
+                            "http cooldown "
+                            f"provider={provider} cooldown={wait:.2f}s reason=repeated-429-no-retry-after "
+                            f"url={_compact_http_url(url)}"
+                        )
+                    break
+                time.sleep(wait)
                 continue
+            _HTTP_PROVIDER_CONSEC_429[provider] = 0
+            _HTTP_PROVIDER_SKIP_DURING_COOLDOWN[provider] = False
             break
         except Exception as e:
             last_err = e
             if attempt < HTTP_RETRY_MAX:
-                time.sleep(HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                wait = HTTP_BACKOFF_BASE_SEC * (2 ** (attempt - 1))
+                _HTTP_PROVIDER_RETRY_COUNT[provider] = int(_HTTP_PROVIDER_RETRY_COUNT.get(provider) or 0) + 1
+                if HTTP_RETRY_LOG:
+                    _log_stderr(
+                        "http retry "
+                        f"provider={provider} attempt={attempt}/{HTTP_RETRY_MAX} err={type(e).__name__} "
+                        f"wait={wait:.2f}s url={_compact_http_url(url)}"
+                    )
+                time.sleep(wait)
                 continue
             break
     raise last_err if last_err else RuntimeError("unknown HTTP failure")
 
 
-def _load_yahoo_options_cache(symbol="SLV"):
+def _load_yahoo_options_cache(symbol=PRIMARY_MARKET_PROXY_SYMBOL):
     try:
         if not os.path.exists(YAHOO_OPTIONS_CACHE_PATH):
             return None
@@ -770,6 +1020,64 @@ def init_db():
     )
     cur.execute(
         """
+        CREATE TABLE IF NOT EXISTS options_universe_scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            source_session_date TEXT,
+            source_freshness TEXT,
+            state TEXT,
+            mode TEXT,
+            free_score INTEGER,
+            source TEXT,
+            source_age_minutes REAL,
+            total_vol INTEGER,
+            total_oi INTEGER,
+            call_vol INTEGER,
+            put_vol INTEGER,
+            call_oi INTEGER,
+            put_oi INTEGER,
+            put_call_vol REAL,
+            total_premium_notional REAL,
+            long_dte_total_vol INTEGER,
+            long_dte_total_premium_notional REAL,
+            long_dte_put_call_vol REAL,
+            long_dte_put_call_premium REAL,
+            anomaly_score REAL,
+            bias TEXT,
+            directional_confidence_pct INTEGER,
+            trigger_flag INTEGER,
+            significance_tier TEXT,
+            largest_trade_json TEXT,
+            summary_json TEXT
+        )
+    """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS options_contract_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_ts_utc TEXT NOT NULL,
+            source_session_date TEXT,
+            source_freshness TEXT,
+            symbol TEXT NOT NULL,
+            contract_key TEXT NOT NULL,
+            contract_symbol TEXT,
+            source TEXT,
+            side TEXT,
+            expiry_date TEXT,
+            strike REAL,
+            dte INTEGER,
+            open_interest INTEGER,
+            volume INTEGER,
+            contract_price REAL,
+            premium_notional REAL,
+            payload_json TEXT
+        )
+    """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS signal_events (
             event_id TEXT PRIMARY KEY,
             ts_utc TEXT NOT NULL,
@@ -827,13 +1135,72 @@ def init_db():
         )
     """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS options_trigger_followups (
+            followup_id TEXT PRIMARY KEY,
+            created_ts_utc TEXT NOT NULL,
+            source_run_ts_utc TEXT NOT NULL,
+            source_session_date TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            bias TEXT,
+            anomaly_score REAL,
+            direction_confidence_pct INTEGER,
+            trigger_text TEXT,
+            anchor_side TEXT,
+            anchor_expiry_date TEXT,
+            anchor_strike REAL,
+            anchor_dte INTEGER,
+            anchor_contract_symbol TEXT,
+            anchor_contract_open_interest INTEGER,
+            anchor_volume INTEGER,
+            anchor_premium_notional REAL,
+            baseline_total_oi INTEGER,
+            baseline_call_oi INTEGER,
+            baseline_put_oi INTEGER,
+            baseline_long_call_oi INTEGER,
+            baseline_long_put_oi INTEGER,
+            baseline_anchor_call_oi INTEGER,
+            baseline_anchor_put_oi INTEGER,
+            baseline_anchor_side_oi INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            check_ts_utc TEXT,
+            check_session_date TEXT,
+            current_total_oi INTEGER,
+            current_call_oi INTEGER,
+            current_put_oi INTEGER,
+            current_long_call_oi INTEGER,
+            current_long_put_oi INTEGER,
+            current_anchor_call_oi INTEGER,
+            current_anchor_put_oi INTEGER,
+            current_anchor_side_oi INTEGER,
+            oi_delta_anchor_side INTEGER,
+            oi_delta_anchor_side_pct REAL,
+            current_anchor_contract_open_interest INTEGER,
+            oi_delta_anchor_contract INTEGER,
+            verdict TEXT,
+            verdict_score INTEGER,
+            verdict_reason TEXT,
+            payload_json TEXT
+        )
+    """
+    )
     cur.execute("CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_ts ON heartbeat_runs(ts_utc)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_universe_signals_ts ON universe_signals(run_ts_utc)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_options_flow_runs_ts ON options_flow_runs(ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_universe_scans_run ON options_universe_scans(run_ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_universe_scans_symbol_session ON options_universe_scans(symbol, source_session_date)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_universe_scans_trigger ON options_universe_scans(trigger_flag)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_contract_snapshots_run ON options_contract_snapshots(run_ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_contract_snapshots_key_session ON options_contract_snapshots(contract_key, source_session_date)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_contract_snapshots_symbol_session ON options_contract_snapshots(symbol, source_session_date)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_ts ON signal_events(ts_utc)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_actionability ON signal_events(actionability)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_symbol ON signal_events(symbol)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_ts ON trade_outcomes(ts_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_followups_status ON options_trigger_followups(status)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_followups_symbol ON options_trigger_followups(symbol)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_options_followups_source_session ON options_trigger_followups(source_session_date)")
     conn.commit()
     return conn
 
@@ -972,46 +1339,44 @@ def infer_trigger_family(triggers):
     return "+".join(uniq)
 
 
-def infer_playbook_action(triggers):
-    t = " | ".join(triggers or []).lower()
-    bearish_fib = ("below 50% fib" in t) or ("below 61.8% fib" in t)
-    bullish_reclaim = "above 23.6% fib resistance" in t
-    vol_confirm = ("volume anomaly" in t) or ("vol regime shift" in t)
-    put_skew = ("put/call vol skew" in t and "put/call vol skew 0." not in t) or ("put volume jump" in t)
-    call_skew = "call volume jump" in t
-
-    if bearish_fib and vol_confirm and put_skew:
-        return "put_debit_spread"
-    if bullish_reclaim and vol_confirm and call_skew:
-        return "call_debit_spread"
-    if bearish_fib:
-        return "bearish_bias_wait_confirm"
-    if bullish_reclaim:
+def infer_playbook_action(triggers, lead_row=None):
+    bias = infer_direction_bias(triggers, lead_row=lead_row)
+    if bias == "bullish":
+        if isinstance(lead_row, dict) and bool(lead_row.get("longFlowGatePass")):
+            return "call_debit_spread"
         return "bullish_bias_wait_confirm"
+    if bias == "bearish":
+        if isinstance(lead_row, dict) and bool(lead_row.get("longFlowGatePass")):
+            return "put_debit_spread"
+        return "bearish_bias_wait_confirm"
     return "no_trade"
 
 
-def infer_direction_bias(triggers):
-    trigger_text = " | ".join(triggers or []).lower()
+def infer_direction_bias(triggers, lead_row=None):
+    if isinstance(lead_row, dict):
+        lead_bias = str(lead_row.get("bias") or "").strip().lower()
+        if lead_bias in {"bullish", "bearish"}:
+            return lead_bias
+
+    trigger_text = " | ".join(str(x) for x in (triggers or [])).lower()
     if (
-        "below 50% fib" in trigger_text
-        or "below 61.8% fib" in trigger_text
-        or "put volume jump" in trigger_text
-        or "put/call vol skew" in trigger_text
+        "put volume jump" in trigger_text
         or "put-side skew" in trigger_text
+        or "buyers leaned into long-dated puts" in trigger_text
     ):
         return "bearish"
     if (
-        "above 23.6% fib resistance" in trigger_text
-        or "call volume jump" in trigger_text
+        "call volume jump" in trigger_text
         or "call-side skew" in trigger_text
+        or "buyers leaned into long-dated calls" in trigger_text
     ):
         return "bullish"
     return "neutral"
 
 
-def build_reason_codes(triggers, options_state, data_errors):
+def build_reason_codes(triggers, options_state, data_errors, lead_row=None):
     codes = []
+    lead_bias = str((lead_row or {}).get("bias") or "").strip().lower() if isinstance(lead_row, dict) else ""
     for t in triggers or []:
         tl = str(t).lower()
         if "below 50% fib" in tl:
@@ -1028,6 +1393,10 @@ def build_reason_codes(triggers, options_state, data_errors):
             codes.append("CORRELATION_BREAK")
         elif "unusual options activity" in tl:
             codes.append("OPTIONS_FLOW_ANOMALY")
+            if "put-side skew" in tl or lead_bias == "bearish":
+                codes.append("OPTIONS_FLOW_BEARISH")
+            elif "call-side skew" in tl or lead_bias == "bullish":
+                codes.append("OPTIONS_FLOW_BULLISH")
         else:
             codes.append("OTHER_TRIGGER")
 
@@ -1059,39 +1428,96 @@ def derive_expected_horizon_sessions(trigger_family):
     return 2
 
 
-def derive_invalidation_level(triggers, slv_quote):
-    if not slv_quote:
+def is_single_options_actionable_candidate(row, confidence, thresholds=None):
+    if not isinstance(row, dict) or not row.get("trigger"):
+        return False
+    score_min = float(OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN)
+    direction_min = int(OPTIONS_SINGLE_ACTIONABLE_DIRECTION_CONFIDENCE_MIN)
+    confidence_min = int(OPTIONS_SINGLE_ACTIONABLE_CONFIDENCE_MIN)
+    required_tiers = {"high", "extreme"}
+    if isinstance(thresholds, dict):
+        score_min = float(thresholds.get("scoreMin") or score_min)
+        direction_min = int(thresholds.get("directionConfidenceMin") or direction_min)
+        confidence_min = int(thresholds.get("confidenceMin") or confidence_min)
+        required_tiers = {
+            str(x).strip().lower()
+            for x in (thresholds.get("requiredSignificanceTiers") or list(required_tiers))
+            if str(x).strip()
+        } or required_tiers
+    candidate_state = str(row.get("state") or "OFF")
+    if candidate_state != "ON_FREE" and not bool(row.get("offhoursPriorSessionAllowed")):
+        return False
+    if not bool(row.get("longFlowGatePass")):
+        return False
+    if _to_float(row.get("anomalyScore")) < score_min:
+        return False
+    if int(row.get("directionalConfidencePct") or 0) < direction_min:
+        return False
+    if int(confidence or 0) < confidence_min:
+        return False
+    if str(row.get("significanceTier") or "").lower() not in required_tiers:
+        return False
+    directional = row.get("directionalEvidence") if isinstance(row.get("directionalEvidence"), dict) else {}
+    supporting = directional.get("supporting") if isinstance(directional.get("supporting"), list) else []
+    contradicting = directional.get("contradicting") if isinstance(directional.get("contradicting"), list) else []
+    if supporting and len(supporting) <= len(contradicting):
+        return False
+    freshness = str(row.get("sourceFreshness") or "").lower()
+    if freshness == "stale" and not bool(row.get("offhoursPriorSessionAllowed")):
+        return False
+    return True
+
+
+def is_critical_options_candidate(row, confidence, recommendation_thresholds=None):
+    if not is_single_options_actionable_candidate(row, confidence, thresholds=recommendation_thresholds):
+        return False
+    if not isinstance(row, dict):
+        return False
+    if str(row.get("significanceTier") or "").lower() != "extreme":
+        return False
+    if _to_float(row.get("anomalyScore")) < float(max(float(OPTIONS_CRITICAL_SCORE_MIN), float((recommendation_thresholds or {}).get("scoreMin") or OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN))):
+        return False
+    if int(row.get("directionalConfidencePct") or 0) < int(max(int(OPTIONS_CRITICAL_DIRECTION_CONFIDENCE_MIN), int((recommendation_thresholds or {}).get("directionConfidenceMin") or OPTIONS_SINGLE_ACTIONABLE_DIRECTION_CONFIDENCE_MIN))):
+        return False
+    long_premium = _to_float(row.get("longDteTotalPremiumNotional")) or 0.0
+    if long_premium < float(OPTIONS_CRITICAL_PREMIUM_MIN):
+        return False
+    return True
+
+
+def derive_invalidation_level(triggers, focus_symbol, focus_quote, lead_row=None):
+    symbol = str(((lead_row or {}).get("symbol")) or focus_symbol or PRIMARY_MARKET_PROXY_SYMBOL).upper()
+    ref_price = None
+    if isinstance(focus_quote, dict) and isinstance(focus_quote.get("close"), (int, float)):
+        ref_price = float(focus_quote.get("close"))
+    elif isinstance(lead_row, dict) and isinstance(lead_row.get("spot"), (int, float)):
+        ref_price = float(lead_row.get("spot"))
+    if not isinstance(ref_price, float) or ref_price <= 0:
         return None
-    if any("below 61.8% fib" in t.lower() for t in (triggers or [])):
+    bias = infer_direction_bias(triggers, lead_row=lead_row)
+    if bias == "bearish":
         return {
-            "symbol": "SLV",
+            "symbol": symbol,
             "rule": "close_above",
-            "price": round(float(FIB["slv_down_50"]), 2),
-            "note": "Bearish setup invalidates on reclaim above 50% fib",
+            "price": round(ref_price * 1.015, 2),
+            "note": "Bearish setup invalidates on a 1.5% adverse close above the reference spot.",
         }
-    if any("below 50% fib" in t.lower() for t in (triggers or [])):
+    if bias == "bullish":
         return {
-            "symbol": "SLV",
-            "rule": "close_above",
-            "price": round(float(FIB["slv_down_50"]), 2),
-            "note": "Bearish setup invalidates on reclaim above 50% fib",
-        }
-    if any("above 23.6% fib resistance" in t.lower() for t in (triggers or [])):
-        return {
-            "symbol": "SLV",
+            "symbol": symbol,
             "rule": "close_below",
-            "price": round(float(FIB["slv_up_236"]), 2),
-            "note": "Bullish reclaim invalidates on loss of 23.6% fib",
+            "price": round(ref_price * 0.985, 2),
+            "note": "Bullish setup invalidates on a 1.5% adverse close below the reference spot.",
         }
     return {
-        "symbol": "SLV",
+        "symbol": symbol,
         "rule": "close_below",
-        "price": round(float(slv_quote.get("close", 0.0)) * 0.985, 2),
+        "price": round(ref_price * 0.985, 2),
         "note": "Default 1.5% adverse-close invalidation proxy",
     }
 
 
-def current_actionable_signal_load(symbol="SLV", lookback_hours=RISK_LOOKBACK_HOURS):
+def current_actionable_signal_load(symbol=PRIMARY_MARKET_PROXY_SYMBOL, lookback_hours=RISK_LOOKBACK_HOURS):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
     out = {
         "lookbackHours": int(max(1, int(lookback_hours))),
@@ -1132,6 +1558,8 @@ def build_risk_guardrails(
     trigger_family,
     data_error_count,
     risk_load,
+    recommendation_ready=False,
+    single_trigger_options_actionable=False,
 ):
     constraints = {
         "executionMode": EXECUTION_MODE,
@@ -1141,6 +1569,8 @@ def build_risk_guardrails(
         "maxActionablePerInstrument": RISK_MAX_SYMBOL_ACTIONABLE,
         "minConfidenceForActionable": RISK_MIN_CONFIDENCE_ACTIONABLE,
         "minTriggerCountForActionable": RISK_MIN_TRIGGER_COUNT_ACTIONABLE,
+        "singleTriggerOptionsActionable": bool(single_trigger_options_actionable),
+        "recommendationReady": bool(recommendation_ready),
         "maxDataErrorsForActionable": RISK_MAX_DATA_ERRORS_ACTIONABLE,
         "lookbackHours": int(risk_load.get("lookbackHours") or RISK_LOOKBACK_HOURS),
     }
@@ -1150,12 +1580,18 @@ def build_risk_guardrails(
         no_trade_reasons.append("ALERT_GATE_BLOCKED")
     if int(confidence or 0) < RISK_MIN_CONFIDENCE_ACTIONABLE:
         no_trade_reasons.append("LOW_CONFIDENCE")
-    if int(trigger_count or 0) < RISK_MIN_TRIGGER_COUNT_ACTIONABLE and not critical:
+    if (
+        int(trigger_count or 0) < RISK_MIN_TRIGGER_COUNT_ACTIONABLE
+        and not critical
+        and not bool(single_trigger_options_actionable)
+    ):
         no_trade_reasons.append("TRIGGER_SUPPORT_INSUFFICIENT")
     if int(data_error_count or 0) > RISK_MAX_DATA_ERRORS_ACTIONABLE:
         no_trade_reasons.append("DATA_QUALITY_TOO_WEAK")
     if "options" in str(trigger_family or "") and options_state != "ON_FREE":
         no_trade_reasons.append("OPTIONS_NOT_TRADABLE_QUALITY")
+    if "options" in str(trigger_family or "") and not bool(recommendation_ready):
+        no_trade_reasons.append("RECOMMENDATION_BAR_NOT_CLEARED")
     if int(risk_load.get("actionableSignals") or 0) >= RISK_MAX_CONCURRENT_ACTIONABLE:
         no_trade_reasons.append("MAX_CONCURRENT_ACTIONABLE_REACHED")
     if int(risk_load.get("symbolActionableSignals") or 0) >= RISK_MAX_SYMBOL_ACTIONABLE:
@@ -1163,7 +1599,13 @@ def build_risk_guardrails(
 
     actionability = "actionable" if should_alert and not no_trade_reasons else "no_trade"
     decision = "WATCHLIST_ALERT" if actionability == "actionable" else "NO_TRADE"
-    decision_reason = "Meets confidence/trigger/risk constraints for human review" if decision == "WATCHLIST_ALERT" else "; ".join(no_trade_reasons) if no_trade_reasons else "No-trade policy gate"
+    if decision == "WATCHLIST_ALERT":
+        if bool(single_trigger_options_actionable):
+            decision_reason = "Single high-quality options trigger passed elevated actionability gate"
+        else:
+            decision_reason = "Meets confidence/trigger/risk constraints for human review"
+    else:
+        decision_reason = "; ".join(no_trade_reasons) if no_trade_reasons else "No-trade policy gate"
 
     return {
         "decision": decision,
@@ -1190,7 +1632,7 @@ def append_alert_outcome_stub(out):
         local_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         triggers = out.get("triggers", [])
         direction_bias = out.get("directionBias") or infer_direction_bias(triggers)
-        focus_symbol = str(out.get("focusSymbol") or "SLV").upper()
+        focus_symbol = str(out.get("focusSymbol") or out.get("optionsPrimarySymbol") or PRIMARY_MARKET_PROXY_SYMBOL).upper()
 
         row = {
             "timestamp_ct": local_ts,
@@ -1233,7 +1675,7 @@ def store_signal_event_and_outcome_stub(out):
         constraints = rg.get("constraints") or {}
         invalidation = out.get("invalidationLevel")
         reason_codes = out.get("reasonCodes") or []
-        focus_symbol = str(out.get("focusSymbol") or "SLV").upper()
+        focus_symbol = str(out.get("focusSymbol") or out.get("optionsPrimarySymbol") or PRIMARY_MARKET_PROXY_SYMBOL).upper()
         cur.execute(
             """
             INSERT OR REPLACE INTO signal_events (
@@ -1272,14 +1714,26 @@ def store_signal_event_and_outcome_stub(out):
         )
         if out.get("shouldAlert"):
             now_utc = datetime.now(timezone.utc).isoformat()
+            trade_structure = out.get("playbookAction") or infer_playbook_action(out.get("triggers", []))
+            rg = out.get("riskGuardrails") or {}
+            actionability = str(rg.get("actionability") or out.get("actionability") or "no_trade")
+            confidence = int(out.get("confidence") or 0)
+            if actionability == "actionable" and confidence >= 70:
+                entry_quality = "high"
+            elif actionability == "actionable" and confidence >= 60:
+                entry_quality = "medium"
+            elif actionability == "actionable":
+                entry_quality = "guarded"
+            else:
+                entry_quality = "watchlist"
             cur.execute(
                 """
                 INSERT OR IGNORE INTO trade_outcomes (
                     event_id, ts_utc, symbol, regime, signal_bucket, trigger_family, direction_bias,
                     confidence, expected_horizon_sessions, playbook_action, trade_decision,
-                    trade_taken, notes, updated_ts_utc
+                    trade_taken, trade_structure, entry_quality, notes, updated_ts_utc
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -1294,7 +1748,9 @@ def store_signal_event_and_outcome_stub(out):
                     out.get("playbookAction"),
                     rg.get("decision"),
                     0,
-                    "auto-created outcome stub; fill horizon labels after 1s/3s windows",
+                    trade_structure,
+                    entry_quality,
+                    "auto-created outcome stub; outcome labeling runs automatically on later heartbeats",
                     now_utc,
                 ),
             )
@@ -1303,6 +1759,476 @@ def store_signal_event_and_outcome_stub(out):
         return True
     except Exception:
         return False
+
+
+def _parse_iso_dt(raw):
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _parse_iso_date(raw):
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(str(raw), "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _daily_entry_index(rows, event_dt):
+    if not isinstance(rows, list) or not rows or event_dt is None:
+        return None
+    event_date = event_dt.date()
+    if ZoneInfo is not None:
+        event_local = event_dt.astimezone(ZoneInfo("America/New_York"))
+    else:
+        event_local = event_dt
+    after_close = (event_local.hour, event_local.minute) >= (16, 0)
+    for idx, row in enumerate(rows):
+        row_date = _parse_iso_date((row or {}).get("date"))
+        if row_date is None:
+            continue
+        if after_close:
+            if row_date >= event_date:
+                return idx
+        else:
+            if row_date > event_date:
+                return idx
+    return None
+
+
+def _label_move_pct(entry_close, exit_close):
+    if not isinstance(entry_close, (int, float)) or not isinstance(exit_close, (int, float)) or float(entry_close) == 0.0:
+        return None
+    return ((float(exit_close) / float(entry_close)) - 1.0) * 100.0
+
+
+def _label_direction_hit(direction_bias, move_pct):
+    if move_pct is None:
+        return None
+    b = str(direction_bias or "").strip().lower()
+    if b == "bullish":
+        return 1 if float(move_pct) > 0 else 0
+    if b == "bearish":
+        return 1 if float(move_pct) < 0 else 0
+    return None
+
+
+def _label_opportunity(move_pct, threshold_pct):
+    if move_pct is None:
+        return None
+    return 1 if abs(float(move_pct)) >= float(threshold_pct) else 0
+
+
+def _derive_outcome_grade(d1_hit, d3_hit, opp1, opp3):
+    hits = [int(v) for v in (d1_hit, d3_hit) if v in (0, 1)]
+    if not hits:
+        return None
+    hit_count = sum(hits)
+    strong_follow_through = opp1 == 1 or opp3 == 1
+    if hit_count == len(hits):
+        if len(hits) >= 2 and strong_follow_through:
+            return "A"
+        return "B"
+    if hit_count >= 1:
+        return "C"
+    return "D"
+
+
+def _derive_entry_quality(actionability, confidence):
+    actionability = str(actionability or "no_trade")
+    conf = int(confidence or 0)
+    if actionability != "actionable":
+        return "watchlist"
+    if conf >= 70:
+        return "high"
+    if conf >= 60:
+        return "medium"
+    return "guarded"
+
+
+def is_strict_signal_row(row):
+    if not isinstance(row, dict):
+        return False
+    if int(row.get("trigger_count", 0) or 0) >= 1:
+        return True
+    if int(row.get("critical", 0) or 0) == 1:
+        return True
+    return bool(row.get("singleTriggerOptionsActionable"))
+
+
+def run_trade_outcome_labeling(max_rows=TRADE_OUTCOME_LABEL_MAX_ROWS, strict=False, now_utc=None):
+    now_utc = now_utc if isinstance(now_utc, datetime) else datetime.now(timezone.utc)
+    payload = {
+        "status": "ok",
+        "asOf": now_utc.isoformat(),
+        "dbPath": DB_PATH,
+        "strictMode": bool(strict),
+        "maxRows": int(max_rows),
+        "checkedRows": 0,
+        "updatedRows": 0,
+        "scoredRows": 0,
+        "skippedRows": 0,
+        "errors": [],
+    }
+
+    if not os.path.exists(DB_PATH):
+        payload["status"] = "missing-db"
+        return payload
+
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signal_events', 'trade_outcomes')")
+        names = {row["name"] for row in cur.fetchall()}
+        if "signal_events" not in names or "trade_outcomes" not in names:
+            payload["status"] = "missing-schema"
+            payload["requiredTables"] = ["signal_events", "trade_outcomes"]
+            return payload
+
+        cur.execute(
+            """
+            SELECT
+                o.event_id,
+                e.ts_utc,
+                e.symbol,
+                e.direction_bias,
+                e.actionability,
+                e.confidence,
+                e.playbook_action,
+                o.directional_hit_1s,
+                o.directional_hit_3s,
+                o.horizon_1s_move_pct,
+                o.horizon_3s_move_pct,
+                o.opportunity_1s,
+                o.opportunity_3s,
+                o.trade_structure,
+                o.entry_quality,
+                o.grade,
+                o.notes
+            FROM trade_outcomes o
+            JOIN signal_events e ON e.event_id = o.event_id
+            WHERE (
+                o.directional_hit_1s IS NULL OR
+                o.directional_hit_3s IS NULL OR
+                o.horizon_1s_move_pct IS NULL OR
+                o.horizon_3s_move_pct IS NULL OR
+                o.opportunity_1s IS NULL OR
+                o.opportunity_3s IS NULL OR
+                o.trade_structure IS NULL OR TRIM(o.trade_structure) = '' OR
+                o.entry_quality IS NULL OR TRIM(o.entry_quality) = '' OR
+                o.grade IS NULL OR TRIM(o.grade) = ''
+            )
+            ORDER BY e.ts_utc ASC
+            LIMIT ?
+            """,
+            (int(max(1, max_rows)),),
+        )
+        rows = cur.fetchall()
+        payload["checkedRows"] = len(rows)
+        if not rows:
+            payload["status"] = "no-pending"
+            return payload
+
+        daily_cache = {}
+        fetch_errors = {}
+        label_stamp = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for row in rows:
+            symbol = str(row["symbol"] or "").strip().upper()
+            event_id = row["event_id"]
+            try:
+                if not symbol:
+                    raise ValueError("missing symbol")
+                event_dt = _parse_iso_dt(row["ts_utc"])
+                if event_dt is None:
+                    raise ValueError(f"invalid ts_utc:{row['ts_utc']}")
+                if symbol in fetch_errors:
+                    raise RuntimeError(fetch_errors[symbol])
+                if symbol not in daily_cache:
+                    stooq_symbol = resolve_stooq_symbol(symbol)
+                    if not stooq_symbol:
+                        raise ValueError(f"unsupported symbol mapping:{symbol}")
+                    daily_cache[symbol] = parse_daily(stooq_symbol, timeout=3.0)
+                daily = daily_cache[symbol]
+                if not daily:
+                    raise RuntimeError(f"no daily rows:{symbol}")
+                entry_idx = _daily_entry_index(daily, event_dt)
+                if entry_idx is None or entry_idx >= len(daily):
+                    payload["skippedRows"] += 1
+                    continue
+
+                entry_close = daily[entry_idx]["close"]
+                h1_move = row["horizon_1s_move_pct"]
+                h3_move = row["horizon_3s_move_pct"]
+                d1_hit = row["directional_hit_1s"]
+                d3_hit = row["directional_hit_3s"]
+                opp1 = row["opportunity_1s"]
+                opp3 = row["opportunity_3s"]
+
+                if (entry_idx + 1) < len(daily):
+                    h1_move = _label_move_pct(entry_close, daily[entry_idx + 1]["close"])
+                    d1_hit = _label_direction_hit(row["direction_bias"], h1_move)
+                    opp1 = _label_opportunity(h1_move, TRADE_OUTCOME_OPPORTUNITY_1S_PCT)
+                if (entry_idx + 3) < len(daily):
+                    h3_move = _label_move_pct(entry_close, daily[entry_idx + 3]["close"])
+                    d3_hit = _label_direction_hit(row["direction_bias"], h3_move)
+                    opp3 = _label_opportunity(h3_move, TRADE_OUTCOME_OPPORTUNITY_3S_PCT)
+
+                trade_structure = (row["trade_structure"] or "").strip() or (row["playbook_action"] or "").strip() or "watchlist"
+                entry_quality = (row["entry_quality"] or "").strip() or _derive_entry_quality(row["actionability"], row["confidence"])
+                grade = _derive_outcome_grade(d1_hit, d3_hit, opp1, opp3) or ((row["grade"] or "").strip().upper() or None)
+                if grade in {"A", "B", "C", "D"}:
+                    payload["scoredRows"] += 1
+
+                prior_notes = str(row["notes"] or "").strip()
+                label_note = f"auto-label:{label_stamp}"
+                notes = prior_notes if label_note in prior_notes else f"{prior_notes}; {label_note}".strip("; ").strip()
+
+                cur.execute(
+                    """
+                    UPDATE trade_outcomes
+                    SET
+                        horizon_1s_move_pct = ?,
+                        horizon_3s_move_pct = ?,
+                        directional_hit_1s = ?,
+                        directional_hit_3s = ?,
+                        opportunity_1s = ?,
+                        opportunity_3s = ?,
+                        trade_structure = ?,
+                        entry_quality = ?,
+                        grade = ?,
+                        notes = ?,
+                        updated_ts_utc = ?
+                    WHERE event_id = ?
+                    """,
+                    (
+                        h1_move,
+                        h3_move,
+                        d1_hit,
+                        d3_hit,
+                        opp1,
+                        opp3,
+                        trade_structure,
+                        entry_quality,
+                        grade,
+                        notes,
+                        now_utc.isoformat(),
+                        event_id,
+                    ),
+                )
+                payload["updatedRows"] += 1
+            except Exception as e:
+                err = _err_text(e)
+                payload["errors"].append({"eventId": event_id, "symbol": symbol or None, "error": err})
+                fetch_errors[symbol] = err
+
+        if payload["errors"] and strict:
+            conn.rollback()
+            payload["status"] = "error"
+            payload["note"] = "Strict trade-outcome labeling rolled back partial updates."
+            return payload
+
+        conn.commit()
+        return payload
+    except Exception as e:
+        payload["status"] = "error"
+        payload["fatalError"] = _err_text(e)
+        return payload
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def load_scorecard_summary(
+    lookback_days=SCORECARD_LOOKBACK_DAYS,
+    actionable_only=SCORECARD_ACTIONABLE_ONLY,
+    now_utc=None,
+):
+    out = {
+        "status": "ok",
+        "lookbackDays": int(max(1, lookback_days)),
+        "actionableOnly": bool(actionable_only),
+        "signalsInWindow": 0,
+        "signals": 0,
+        "actionable": 0,
+        "actionableRate": None,
+        "labeled1s": 0,
+        "labeled3s": 0,
+        "directionalHitRate1s": None,
+        "directionalHitRate3s": None,
+        "avgMovePct1s": None,
+        "avgMovePct3s": None,
+        "gradeCounts": {},
+    }
+    if not os.path.exists(DB_PATH):
+        out["status"] = "missing-db"
+        return out
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signal_events', 'trade_outcomes')")
+        names = {row["name"] for row in cur.fetchall()}
+        if "signal_events" not in names or "trade_outcomes" not in names:
+            out["status"] = "missing-schema"
+            return out
+        anchor = now_utc if isinstance(now_utc, datetime) else datetime.now(timezone.utc)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+        start_ts = (anchor.astimezone(timezone.utc) - timedelta(days=int(max(1, lookback_days)))).isoformat()
+        cur.execute(
+            """
+            SELECT
+                e.actionability,
+                o.directional_hit_1s,
+                o.directional_hit_3s,
+                o.horizon_1s_move_pct,
+                o.horizon_3s_move_pct,
+                o.grade
+            FROM signal_events e
+            LEFT JOIN trade_outcomes o ON o.event_id = e.event_id
+            WHERE e.ts_utc >= ?
+            ORDER BY e.ts_utc ASC
+            """,
+            (start_ts,),
+        )
+        rows = cur.fetchall()
+        out["signalsInWindow"] = len(rows)
+        if not rows:
+            out["status"] = "no-signals"
+            return out
+        eligible_rows = []
+        for row in rows:
+            if bool(actionable_only) and str(row["actionability"] or "") != "actionable":
+                continue
+            eligible_rows.append(row)
+
+        out["signals"] = len(eligible_rows)
+        if not eligible_rows:
+            out["status"] = "no-actionable-signals" if actionable_only else "no-signals"
+            return out
+
+        hit1 = 0
+        hit3 = 0
+        grade_counts = {}
+        move1 = []
+        move3 = []
+        for row in eligible_rows:
+            if str(row["actionability"] or "") == "actionable":
+                out["actionable"] += 1
+            if row["directional_hit_1s"] in (0, 1):
+                out["labeled1s"] += 1
+                hit1 += int(row["directional_hit_1s"])
+            if row["directional_hit_3s"] in (0, 1):
+                out["labeled3s"] += 1
+                hit3 += int(row["directional_hit_3s"])
+            if isinstance(row["horizon_1s_move_pct"], (int, float)):
+                move1.append(float(row["horizon_1s_move_pct"]))
+            if isinstance(row["horizon_3s_move_pct"], (int, float)):
+                move3.append(float(row["horizon_3s_move_pct"]))
+            grade = str(row["grade"] or "").strip().upper()
+            if grade in {"A", "B", "C", "D"}:
+                grade_counts[grade] = int(grade_counts.get(grade, 0)) + 1
+
+        if out["signals"]:
+            if bool(actionable_only):
+                out["actionableRate"] = 1.0
+            else:
+                out["actionableRate"] = round(out["actionable"] / float(out["signals"]), 3)
+        out["directionalHitRate1s"] = round(hit1 / float(out["labeled1s"]), 3) if out["labeled1s"] else None
+        out["directionalHitRate3s"] = round(hit3 / float(out["labeled3s"]), 3) if out["labeled3s"] else None
+        out["avgMovePct1s"] = round(sum(move1) / len(move1), 4) if move1 else None
+        out["avgMovePct3s"] = round(sum(move3) / len(move3), 4) if move3 else None
+        out["gradeCounts"] = dict(sorted(grade_counts.items()))
+        return out
+    except Exception as e:
+        out["status"] = "error"
+        out["error"] = _err_text(e)
+        return out
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def derive_options_recommendation_thresholds(scorecard_summary):
+    out = {
+        "status": "base",
+        "scorecardActionableOnly": bool((scorecard_summary or {}).get("actionableOnly", SCORECARD_ACTIONABLE_ONLY)),
+        "scoreMin": round(float(OPTIONS_SINGLE_ACTIONABLE_SCORE_MIN), 2),
+        "directionConfidenceMin": int(OPTIONS_SINGLE_ACTIONABLE_DIRECTION_CONFIDENCE_MIN),
+        "confidenceMin": int(OPTIONS_SINGLE_ACTIONABLE_CONFIDENCE_MIN),
+        "requiredSignificanceTiers": ["high", "extreme"],
+        "sampleSize1s": int((scorecard_summary or {}).get("labeled1s") or 0),
+        "sampleSize3s": int((scorecard_summary or {}).get("labeled3s") or 0),
+        "hitRate1s": scorecard_summary.get("directionalHitRate1s") if isinstance(scorecard_summary, dict) else None,
+        "hitRate3s": scorecard_summary.get("directionalHitRate3s") if isinstance(scorecard_summary, dict) else None,
+        "note": "Base paper-trade bar is active.",
+    }
+    if not isinstance(scorecard_summary, dict) or str(scorecard_summary.get("status")) != "ok":
+        out["status"] = "unavailable"
+        out["note"] = "Scorecard unavailable; using base paper-trade bar."
+        return out
+    if not bool(scorecard_summary.get("actionableOnly")):
+        out["status"] = "scope-mismatch"
+        out["note"] = "Scorecard was not scoped to actionable setups; using base paper-trade bar."
+        return out
+
+    labeled1 = int(scorecard_summary.get("labeled1s") or 0)
+    if labeled1 < SCORECARD_RETUNE_MIN_SAMPLE:
+        out["status"] = "insufficient-sample"
+        out["note"] = f"Only {labeled1} actionable T+1 setup(s) are labeled; paper-trade bar stays at base."
+        return out
+
+    hit1 = _to_float(scorecard_summary.get("directionalHitRate1s"))
+    hit3 = _to_float(scorecard_summary.get("directionalHitRate3s"))
+    grade_counts = scorecard_summary.get("gradeCounts") if isinstance(scorecard_summary.get("gradeCounts"), dict) else {}
+    graded_total = sum(int(grade_counts.get(k) or 0) for k in ("A", "B", "C", "D"))
+    d_share = (int(grade_counts.get("D") or 0) / float(graded_total)) if graded_total else 0.0
+    c_or_worse_share = (
+        (int(grade_counts.get("C") or 0) + int(grade_counts.get("D") or 0)) / float(graded_total)
+        if graded_total
+        else 0.0
+    )
+
+    if (
+        (isinstance(hit1, float) and hit1 < 0.40)
+        or (isinstance(hit3, float) and hit3 < 0.25)
+        or d_share >= 0.45
+    ):
+        out["status"] = "tightened-hard"
+        out["scoreMin"] = round(float(out["scoreMin"]) + 10.0, 2)
+        out["directionConfidenceMin"] = int(out["directionConfidenceMin"]) + 8
+        out["confidenceMin"] = int(out["confidenceMin"]) + 6
+        out["requiredSignificanceTiers"] = ["extreme"]
+        out["note"] = "Recent actionable outcomes are weak, so the paper-trade bar was tightened hard."
+        return out
+
+    if (
+        (isinstance(hit1, float) and hit1 < 0.50)
+        or (isinstance(hit3, float) and hit3 < 0.35)
+        or d_share >= 0.35
+        or c_or_worse_share >= 0.60
+    ):
+        out["status"] = "tightened-moderate"
+        out["scoreMin"] = round(float(out["scoreMin"]) + 6.0, 2)
+        out["directionConfidenceMin"] = int(out["directionConfidenceMin"]) + 5
+        out["confidenceMin"] = int(out["confidenceMin"]) + 4
+        out["note"] = "Recent actionable outcomes are mixed, so the paper-trade bar was tightened."
+        return out
+
+    out["note"] = "Recent actionable outcomes support keeping the base paper-trade bar."
+    return out
 
 
 def _nearest_atm_iv(calls, puts, spot):
@@ -1442,6 +2368,146 @@ def _options_significance_tier(*, long_total_vol, long_premium_notional):
     return "low"
 
 
+def _normalize_option_side(side):
+    token = str(side or "").strip().upper()
+    if token in {"C", "CALL"}:
+        return "CALL"
+    if token in {"P", "PUT"}:
+        return "PUT"
+    return None
+
+
+def _build_contract_key(symbol, expiry_date, side, strike):
+    sym = str(symbol or "").strip().upper()
+    expiry_key = _coerce_iso_date(expiry_date)
+    side_norm = _normalize_option_side(side)
+    strike_txt = _normalize_strike_token(strike)
+    if not sym or not expiry_key or not side_norm or not strike_txt:
+        return None
+    return f"{sym}|{expiry_key}|{side_norm}|{strike_txt}"
+
+
+def _build_long_dte_trade_candidate(
+    *,
+    symbol=None,
+    source,
+    expiry,
+    expiry_label=None,
+    side=None,
+    strike=None,
+    volume=None,
+    contract_price=None,
+    contract_open_interest=None,
+    asof_utc=None,
+    contract_symbol=None,
+):
+    side_norm = _normalize_option_side(side)
+    if side_norm is None:
+        return None
+    vol = _to_int(volume)
+    price = _to_float(contract_price)
+    if vol <= 0 or not isinstance(price, (int, float)) or price <= 0:
+        return None
+    exp_dt = _parse_expiry_utc(expiry, expiry_label)
+    if not isinstance(exp_dt, datetime):
+        return None
+    ref_dt = asof_utc if isinstance(asof_utc, datetime) else datetime.now(timezone.utc)
+    dte = int((exp_dt.date() - ref_dt.date()).days)
+    if dte < OPTIONS_FLOW_LONG_DTE_MIN:
+        return None
+    premium_notional = _estimate_contract_premium_notional(vol, price)
+    if premium_notional <= 0:
+        return None
+    strike_val = _to_float(strike)
+    out = {
+        "source": str(source or "unknown"),
+        "side": side_norm,
+        "expiryDate": exp_dt.date().isoformat(),
+        "dte": int(dte),
+        "volume": int(vol),
+        "contractPrice": round(float(price), 4),
+        "premiumNotional": round(float(premium_notional), 2),
+    }
+    if isinstance(strike_val, (int, float)):
+        out["strike"] = round(float(strike_val), 4)
+        contract_key = _build_contract_key(symbol, exp_dt.date().isoformat(), side_norm, strike_val)
+        if contract_key:
+            out["contractKey"] = contract_key
+    oi_val = _to_int(contract_open_interest)
+    if oi_val > 0:
+        out["contractOpenInterest"] = int(oi_val)
+    if contract_symbol:
+        out["contractSymbol"] = str(contract_symbol)
+    return out
+
+
+def _index_contract_rows(contract_rows):
+    rows = contract_rows if isinstance(contract_rows, list) else []
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("contractKey") or "").strip().upper()
+        if not key:
+            continue
+        existing = out.get(key)
+        if not isinstance(existing, dict):
+            out[key] = row
+            continue
+        existing_prem = float(existing.get("premiumNotional") or 0.0)
+        row_prem = float(row.get("premiumNotional") or 0.0)
+        if row_prem > existing_prem:
+            out[key] = row
+            continue
+        if row_prem < existing_prem:
+            continue
+        existing_vol = int(existing.get("volume") or 0)
+        row_vol = int(row.get("volume") or 0)
+        if row_vol > existing_vol:
+            out[key] = row
+    return out
+
+
+def _pick_largest_long_dte_trade(existing, candidate):
+    if not isinstance(candidate, dict):
+        return existing
+    if not isinstance(existing, dict):
+        return candidate
+    cand_prem = float(candidate.get("premiumNotional") or 0.0)
+    best_prem = float(existing.get("premiumNotional") or 0.0)
+    if cand_prem > best_prem:
+        return candidate
+    if cand_prem < best_prem:
+        return existing
+    cand_vol = int(candidate.get("volume") or 0)
+    best_vol = int(existing.get("volume") or 0)
+    if cand_vol > best_vol:
+        return candidate
+    if cand_vol < best_vol:
+        return existing
+    cand_dte = int(candidate.get("dte") or 0)
+    best_dte = int(existing.get("dte") or 0)
+    if cand_dte > best_dte:
+        return candidate
+    return existing
+
+
+def _format_largest_long_dte_trade(trade):
+    if not isinstance(trade, dict):
+        return None
+    side = str(trade.get("side") or "").upper()
+    expiry = str(trade.get("expiryDate") or "")
+    if side not in {"CALL", "PUT"} or not expiry:
+        return None
+    strike_v = _to_float(trade.get("strike"))
+    strike_txt = f"${strike_v:g}" if isinstance(strike_v, (int, float)) else "strike n/a"
+    volume = int(trade.get("volume") or 0)
+    premium = _fmt_usd_compact(trade.get("premiumNotional"))
+    dte = trade.get("dte")
+    dte_txt = f", {int(dte)} DTE" if isinstance(dte, (int, float)) and int(dte) >= 0 else ""
+    return f"{side} {expiry} {strike_txt} x{volume:,} (~{premium}){dte_txt}"
+
+
 def _parse_dt_utc(raw, assume_tz=timezone.utc):
     if raw is None:
         return None
@@ -1501,16 +2567,84 @@ def _parse_nasdaq_last_trade_asof(raw):
     return d.replace(tzinfo=NY_TZ).astimezone(timezone.utc)
 
 
+def _most_recent_completed_session_date(run_ts_utc):
+    if not isinstance(run_ts_utc, datetime):
+        return None
+    run_ny = run_ts_utc.astimezone(NY_TZ)
+    run_date = run_ny.date()
+    minutes = (run_ny.hour * 60) + run_ny.minute
+    open_minutes = (9 * 60) + 30
+    if run_ny.weekday() >= 5:
+        days_back = run_ny.weekday() - 4
+        return run_date - timedelta(days=days_back)
+    if minutes < open_minutes:
+        prev = run_date - timedelta(days=1)
+        while prev.weekday() >= 5:
+            prev -= timedelta(days=1)
+        return prev
+    return run_date
+
+
+def _previous_business_day(d):
+    if not hasattr(d, "weekday"):
+        return None
+    prev = d - timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= timedelta(days=1)
+    return prev
+
+
+def _is_market_opening_grace_window(run_ts_utc):
+    if not isinstance(run_ts_utc, datetime):
+        return False
+    ny = run_ts_utc.astimezone(NY_TZ)
+    if ny.weekday() >= 5:
+        return False
+    minutes = (ny.hour * 60) + ny.minute
+    open_minutes = (9 * 60) + 30
+    return open_minutes <= minutes <= (open_minutes + OPTIONS_PRIOR_SESSION_OPEN_GRACE_MIN)
+
+
+def _is_prior_session_grace_window(source_asof_utc, run_ts_utc):
+    if not isinstance(source_asof_utc, datetime) or not isinstance(run_ts_utc, datetime):
+        return False
+    run_ny = run_ts_utc.astimezone(NY_TZ)
+    source_ny = source_asof_utc.astimezone(NY_TZ)
+    if source_ny.date() == run_ny.date():
+        return False
+    age_minutes = max(0.0, (run_ts_utc - source_asof_utc).total_seconds() / 60.0)
+    if age_minutes > float(OPTIONS_OFFHOURS_PRIOR_SESSION_MAX_HOURS * 60):
+        return False
+
+    expected_session_date = _most_recent_completed_session_date(run_ts_utc)
+    if expected_session_date is not None and source_ny.date() == expected_session_date:
+        return True
+
+    # Allow prior completed session to be treated as valid during the opening lag window.
+    if _is_market_opening_grace_window(run_ts_utc):
+        prev_session_date = _previous_business_day(run_ny.date())
+        if prev_session_date is not None and source_ny.date() == prev_session_date:
+            return True
+    return False
+
+
 def _compute_source_freshness(source_asof_utc, run_ts_utc):
     if not isinstance(source_asof_utc, datetime):
         return {
             "status": "unknown",
             "ageMinutes": None,
             "sessionDate": run_ts_utc.date().isoformat(),
+            "weekendPriorSession": False,
         }
     age_minutes = int(max(0, round((run_ts_utc - source_asof_utc).total_seconds() / 60.0)))
+    prior_session_grace = bool(
+        OPTIONS_WEEKEND_PRIOR_SESSION_AS_DELAYED
+        and _is_prior_session_grace_window(source_asof_utc, run_ts_utc)
+    )
     if age_minutes <= 180:
         status = "fresh"
+    elif prior_session_grace:
+        status = "delayed"
     elif age_minutes <= OPTIONS_FLOW_STALE_MAX_MINUTES:
         status = "delayed"
     else:
@@ -1519,6 +2653,8 @@ def _compute_source_freshness(source_asof_utc, run_ts_utc):
         "status": status,
         "ageMinutes": age_minutes,
         "sessionDate": source_asof_utc.date().isoformat(),
+        "priorSessionGrace": prior_session_grace,
+        "weekendPriorSession": prior_session_grace,
     }
 
 
@@ -1537,6 +2673,8 @@ def _is_us_equity_market_open(run_ts_utc):
 def _allow_offhours_prior_session(summary):
     if not OPTIONS_ALLOW_OFFHOURS_PRIOR_SESSION or not isinstance(summary, dict):
         return False
+    if bool(summary.get("priorSessionGrace") or summary.get("weekendPriorSession")):
+        return True
     freshness = str(summary.get("sourceFreshness") or "").lower()
     if freshness not in {"stale", "delayed"}:
         return False
@@ -1661,6 +2799,9 @@ def _build_frozen_session_record(summary, state):
         "sourceAsOfUtc": summary.get("sourceAsOfUtc"),
         "sourceFreshness": summary.get("sourceFreshness"),
         "sourceAgeMinutes": summary.get("sourceAgeMinutes"),
+        "priorSessionGrace": bool(summary.get("priorSessionGrace")),
+        "weekendPriorSession": bool(summary.get("weekendPriorSession")),
+        "openingGraceWindow": bool(summary.get("openingGraceWindow")),
         "callVol": summary.get("callVol"),
         "putVol": summary.get("putVol"),
         "callOI": summary.get("callOI"),
@@ -1672,6 +2813,7 @@ def _build_frozen_session_record(summary, state):
         "totalPremiumNotional": summary.get("totalPremiumNotional"),
         "totalVol": summary.get("totalVol"),
         "totalOI": summary.get("totalOI"),
+        "largestLongDteTrade": summary.get("largestLongDteTrade"),
         "expiryFlow": summary.get("expiryFlow"),
     }
 
@@ -1934,6 +3076,7 @@ def _compute_options_watch_signal(symbol, state, summary):
     if not isinstance(summary, dict):
         return {"score": 0, "bias": "neutral", "trigger": None, "reasons": [], "directionalEvidence": None}
     offhours_prior = _allow_offhours_prior_session(summary)
+    prior_session_grace = bool(summary.get("priorSessionGrace") or summary.get("weekendPriorSession"))
     if state != "ON_FREE" and not offhours_prior:
         return {"score": 0, "bias": "neutral", "trigger": None, "reasons": [], "directionalEvidence": None}
     freshness = str(summary.get("sourceFreshness") or "unknown")
@@ -1949,6 +3092,9 @@ def _compute_options_watch_signal(symbol, state, summary):
     score = 0.0
     reasons = []
     bias = "neutral"
+    long_vol_gate_pass = bool(long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN)
+    long_prem_gate_pass = bool(long_prem >= float(OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN))
+    long_flow_gate_pass = bool(long_vol_gate_pass or long_prem_gate_pass)
     if long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN:
         score += min(40.0, 10.0 + (math.log10(max(1, long_total)) * 8.0))
         reasons.append(f"longVol={long_total}")
@@ -2001,12 +3147,15 @@ def _compute_options_watch_signal(symbol, state, summary):
     if isinstance(long_pcp, (int, float)):
         reasons.append(f"longPremSkew={float(long_pcp):.2f}")
     if offhours_prior:
-        score *= 0.82
-        reasons.append("offhoursPriorSession")
+        if OPTIONS_WEEKEND_PRIOR_SESSION_NO_PENALTY and prior_session_grace:
+            reasons.append("offhoursPriorSessionNoPenalty")
+        else:
+            score *= 0.82
+            reasons.append("offhoursPriorSession")
     trigger = None
     if (
-        score >= 24.0
-        and long_total >= OPTIONS_FLOW_LONG_TOTAL_VOL_MIN
+        score >= OPTIONS_FLOW_TRIGGER_SCORE_MIN
+        and long_flow_gate_pass
         and direction_conf >= OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN
         and reasons
     ):
@@ -2030,119 +3179,160 @@ def _compute_options_watch_signal(symbol, state, summary):
         "reasons": reasons,
         "directionalEvidence": directional,
         "longPremiumNotional": round(float(long_prem), 2),
+        "longFlowGatePass": long_flow_gate_pass,
+        "longFlowGateVolumePass": long_vol_gate_pass,
+        "longFlowGatePremiumPass": long_prem_gate_pass,
         "significanceTier": _options_significance_tier(long_total_vol=long_total, long_premium_notional=long_prem),
     }
 
 
-def fetch_nasdaq_options_summary(symbol="SLV"):
-    try:
-        url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}/option-chain?assetclass=etf"
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json, text/plain, */*",
-            "Origin": "https://www.nasdaq.com",
-            "Referer": "https://www.nasdaq.com/",
-        }
-        data = _json_get_with_backoff(url, timeout=25, provider="nasdaq", headers=headers)
-        data_node = (data or {}).get("data") or {}
-        rows = ((data_node.get("table") or {}).get("rows")) or []
-        if not rows:
-            return None
-        source_asof_raw = data_node.get("lastTrade")
-        source_asof_utc = _parse_nasdaq_last_trade_asof(source_asof_raw)
-
-        call_vol = put_vol = call_oi = put_oi = 0
-        call_prem = put_prem = 0.0
-        expiry_map = {}
-        for row in rows:
-            strike = _to_float(row.get("strike"))
-            if strike is None:
+def fetch_nasdaq_options_summary(symbol=PRIMARY_MARKET_PROXY_SYMBOL):
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+    # The wide-net universe is mostly stocks. Try stocks first, then ETF fallback.
+    for asset_class in ("stocks", "etf"):
+        try:
+            url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}/option-chain?assetclass={asset_class}"
+            data = _json_get_with_backoff(url, timeout=25, provider="nasdaq", headers=headers)
+            data_node = (data or {}).get("data") or {}
+            rows = ((data_node.get("table") or {}).get("rows")) or []
+            if not rows:
                 continue
-            exp = row.get("expirygroup") or row.get("expiryDate") or "unknown"
-            c_v = _to_int(row.get("c_Volume"))
-            p_v = _to_int(row.get("p_Volume"))
-            c_oi = _to_int(row.get("c_Openinterest"))
-            p_oi = _to_int(row.get("p_Openinterest"))
-            c_px = _estimate_option_contract_price(
-                last_price=row.get("c_Last") or row.get("c_LastSale"),
-                bid=row.get("c_Bid"),
-                ask=row.get("c_Ask"),
-                mark=row.get("c_Mark"),
-            )
-            p_px = _estimate_option_contract_price(
-                last_price=row.get("p_Last") or row.get("p_LastSale"),
-                bid=row.get("p_Bid"),
-                ask=row.get("p_Ask"),
-                mark=row.get("p_Mark"),
-            )
-            call_vol += c_v
-            put_vol += p_v
-            call_oi += c_oi
-            put_oi += p_oi
-            call_prem += _estimate_contract_premium_notional(c_v, c_px)
-            put_prem += _estimate_contract_premium_notional(p_v, p_px)
-            exp_row = expiry_map.setdefault(
-                exp,
-                {
-                    "callVol": 0,
-                    "putVol": 0,
-                    "callOI": 0,
-                    "putOI": 0,
-                    "callPremiumNotional": 0.0,
-                    "putPremiumNotional": 0.0,
-                },
-            )
-            exp_row["callVol"] += c_v
-            exp_row["putVol"] += p_v
-            exp_row["callOI"] += c_oi
-            exp_row["putOI"] += p_oi
-            exp_row["callPremiumNotional"] += _estimate_contract_premium_notional(c_v, c_px)
-            exp_row["putPremiumNotional"] += _estimate_contract_premium_notional(p_v, p_px)
+            source_asof_raw = data_node.get("lastTrade")
+            source_asof_utc = _parse_nasdaq_last_trade_asof(source_asof_raw)
 
-        total_oi = call_oi + put_oi
-        exp_rows = []
-        for i, (exp, vals) in enumerate(expiry_map.items()):
-            exp_rows.append({
-                "expiry": i,
-                "expiryLabel": exp,
-                "atmIV": None,
-                **vals,
-                "totalPremiumNotional": round(float((vals.get("callPremiumNotional") or 0.0) + (vals.get("putPremiumNotional") or 0.0)), 2),
-                "putCallPremium": (
-                    float(vals.get("putPremiumNotional") or 0.0) / float(vals.get("callPremiumNotional") or 0.0)
-                ) if float(vals.get("callPremiumNotional") or 0.0) > 0 else None,
-            })
+            call_vol = put_vol = call_oi = put_oi = 0
+            call_prem = put_prem = 0.0
+            expiry_map = {}
+            largest_long_dte_trade = None
+            contract_rows = []
+            for row in rows:
+                strike = _to_float(row.get("strike"))
+                if strike is None:
+                    continue
+                exp = row.get("expirygroup") or row.get("expiryDate") or "unknown"
+                c_v = _to_int(row.get("c_Volume"))
+                p_v = _to_int(row.get("p_Volume"))
+                c_oi = _to_int(row.get("c_Openinterest"))
+                p_oi = _to_int(row.get("p_Openinterest"))
+                c_px = _estimate_option_contract_price(
+                    last_price=row.get("c_Last") or row.get("c_LastSale"),
+                    bid=row.get("c_Bid"),
+                    ask=row.get("c_Ask"),
+                    mark=row.get("c_Mark"),
+                )
+                p_px = _estimate_option_contract_price(
+                    last_price=row.get("p_Last") or row.get("p_LastSale"),
+                    bid=row.get("p_Bid"),
+                    ask=row.get("p_Ask"),
+                    mark=row.get("p_Mark"),
+                )
+                call_vol += c_v
+                put_vol += p_v
+                call_oi += c_oi
+                put_oi += p_oi
+                call_prem += _estimate_contract_premium_notional(c_v, c_px)
+                put_prem += _estimate_contract_premium_notional(p_v, p_px)
+                call_contract = _build_long_dte_trade_candidate(
+                    symbol=symbol,
+                    source="nasdaq-chain",
+                    expiry=exp,
+                    expiry_label=exp,
+                    side="C",
+                    strike=strike,
+                    volume=c_v,
+                    contract_price=c_px,
+                    contract_open_interest=c_oi,
+                    asof_utc=source_asof_utc,
+                )
+                if isinstance(call_contract, dict):
+                    contract_rows.append(call_contract)
+                largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, call_contract)
+                put_contract = _build_long_dte_trade_candidate(
+                    symbol=symbol,
+                    source="nasdaq-chain",
+                    expiry=exp,
+                    expiry_label=exp,
+                    side="P",
+                    strike=strike,
+                    volume=p_v,
+                    contract_price=p_px,
+                    contract_open_interest=p_oi,
+                    asof_utc=source_asof_utc,
+                )
+                if isinstance(put_contract, dict):
+                    contract_rows.append(put_contract)
+                largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, put_contract)
+                exp_row = expiry_map.setdefault(
+                    exp,
+                    {
+                        "callVol": 0,
+                        "putVol": 0,
+                        "callOI": 0,
+                        "putOI": 0,
+                        "callPremiumNotional": 0.0,
+                        "putPremiumNotional": 0.0,
+                    },
+                )
+                exp_row["callVol"] += c_v
+                exp_row["putVol"] += p_v
+                exp_row["callOI"] += c_oi
+                exp_row["putOI"] += p_oi
+                exp_row["callPremiumNotional"] += _estimate_contract_premium_notional(c_v, c_px)
+                exp_row["putPremiumNotional"] += _estimate_contract_premium_notional(p_v, p_px)
 
-        return {
-            "source": "nasdaq-chain",
-            "symbol": symbol,
-            "spot": None,
-            "expiriesRequested": len(exp_rows),
-            "expiriesAnalyzed": len(exp_rows),
-            "chainCompleteness": 1.0 if exp_rows else 0.0,
-            "callVol": int(call_vol),
-            "putVol": int(put_vol),
-            "callOI": int(call_oi),
-            "putOI": int(put_oi),
-            "putCallVol": (put_vol / call_vol) if call_vol else None,
-            "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
-            "callPremiumNotional": round(float(call_prem), 2),
-            "putPremiumNotional": round(float(put_prem), 2),
-            "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
-            "totalPremiumNotional": round(float(call_prem + put_prem), 2),
-            "totalVol": int(call_vol + put_vol),
-            "totalOI": int(total_oi),
-            "atmIvTermSlope": None,
-            "expiryRows": exp_rows,
-            "cache": {"used": False, "stale": False, "ageSec": 0},
-            "sourceAsOfRaw": source_asof_raw,
-            "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
-        }
-    except Exception:
-        return None
+            total_oi = call_oi + put_oi
+            exp_rows = []
+            for i, (exp, vals) in enumerate(expiry_map.items()):
+                exp_rows.append({
+                    "expiry": i,
+                    "expiryLabel": exp,
+                    "atmIV": None,
+                    **vals,
+                    "totalPremiumNotional": round(float((vals.get("callPremiumNotional") or 0.0) + (vals.get("putPremiumNotional") or 0.0)), 2),
+                    "putCallPremium": (
+                        float(vals.get("putPremiumNotional") or 0.0) / float(vals.get("callPremiumNotional") or 0.0)
+                    ) if float(vals.get("callPremiumNotional") or 0.0) > 0 else None,
+                })
+
+            return {
+                "source": "nasdaq-chain",
+                "symbol": symbol,
+                "assetClass": asset_class,
+                "spot": None,
+                "expiriesRequested": len(exp_rows),
+                "expiriesAnalyzed": len(exp_rows),
+                "chainCompleteness": 1.0 if exp_rows else 0.0,
+                "callVol": int(call_vol),
+                "putVol": int(put_vol),
+                "callOI": int(call_oi),
+                "putOI": int(put_oi),
+                "putCallVol": (put_vol / call_vol) if call_vol else None,
+                "oiSkew": ((put_oi - call_oi) / total_oi) if total_oi else None,
+                "callPremiumNotional": round(float(call_prem), 2),
+                "putPremiumNotional": round(float(put_prem), 2),
+                "putCallPremium": (float(put_prem) / float(call_prem)) if call_prem > 0 else None,
+                "totalPremiumNotional": round(float(call_prem + put_prem), 2),
+                "totalVol": int(call_vol + put_vol),
+                "totalOI": int(total_oi),
+                "atmIvTermSlope": None,
+                "largestLongDteTrade": largest_long_dte_trade,
+                "contractRows": contract_rows,
+                "expiryRows": exp_rows,
+                "cache": {"used": False, "stale": False, "ageSec": 0},
+                "sourceAsOfRaw": source_asof_raw,
+                "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
+            }
+        except Exception:
+            continue
+    return None
 
 
-def fetch_cboe_options_summary(symbol="SLV"):
+def fetch_cboe_options_summary(symbol=PRIMARY_MARKET_PROXY_SYMBOL):
     try:
         url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(symbol)}.json"
         data = _json_get_with_backoff(url, timeout=30, provider="cboe")
@@ -2161,14 +3351,23 @@ def fetch_cboe_options_summary(symbol="SLV"):
         exp_iv = {}
         exp_rows = {}
         spot_hint = None
+        largest_long_dte_trade = None
+        contract_rows = []
 
         for row in options:
             code = str(row.get("option") or "")
-            m = re.match(r'^[A-Z]+(\d{6})([CP])\d+$', code)
+            m = re.match(r'^[A-Z]+(\d{6})([CP])(\d+)$', code)
             if not m:
                 continue
             exp = m.group(1)
             cp = m.group(2)
+            strike_raw = m.group(3)
+            strike = None
+            if strike_raw:
+                try:
+                    strike = float(int(strike_raw)) / 1000.0
+                except Exception:
+                    strike = None
             vol = _to_int(row.get("volume"))
             oi = _to_int(row.get("open_interest"))
             iv = _to_float(row.get("iv"))
@@ -2187,6 +3386,21 @@ def fetch_cboe_options_summary(symbol="SLV"):
                 put_vol += vol
                 put_oi += oi
                 put_prem += _estimate_contract_premium_notional(vol, px)
+            contract_row = _build_long_dte_trade_candidate(
+                symbol=symbol,
+                source="cboe-delayed",
+                expiry=exp,
+                side=cp,
+                strike=strike,
+                volume=vol,
+                contract_price=px,
+                contract_open_interest=oi,
+                asof_utc=source_asof_utc,
+                contract_symbol=code,
+            )
+            if isinstance(contract_row, dict):
+                contract_rows.append(contract_row)
+            largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, contract_row)
 
             er = exp_rows.setdefault(
                 exp,
@@ -2256,6 +3470,8 @@ def fetch_cboe_options_summary(symbol="SLV"):
             "totalVol": int(call_vol + put_vol),
             "totalOI": int(total_oi),
             "atmIvTermSlope": iv_term_slope,
+            "largestLongDteTrade": largest_long_dte_trade,
+            "contractRows": contract_rows,
             "expiryRows": out_rows,
             "cache": {"used": False, "stale": False, "ageSec": 0},
             "sourceAsOfRaw": source_asof_raw or source_timestamp_raw,
@@ -2265,7 +3481,7 @@ def fetch_cboe_options_summary(symbol="SLV"):
         return None
 
 
-def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
+def fetch_yahoo_options_summary(symbol=PRIMARY_MARKET_PROXY_SYMBOL, max_expiries=4):
     cached = _load_yahoo_options_cache(symbol)
     if cached and cached.get("ageSec", 10**9) <= YAHOO_OPTIONS_CACHE_TTL_SEC:
         payload = cached.get("data") or {}
@@ -2274,6 +3490,16 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             payload["source"] = payload.get("source", "yahoo-chain")
             payload["cache"] = {"used": True, "stale": False, "ageSec": int(cached.get("ageSec", 0))}
             return payload
+
+    if not YAHOO_NETWORK_ENABLED:
+        if cached and cached.get("ageSec", 10**9) <= YAHOO_OPTIONS_CACHE_STALE_MAX_SEC:
+            payload = cached.get("data") or {}
+            if isinstance(payload, dict):
+                payload = dict(payload)
+                payload["source"] = payload.get("source", "yahoo-chain")
+                payload["cache"] = {"used": True, "stale": True, "ageSec": int(cached.get("ageSec", 0))}
+                return payload
+        return None
 
     try:
         base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(symbol)}"
@@ -2292,6 +3518,8 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
 
         expiry_rows = []
         attempted = 0
+        largest_long_dte_trade = None
+        contract_rows = []
         for expiry in expiries:
             attempted += 1
             try:
@@ -2308,6 +3536,50 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
                 puts = chain.get("puts") or []
                 if not calls and not puts:
                     continue
+                for c in calls:
+                    c_px = _estimate_option_contract_price(
+                        last_price=c.get("lastPrice"),
+                        bid=c.get("bid"),
+                        ask=c.get("ask"),
+                        mark=c.get("mark"),
+                    )
+                    call_contract = _build_long_dte_trade_candidate(
+                        symbol=symbol,
+                        source="yahoo-chain",
+                        expiry=expiry,
+                        side="C",
+                        strike=c.get("strike"),
+                        volume=c.get("volume"),
+                        contract_price=c_px,
+                        contract_open_interest=c.get("openInterest"),
+                        asof_utc=source_asof_utc,
+                        contract_symbol=c.get("contractSymbol"),
+                    )
+                    if isinstance(call_contract, dict):
+                        contract_rows.append(call_contract)
+                    largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, call_contract)
+                for p in puts:
+                    p_px = _estimate_option_contract_price(
+                        last_price=p.get("lastPrice"),
+                        bid=p.get("bid"),
+                        ask=p.get("ask"),
+                        mark=p.get("mark"),
+                    )
+                    put_contract = _build_long_dte_trade_candidate(
+                        symbol=symbol,
+                        source="yahoo-chain",
+                        expiry=expiry,
+                        side="P",
+                        strike=p.get("strike"),
+                        volume=p.get("volume"),
+                        contract_price=p_px,
+                        contract_open_interest=p.get("openInterest"),
+                        asof_utc=source_asof_utc,
+                        contract_symbol=p.get("contractSymbol"),
+                    )
+                    if isinstance(put_contract, dict):
+                        contract_rows.append(put_contract)
+                    largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, put_contract)
                 totals = _yahoo_chain_totals(calls, puts)
                 expiry_rows.append({
                     "expiry": int(expiry),
@@ -2325,9 +3597,54 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
                 calls = chain.get("calls") or []
                 puts = chain.get("puts") or []
                 if calls or puts:
+                    fallback_expiry = int((expiries or [0])[0] or 0)
+                    for c in calls:
+                        c_px = _estimate_option_contract_price(
+                            last_price=c.get("lastPrice"),
+                            bid=c.get("bid"),
+                            ask=c.get("ask"),
+                            mark=c.get("mark"),
+                        )
+                        call_contract = _build_long_dte_trade_candidate(
+                            symbol=symbol,
+                            source="yahoo-chain",
+                            expiry=fallback_expiry,
+                            side="C",
+                            strike=c.get("strike"),
+                            volume=c.get("volume"),
+                            contract_price=c_px,
+                            contract_open_interest=c.get("openInterest"),
+                            asof_utc=source_asof_utc,
+                            contract_symbol=c.get("contractSymbol"),
+                        )
+                        if isinstance(call_contract, dict):
+                            contract_rows.append(call_contract)
+                        largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, call_contract)
+                    for p in puts:
+                        p_px = _estimate_option_contract_price(
+                            last_price=p.get("lastPrice"),
+                            bid=p.get("bid"),
+                            ask=p.get("ask"),
+                            mark=p.get("mark"),
+                        )
+                        put_contract = _build_long_dte_trade_candidate(
+                            symbol=symbol,
+                            source="yahoo-chain",
+                            expiry=fallback_expiry,
+                            side="P",
+                            strike=p.get("strike"),
+                            volume=p.get("volume"),
+                            contract_price=p_px,
+                            contract_open_interest=p.get("openInterest"),
+                            asof_utc=source_asof_utc,
+                            contract_symbol=p.get("contractSymbol"),
+                        )
+                        if isinstance(put_contract, dict):
+                            contract_rows.append(put_contract)
+                        largest_long_dte_trade = _pick_largest_long_dte_trade(largest_long_dte_trade, put_contract)
                     totals = _yahoo_chain_totals(calls, puts)
                     expiry_rows.append({
-                        "expiry": int((expiries or [0])[0] or 0),
+                        "expiry": fallback_expiry,
                         "atmIV": _nearest_atm_iv(calls, puts, spot),
                         **totals,
                     })
@@ -2371,6 +3688,8 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
             "totalVol": int(call_vol + put_vol),
             "totalOI": int(total_oi),
             "atmIvTermSlope": iv_term_slope,
+            "largestLongDteTrade": largest_long_dte_trade,
+            "contractRows": contract_rows,
             "expiryRows": expiry_rows,
             "cache": {"used": False, "stale": False, "ageSec": 0},
             "sourceAsOfRaw": source_asof_raw,
@@ -2390,7 +3709,7 @@ def fetch_yahoo_options_summary(symbol="SLV", max_expiries=4):
         return None
 
 
-def latest_options_flow_snapshot(symbol="SLV"):
+def latest_options_flow_snapshot(symbol=PRIMARY_MARKET_PROXY_SYMBOL):
     try:
         conn = init_db()
         cur = conn.cursor()
@@ -2449,6 +3768,156 @@ def store_options_flow_snapshot(symbol, source, summary):
         return True
     except Exception:
         return False
+
+
+def store_options_universe_scan_rows(run_ts_utc, scan_rows, options_by_symbol):
+    rows = scan_rows if isinstance(scan_rows, list) else []
+    by_symbol = options_by_symbol if isinstance(options_by_symbol, dict) else {}
+    if not rows:
+        return {"stored": 0, "skipped": 0}
+    run_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else datetime.now(timezone.utc).isoformat()
+    payload = []
+    skipped = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            skipped += 1
+            continue
+        summary = by_symbol.get(symbol)
+        if not isinstance(summary, dict):
+            summary = {}
+        largest_trade = row.get("largestLongDteTrade")
+        if not isinstance(largest_trade, dict):
+            largest_trade = summary.get("largestLongDteTrade")
+        row_source = summary.get("source") or row.get("mode")
+        payload.append(
+            (
+                run_ts,
+                symbol,
+                row.get("sourceSessionDate") or summary.get("sourceSessionDate"),
+                row.get("sourceFreshness") or summary.get("sourceFreshness"),
+                row.get("state"),
+                row.get("mode"),
+                int(row.get("freeScore")) if isinstance(row.get("freeScore"), (int, float)) else None,
+                str(row_source) if row_source else None,
+                float(row.get("sourceAgeMinutes")) if isinstance(row.get("sourceAgeMinutes"), (int, float)) else None,
+                int(summary.get("totalVol")) if isinstance(summary.get("totalVol"), (int, float)) else int(row.get("totalVol")) if isinstance(row.get("totalVol"), (int, float)) else None,
+                int(summary.get("totalOI")) if isinstance(summary.get("totalOI"), (int, float)) else None,
+                int(summary.get("callVol")) if isinstance(summary.get("callVol"), (int, float)) else None,
+                int(summary.get("putVol")) if isinstance(summary.get("putVol"), (int, float)) else None,
+                int(summary.get("callOI")) if isinstance(summary.get("callOI"), (int, float)) else None,
+                int(summary.get("putOI")) if isinstance(summary.get("putOI"), (int, float)) else None,
+                float(summary.get("putCallVol")) if isinstance(summary.get("putCallVol"), (int, float)) else None,
+                float(summary.get("totalPremiumNotional")) if isinstance(summary.get("totalPremiumNotional"), (int, float)) else None,
+                int(row.get("longDteTotalVol")) if isinstance(row.get("longDteTotalVol"), (int, float)) else None,
+                float(row.get("longDteTotalPremiumNotional")) if isinstance(row.get("longDteTotalPremiumNotional"), (int, float)) else None,
+                float(row.get("longDtePutCallVol")) if isinstance(row.get("longDtePutCallVol"), (int, float)) else None,
+                float(row.get("longDtePutCallPremium")) if isinstance(row.get("longDtePutCallPremium"), (int, float)) else None,
+                float(row.get("anomalyScore")) if isinstance(row.get("anomalyScore"), (int, float)) else None,
+                str(row.get("bias") or "neutral"),
+                int(row.get("directionalConfidencePct")) if isinstance(row.get("directionalConfidencePct"), (int, float)) else None,
+                1 if row.get("trigger") else 0,
+                str(row.get("significanceTier") or ""),
+                json.dumps(largest_trade) if isinstance(largest_trade, dict) else None,
+                json.dumps(summary) if isinstance(summary, dict) else None,
+            )
+        )
+    if not payload:
+        return {"stored": 0, "skipped": skipped}
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.executemany(
+            """
+            INSERT INTO options_universe_scans (
+                run_ts_utc, symbol, source_session_date, source_freshness, state, mode, free_score, source,
+                source_age_minutes, total_vol, total_oi, call_vol, put_vol, call_oi, put_oi, put_call_vol,
+                total_premium_notional, long_dte_total_vol, long_dte_total_premium_notional, long_dte_put_call_vol,
+                long_dte_put_call_premium, anomaly_score, bias, directional_confidence_pct, trigger_flag,
+                significance_tier, largest_trade_json, summary_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            payload,
+        )
+        conn.commit()
+        conn.close()
+        return {"stored": len(payload), "skipped": skipped}
+    except Exception as e:
+        return {"stored": 0, "skipped": skipped, "error": _err_text(e)}
+
+
+def store_options_contract_snapshots(run_ts_utc, contract_rows_by_symbol, options_by_symbol):
+    rows_by_symbol = contract_rows_by_symbol if isinstance(contract_rows_by_symbol, dict) else {}
+    by_symbol = options_by_symbol if isinstance(options_by_symbol, dict) else {}
+    if not rows_by_symbol:
+        return {"stored": 0, "skipped": 0}
+    run_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else datetime.now(timezone.utc).isoformat()
+    payload = []
+    skipped = 0
+    for symbol, contract_rows in rows_by_symbol.items():
+        symbol_key = str(symbol or "").strip().upper()
+        summary = by_symbol.get(symbol_key) if isinstance(by_symbol.get(symbol_key), dict) else {}
+        source_session_date = _coerce_iso_date(summary.get("sourceSessionDate"))
+        source_freshness = str(summary.get("sourceFreshness") or "") or None
+        for row in (contract_rows or []):
+            if not isinstance(row, dict):
+                skipped += 1
+                continue
+            contract_key = str(row.get("contractKey") or "").strip().upper()
+            if not symbol_key or not contract_key:
+                skipped += 1
+                continue
+            payload.append(
+                (
+                    run_ts,
+                    source_session_date,
+                    source_freshness,
+                    symbol_key,
+                    contract_key,
+                    str(row.get("contractSymbol") or "") or None,
+                    str(row.get("source") or "") or None,
+                    str(row.get("side") or "") or None,
+                    _coerce_iso_date(row.get("expiryDate")),
+                    float(row.get("strike")) if isinstance(row.get("strike"), (int, float)) else None,
+                    int(row.get("dte")) if isinstance(row.get("dte"), (int, float)) else None,
+                    int(row.get("contractOpenInterest")) if isinstance(row.get("contractOpenInterest"), (int, float)) else None,
+                    int(row.get("volume")) if isinstance(row.get("volume"), (int, float)) else None,
+                    float(row.get("contractPrice")) if isinstance(row.get("contractPrice"), (int, float)) else None,
+                    float(row.get("premiumNotional")) if isinstance(row.get("premiumNotional"), (int, float)) else None,
+                    json.dumps(
+                        {
+                            **row,
+                            "sourceSessionDate": source_session_date,
+                            "sourceFreshness": source_freshness,
+                        }
+                    ),
+                )
+            )
+    if not payload:
+        return {"stored": 0, "skipped": skipped}
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.executemany(
+            """
+            INSERT INTO options_contract_snapshots (
+                run_ts_utc, source_session_date, source_freshness, symbol, contract_key, contract_symbol,
+                source, side, expiry_date, strike, dte, open_interest, volume, contract_price,
+                premium_notional, payload_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            payload,
+        )
+        conn.commit()
+        conn.close()
+        return {"stored": len(payload), "skipped": skipped}
+    except Exception as e:
+        return {"stored": 0, "skipped": skipped, "error": _err_text(e)}
 
 
 def load_options_source_health(lookback_runs=24):
@@ -2514,16 +3983,752 @@ def load_options_source_health(lookback_runs=24):
     }
 
 
+def _coerce_iso_date(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s
+    dt = _parse_expiry_utc(raw, s)
+    if isinstance(dt, datetime):
+        return dt.date().isoformat()
+    return None
+
+
+def _normalize_strike_token(strike):
+    val = _to_float(strike)
+    if not isinstance(val, (int, float)):
+        return None
+    txt = f"{float(val):.4f}".rstrip("0").rstrip(".")
+    return txt if txt else "0"
+
+
+def _build_options_followup_id(*, source_session_date, symbol, anchor_side, anchor_expiry_date, anchor_strike):
+    strike_txt = _normalize_strike_token(anchor_strike) or "na"
+    side = _normalize_option_side(anchor_side) or "NA"
+    session = _coerce_iso_date(source_session_date) or "unknown"
+    expiry = _coerce_iso_date(anchor_expiry_date) or "unknown"
+    sym = str(symbol or "").strip().upper() or "UNKNOWN"
+    return f"{session}|{sym}|{side}|{expiry}|{strike_txt}"
+
+
+def _expected_anchor_side(bias, anchor_side):
+    side = _normalize_option_side(anchor_side)
+    if side:
+        return side
+    bias_norm = str(bias or "").strip().lower()
+    if bias_norm == "bullish":
+        return "CALL"
+    if bias_norm == "bearish":
+        return "PUT"
+    return None
+
+
+def _summary_expiry_side_oi(summary, anchor_expiry_date):
+    target = _coerce_iso_date(anchor_expiry_date)
+    if not target or not isinstance(summary, dict):
+        return {"callOI": None, "putOI": None}
+    for row in (summary.get("expiryRows") or []):
+        row_date = _coerce_iso_date(row.get("expiry") or row.get("expiryLabel"))
+        if row_date != target:
+            continue
+        call_oi = row.get("callOI")
+        put_oi = row.get("putOI")
+        return {
+            "callOI": int(call_oi) if isinstance(call_oi, (int, float)) else None,
+            "putOI": int(put_oi) if isinstance(put_oi, (int, float)) else None,
+        }
+    return {"callOI": None, "putOI": None}
+
+
+def register_options_trigger_followups(run_ts_utc, trigger_candidates, options_by_symbol):
+    out = {"registered": 0, "duplicates": 0, "skipped": 0}
+    rows = trigger_candidates if isinstance(trigger_candidates, list) else []
+    if not rows:
+        return out
+
+    created_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else datetime.now(timezone.utc).isoformat()
+    conn = None
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        for row in rows[:OPTIONS_TRIGGER_FOLLOWUP_MAX_PER_RUN]:
+            if not isinstance(row, dict) or not row.get("trigger"):
+                out["skipped"] += 1
+                continue
+            symbol = str(row.get("symbol") or "").strip().upper()
+            summary = options_by_symbol.get(symbol) if isinstance(options_by_symbol, dict) else None
+            if not symbol or not isinstance(summary, dict):
+                out["skipped"] += 1
+                continue
+            source_session_date = _coerce_iso_date(row.get("sourceSessionDate") or summary.get("sourceSessionDate"))
+            if not source_session_date:
+                out["skipped"] += 1
+                continue
+
+            anchor = row.get("largestLongDteTrade") if isinstance(row.get("largestLongDteTrade"), dict) else summary.get("largestLongDteTrade")
+            anchor = anchor if isinstance(anchor, dict) else {}
+            anchor_side = _expected_anchor_side(row.get("bias"), anchor.get("side"))
+            anchor_expiry_date = _coerce_iso_date(anchor.get("expiryDate"))
+            if not anchor_side or not anchor_expiry_date:
+                out["skipped"] += 1
+                continue
+
+            anchor_side_oi = _summary_expiry_side_oi(summary, anchor_expiry_date)
+            baseline_anchor_call_oi = anchor_side_oi.get("callOI")
+            baseline_anchor_put_oi = anchor_side_oi.get("putOI")
+            baseline_anchor_side_oi = baseline_anchor_call_oi if anchor_side == "CALL" else baseline_anchor_put_oi
+
+            long_flow = (summary.get("expiryFlow") or {}).get("longDte") or {}
+            followup_id = _build_options_followup_id(
+                source_session_date=source_session_date,
+                symbol=symbol,
+                anchor_side=anchor_side,
+                anchor_expiry_date=anchor_expiry_date,
+                anchor_strike=anchor.get("strike"),
+            )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO options_trigger_followups (
+                    followup_id, created_ts_utc, source_run_ts_utc, source_session_date,
+                    symbol, bias, anomaly_score, direction_confidence_pct, trigger_text,
+                    anchor_side, anchor_expiry_date, anchor_strike, anchor_dte, anchor_contract_symbol,
+                    anchor_contract_open_interest, anchor_volume, anchor_premium_notional,
+                    baseline_total_oi, baseline_call_oi, baseline_put_oi,
+                    baseline_long_call_oi, baseline_long_put_oi,
+                    baseline_anchor_call_oi, baseline_anchor_put_oi, baseline_anchor_side_oi,
+                    payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    followup_id,
+                    created_ts,
+                    str(summary.get("capturedAtUtc") or created_ts),
+                    source_session_date,
+                    symbol,
+                    str(row.get("bias") or "neutral"),
+                    float(row.get("anomalyScore")) if isinstance(row.get("anomalyScore"), (int, float)) else None,
+                    int(row.get("directionalConfidencePct")) if isinstance(row.get("directionalConfidencePct"), (int, float)) else None,
+                    str(row.get("trigger") or ""),
+                    anchor_side,
+                    anchor_expiry_date,
+                    float(anchor.get("strike")) if isinstance(anchor.get("strike"), (int, float)) else None,
+                    int(anchor.get("dte")) if isinstance(anchor.get("dte"), (int, float)) else None,
+                    str(anchor.get("contractSymbol") or "") or None,
+                    int(anchor.get("contractOpenInterest")) if isinstance(anchor.get("contractOpenInterest"), (int, float)) else None,
+                    int(anchor.get("volume")) if isinstance(anchor.get("volume"), (int, float)) else None,
+                    float(anchor.get("premiumNotional")) if isinstance(anchor.get("premiumNotional"), (int, float)) else None,
+                    int(summary.get("totalOI")) if isinstance(summary.get("totalOI"), (int, float)) else None,
+                    int(summary.get("callOI")) if isinstance(summary.get("callOI"), (int, float)) else None,
+                    int(summary.get("putOI")) if isinstance(summary.get("putOI"), (int, float)) else None,
+                    int(long_flow.get("callOI")) if isinstance(long_flow.get("callOI"), (int, float)) else None,
+                    int(long_flow.get("putOI")) if isinstance(long_flow.get("putOI"), (int, float)) else None,
+                    baseline_anchor_call_oi,
+                    baseline_anchor_put_oi,
+                    baseline_anchor_side_oi,
+                    json.dumps(
+                        {
+                            "sourceFreshness": summary.get("sourceFreshness"),
+                            "offhoursPriorSessionAllowed": bool(summary.get("offhoursPriorSessionAllowed")),
+                            "longDteTotalVol": row.get("longDteTotalVol"),
+                            "longDteTotalPremiumNotional": row.get("longDteTotalPremiumNotional"),
+                        }
+                    ),
+                ),
+            )
+            if cur.rowcount == 1:
+                out["registered"] += 1
+            else:
+                out["duplicates"] += 1
+        conn.commit()
+    except Exception as e:
+        out["error"] = _err_text(e)
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def _followup_oi_delta_threshold(baseline_anchor_side_oi):
+    base = int(baseline_anchor_side_oi or 0)
+    rel = int(math.ceil(max(0.0, float(base)) * float(OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_PCT_MIN)))
+    return max(int(OPTIONS_TRIGGER_FOLLOWUP_OI_DELTA_MIN), rel)
+
+
+def _followup_contract_oi_delta_threshold(baseline_contract_oi):
+    base = int(baseline_contract_oi or 0)
+    rel = int(math.ceil(max(0.0, float(base)) * float(OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_PCT_MIN)))
+    return max(int(OPTIONS_TRIGGER_FOLLOWUP_CONTRACT_OI_DELTA_MIN), rel)
+
+
+def _load_latest_options_universe_summary_after_session(symbol, source_session_date, run_ts_utc=None):
+    symbol_key = str(symbol or "").strip().upper()
+    source_session_key = _coerce_iso_date(source_session_date)
+    if not symbol_key or not source_session_key:
+        return None
+    run_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else None
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        if run_ts:
+            cur.execute(
+                """
+                SELECT summary_json
+                FROM options_universe_scans
+                WHERE symbol = ?
+                  AND source_session_date > ?
+                  AND run_ts_utc <= ?
+                ORDER BY source_session_date DESC, run_ts_utc DESC
+                LIMIT 1
+                """,
+                (symbol_key, source_session_key, run_ts),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT summary_json
+                FROM options_universe_scans
+                WHERE symbol = ?
+                  AND source_session_date > ?
+                ORDER BY source_session_date DESC, run_ts_utc DESC
+                LIMIT 1
+                """,
+                (symbol_key, source_session_key),
+            )
+        row = cur.fetchone()
+        conn.close()
+        if not row or not row[0]:
+            return None
+        payload = json.loads(row[0])
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _load_latest_contract_snapshot_after_session(contract_key, source_session_date, run_ts_utc=None):
+    contract_key_norm = str(contract_key or "").strip().upper()
+    source_session_key = _coerce_iso_date(source_session_date)
+    if not contract_key_norm or not source_session_key:
+        return None
+    run_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else None
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        if run_ts:
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM options_contract_snapshots
+                WHERE contract_key = ?
+                  AND source_session_date > ?
+                  AND run_ts_utc <= ?
+                ORDER BY source_session_date DESC, run_ts_utc DESC
+                LIMIT 1
+                """,
+                (contract_key_norm, source_session_key, run_ts),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT payload_json
+                FROM options_contract_snapshots
+                WHERE contract_key = ?
+                  AND source_session_date > ?
+                ORDER BY source_session_date DESC, run_ts_utc DESC
+                LIMIT 1
+                """,
+                (contract_key_norm, source_session_key),
+            )
+        row = cur.fetchone()
+        conn.close()
+        if not row or not row[0]:
+            return None
+        payload = json.loads(row[0])
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def evaluate_options_trigger_followups(options_by_symbol, run_ts_utc, contract_rows_by_symbol=None):
+    out = {
+        "checked": 0,
+        "confirmed": 0,
+        "rejected": 0,
+        "failed": 0,
+        "unresolved": 0,
+        "notReady": 0,
+        "missingSymbol": 0,
+        "historyFallbackUsed": 0,
+        "contractHistoryUsed": 0,
+        "pending": 0,
+        "activeConfirmed": 0,
+        "latestEvaluations": [],
+    }
+    contract_index_by_symbol = {
+        str(symbol or "").strip().upper(): _index_contract_rows(rows)
+        for symbol, rows in (contract_rows_by_symbol or {}).items()
+    }
+    conn = None
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT
+                followup_id,
+                source_session_date,
+                symbol,
+                bias,
+                anchor_side,
+                anchor_expiry_date,
+                anchor_strike,
+                anchor_contract_symbol,
+                anchor_contract_open_interest,
+                baseline_anchor_side_oi,
+                baseline_anchor_call_oi,
+                baseline_anchor_put_oi,
+                status,
+                check_session_date
+            FROM options_trigger_followups
+            WHERE status IN ('pending', 'confirmed')
+            ORDER BY created_ts_utc ASC
+            LIMIT ?
+            """,
+            (int(OPTIONS_TRIGGER_FOLLOWUP_PENDING_SCAN_LIMIT),),
+        )
+        pending_rows = cur.fetchall()
+
+        check_ts = run_ts_utc.isoformat() if isinstance(run_ts_utc, datetime) else datetime.now(timezone.utc).isoformat()
+        for row in pending_rows:
+            (
+                followup_id,
+                source_session_date,
+                symbol,
+                bias,
+                anchor_side,
+                anchor_expiry_date,
+                anchor_strike,
+                anchor_contract_symbol,
+                anchor_contract_open_interest,
+                baseline_anchor_side_oi,
+                baseline_anchor_call_oi,
+                baseline_anchor_put_oi,
+                prior_status,
+                prior_check_session_date,
+            ) = row
+            symbol_key = str(symbol or "").upper()
+            source_session_key = _coerce_iso_date(source_session_date)
+            anchor_contract_key = _build_contract_key(symbol_key, anchor_expiry_date, anchor_side, anchor_strike)
+            summary = options_by_symbol.get(symbol_key) if isinstance(options_by_symbol, dict) else None
+            current_session_date = _coerce_iso_date(summary.get("sourceSessionDate")) if isinstance(summary, dict) else None
+            evaluation_source = "current-run"
+            if not source_session_key:
+                out["notReady"] += 1
+                continue
+            if not isinstance(summary, dict) or not current_session_date or current_session_date <= source_session_key:
+                history_summary = _load_latest_options_universe_summary_after_session(
+                    symbol_key,
+                    source_session_key,
+                    run_ts_utc=run_ts_utc,
+                )
+                if isinstance(history_summary, dict):
+                    summary = history_summary
+                    current_session_date = _coerce_iso_date(summary.get("sourceSessionDate"))
+                    evaluation_source = "historical-scan"
+                    out["historyFallbackUsed"] += 1
+            contract_snapshot = None
+            contract_source = "unavailable"
+            current_contract_rows = contract_index_by_symbol.get(symbol_key) or {}
+            if anchor_contract_key and current_session_date and current_session_date > source_session_key:
+                contract_snapshot = current_contract_rows.get(anchor_contract_key)
+                if isinstance(contract_snapshot, dict):
+                    contract_source = "current-run"
+            if not isinstance(contract_snapshot, dict) and anchor_contract_key:
+                history_contract = _load_latest_contract_snapshot_after_session(
+                    anchor_contract_key,
+                    source_session_key,
+                    run_ts_utc=run_ts_utc,
+                )
+                if isinstance(history_contract, dict):
+                    contract_snapshot = history_contract
+                    contract_source = "historical-scan"
+                    out["contractHistoryUsed"] += 1
+                    contract_session_date = _coerce_iso_date(contract_snapshot.get("sourceSessionDate"))
+                    if not current_session_date or (contract_session_date and contract_session_date > current_session_date):
+                        current_session_date = contract_session_date
+            if not isinstance(summary, dict) and not isinstance(contract_snapshot, dict):
+                out["missingSymbol"] += 1
+                continue
+            if not current_session_date or current_session_date <= source_session_key:
+                out["notReady"] += 1
+                continue
+            prior_check_key = _coerce_iso_date(prior_check_session_date)
+            if str(prior_status or "").strip().lower() == "confirmed" and prior_check_key and current_session_date <= prior_check_key:
+                out["notReady"] += 1
+                continue
+
+            summary = summary if isinstance(summary, dict) else {}
+            anchor_side_norm = _expected_anchor_side(bias, anchor_side)
+            anchor_expiry_key = _coerce_iso_date(anchor_expiry_date)
+            anchor_oi = _summary_expiry_side_oi(summary, anchor_expiry_key)
+            current_anchor_call_oi = anchor_oi.get("callOI")
+            current_anchor_put_oi = anchor_oi.get("putOI")
+            current_anchor_side_oi = current_anchor_call_oi if anchor_side_norm == "CALL" else current_anchor_put_oi
+
+            baseline_side_val = int(baseline_anchor_side_oi) if isinstance(baseline_anchor_side_oi, (int, float)) else None
+            oi_delta_anchor_side = None
+            oi_delta_anchor_side_pct = None
+            expiry_threshold = _followup_oi_delta_threshold(baseline_side_val or 0)
+            if isinstance(current_anchor_side_oi, int) and isinstance(baseline_side_val, int):
+                oi_delta_anchor_side = int(current_anchor_side_oi - baseline_side_val)
+                if baseline_side_val > 0:
+                    oi_delta_anchor_side_pct = float(oi_delta_anchor_side / max(1.0, float(baseline_side_val)))
+
+            current_anchor_contract_open_interest = None
+            oi_delta_anchor_contract = None
+            anchor_contract_symbol_norm = str(anchor_contract_symbol or "").strip().upper()
+            contract_threshold = _followup_contract_oi_delta_threshold(anchor_contract_open_interest or 0)
+            if isinstance(contract_snapshot, dict):
+                cur_contract_oi = contract_snapshot.get("contractOpenInterest")
+                if isinstance(cur_contract_oi, (int, float)):
+                    current_anchor_contract_open_interest = int(cur_contract_oi)
+                    if isinstance(anchor_contract_open_interest, (int, float)):
+                        oi_delta_anchor_contract = int(current_anchor_contract_open_interest - int(anchor_contract_open_interest))
+
+            prior_status_norm = str(prior_status or "pending").strip().lower()
+            status = "unresolved"
+            verdict = "insufficient-data"
+            verdict_score = 50
+            verdict_reason = "No comparable anchor OI snapshot available for this session."
+            verification_model = "expiry-side-oi"
+            if isinstance(oi_delta_anchor_contract, int):
+                verification_model = "contract-oi"
+                ratio = float(oi_delta_anchor_contract / max(1.0, float(contract_threshold)))
+                verdict_score = int(clamp(round(50.0 + (ratio * 24.0)), 0, 100))
+                if oi_delta_anchor_contract >= contract_threshold:
+                    status = "confirmed"
+                    verdict = "opening-follow-through" if prior_status_norm != "confirmed" else "still-confirmed"
+                elif oi_delta_anchor_contract <= -contract_threshold:
+                    if prior_status_norm == "confirmed":
+                        status = "failed"
+                        verdict = "failed-follow-through"
+                    else:
+                        status = "rejected"
+                        verdict = "likely-closing-or-roll"
+                else:
+                    status = "confirmed" if prior_status_norm == "confirmed" else "unresolved"
+                    verdict = "still-confirmed" if prior_status_norm == "confirmed" else "flat-follow-through"
+                baseline_txt = (
+                    f"{int(anchor_contract_open_interest):,}"
+                    if isinstance(anchor_contract_open_interest, (int, float))
+                    else "n/a"
+                )
+                current_txt = f"{current_anchor_contract_open_interest:,}" if isinstance(current_anchor_contract_open_interest, int) else "n/a"
+                verdict_reason = (
+                    f"Anchor contract OI moved {oi_delta_anchor_contract:+,} "
+                    f"(baseline {baseline_txt} -> current {current_txt}; threshold {contract_threshold:,})."
+                )
+                if isinstance(oi_delta_anchor_side, int):
+                    verdict_reason = f"{verdict_reason} Expiry-side OI {oi_delta_anchor_side:+,}."
+            elif isinstance(oi_delta_anchor_side, int):
+                ratio = float(oi_delta_anchor_side / max(1.0, float(expiry_threshold)))
+                verdict_score = int(clamp(round(50.0 + (ratio * 24.0)), 0, 100))
+                if oi_delta_anchor_side >= expiry_threshold:
+                    status = "confirmed"
+                    verdict = "opening-follow-through" if prior_status_norm != "confirmed" else "still-confirmed"
+                elif oi_delta_anchor_side <= -expiry_threshold:
+                    if prior_status_norm == "confirmed":
+                        status = "failed"
+                        verdict = "failed-follow-through"
+                    else:
+                        status = "rejected"
+                        verdict = "likely-closing-or-roll"
+                else:
+                    status = "confirmed" if prior_status_norm == "confirmed" else "unresolved"
+                    verdict = "still-confirmed" if prior_status_norm == "confirmed" else "flat-follow-through"
+                baseline_txt = f"{baseline_side_val:,}" if isinstance(baseline_side_val, int) else "n/a"
+                current_txt = f"{current_anchor_side_oi:,}" if isinstance(current_anchor_side_oi, int) else "n/a"
+                verdict_reason = (
+                    f"Anchor {anchor_side_norm or 'side'} expiry OI moved {oi_delta_anchor_side:+,} "
+                    f"(baseline {baseline_txt} -> current {current_txt}; threshold {expiry_threshold:,})."
+                )
+
+            long_flow = (summary.get("expiryFlow") or {}).get("longDte") or {}
+            cur.execute(
+                """
+                UPDATE options_trigger_followups
+                SET
+                    status = ?,
+                    check_ts_utc = ?,
+                    check_session_date = ?,
+                    current_total_oi = ?,
+                    current_call_oi = ?,
+                    current_put_oi = ?,
+                    current_long_call_oi = ?,
+                    current_long_put_oi = ?,
+                    current_anchor_call_oi = ?,
+                    current_anchor_put_oi = ?,
+                    current_anchor_side_oi = ?,
+                    oi_delta_anchor_side = ?,
+                    oi_delta_anchor_side_pct = ?,
+                    current_anchor_contract_open_interest = ?,
+                    oi_delta_anchor_contract = ?,
+                    verdict = ?,
+                    verdict_score = ?,
+                    verdict_reason = ?,
+                    payload_json = ?
+                WHERE followup_id = ?
+                """,
+                (
+                    status,
+                    check_ts,
+                    current_session_date,
+                    int(summary.get("totalOI")) if isinstance(summary.get("totalOI"), (int, float)) else None,
+                    int(summary.get("callOI")) if isinstance(summary.get("callOI"), (int, float)) else None,
+                    int(summary.get("putOI")) if isinstance(summary.get("putOI"), (int, float)) else None,
+                    int(long_flow.get("callOI")) if isinstance(long_flow.get("callOI"), (int, float)) else None,
+                    int(long_flow.get("putOI")) if isinstance(long_flow.get("putOI"), (int, float)) else None,
+                    current_anchor_call_oi,
+                    current_anchor_put_oi,
+                    current_anchor_side_oi,
+                    oi_delta_anchor_side,
+                    round(float(oi_delta_anchor_side_pct), 4) if isinstance(oi_delta_anchor_side_pct, float) else None,
+                    current_anchor_contract_open_interest,
+                    oi_delta_anchor_contract,
+                    verdict,
+                    verdict_score,
+                    verdict_reason,
+                    json.dumps(
+                        {
+                            "sourceFreshness": summary.get("sourceFreshness") if isinstance(summary, dict) else None,
+                            "offhoursPriorSessionAllowed": bool((summary or {}).get("offhoursPriorSessionAllowed")),
+                            "currentSourceSessionDate": current_session_date,
+                            "evaluationSource": evaluation_source,
+                            "contractEvaluationSource": contract_source,
+                            "verificationModel": verification_model,
+                        }
+                    ),
+                    followup_id,
+                ),
+            )
+
+            out["checked"] += 1
+            if status == "confirmed":
+                out["confirmed"] += 1
+            elif status == "rejected":
+                out["rejected"] += 1
+            elif status == "failed":
+                out["failed"] += 1
+            else:
+                out["unresolved"] += 1
+            out["latestEvaluations"].append(
+                {
+                    "followupId": followup_id,
+                    "symbol": symbol_key,
+                    "bias": str(bias or "neutral").lower(),
+                    "sourceSessionDate": source_session_key,
+                    "checkSessionDate": current_session_date,
+                    "status": status,
+                    "verdict": verdict,
+                    "verdictScore": verdict_score,
+                    "verdictReason": verdict_reason,
+                    "evaluationSource": evaluation_source,
+                    "contractEvaluationSource": contract_source,
+                    "verificationModel": verification_model,
+                    "anchor": {
+                        "side": anchor_side_norm,
+                        "expiryDate": anchor_expiry_key,
+                        "strike": float(anchor_strike) if isinstance(anchor_strike, (int, float)) else None,
+                        "contractSymbol": anchor_contract_symbol_norm or None,
+                        "contractKey": anchor_contract_key,
+                    },
+                    "oiDeltaAnchorSide": oi_delta_anchor_side,
+                    "oiDeltaAnchorSidePct": round(float(oi_delta_anchor_side_pct), 4) if isinstance(oi_delta_anchor_side_pct, float) else None,
+                    "oiDeltaAnchorContract": oi_delta_anchor_contract,
+                }
+            )
+
+        out["latestEvaluations"] = sorted(
+            out["latestEvaluations"],
+            key=lambda x: (
+                4 if x.get("status") == "confirmed" else 3 if x.get("status") == "failed" else 2 if x.get("status") == "rejected" else 1,
+                int(x.get("verdictScore") or 0),
+            ),
+            reverse=True,
+        )[:10]
+        cur.execute("SELECT COUNT(*) FROM options_trigger_followups WHERE status = 'pending'")
+        row = cur.fetchone()
+        out["pending"] = int((row or [0])[0] or 0)
+        cur.execute("SELECT COUNT(*) FROM options_trigger_followups WHERE status = 'confirmed'")
+        row = cur.fetchone()
+        out["activeConfirmed"] = int((row or [0])[0] or 0)
+        conn.commit()
+    except Exception as e:
+        out["error"] = _err_text(e)
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def load_followup_tracking_snapshot(max_days=5, active_limit=12):
+    out = {
+        "status": "ok",
+        "windowDays": int(max(1, max_days)),
+        "days": [],
+        "activeConfirmed": [],
+        "activeConfirmedCount": 0,
+    }
+    conn = None
+    try:
+        conn = init_db()
+        cur = conn.cursor()
+        today_key = datetime.now(NY_TZ).date().isoformat()
+        cur.execute(
+            """
+            SELECT DISTINCT check_session_date
+            FROM options_trigger_followups
+            WHERE check_session_date IS NOT NULL
+              AND check_session_date <= ?
+              AND status IN ('confirmed', 'rejected', 'failed')
+            ORDER BY check_session_date DESC
+            LIMIT ?
+            """,
+            (today_key, int(max(1, max_days))),
+        )
+        days = [str((row or [None])[0]) for row in (cur.fetchall() or []) if row and row[0]]
+        for day in days:
+            cur.execute(
+                """
+                SELECT status, COUNT(*)
+                FROM options_trigger_followups
+                WHERE check_session_date = ?
+                  AND status IN ('confirmed', 'rejected', 'failed')
+                GROUP BY status
+                """,
+                (day,),
+            )
+            counts = {str(r[0]): int(r[1] or 0) for r in (cur.fetchall() or [])}
+            cur.execute(
+                """
+                SELECT symbol, status
+                FROM options_trigger_followups
+                WHERE check_session_date = ?
+                  AND status IN ('confirmed', 'rejected', 'failed')
+                ORDER BY anomaly_score DESC, symbol ASC
+                """,
+                (day,),
+            )
+            rows = cur.fetchall() or []
+            day_item = {
+                "date": day,
+                "confirmed": int(counts.get("confirmed") or 0),
+                "rejected": int(counts.get("rejected") or 0),
+                "failed": int(counts.get("failed") or 0),
+                "symbols": {
+                    "confirmed": [str(r[0]) for r in rows if str(r[1]) == "confirmed"],
+                    "rejected": [str(r[0]) for r in rows if str(r[1]) == "rejected"],
+                    "failed": [str(r[0]) for r in rows if str(r[1]) == "failed"],
+                },
+            }
+            out["days"].append(day_item)
+
+        cur.execute(
+            """
+            SELECT
+                symbol,
+                bias,
+                source_session_date,
+                check_session_date,
+                anchor_side,
+                anchor_expiry_date,
+                anchor_strike,
+                oi_delta_anchor_contract,
+                oi_delta_anchor_side,
+                verdict,
+                verdict_reason
+            FROM options_trigger_followups
+            WHERE status = 'confirmed'
+              AND (check_session_date IS NULL OR check_session_date <= ?)
+            ORDER BY check_session_date DESC, anomaly_score DESC
+            LIMIT ?
+            """,
+            (today_key, int(max(1, active_limit))),
+        )
+        active_rows = cur.fetchall() or []
+        for r in active_rows:
+            out["activeConfirmed"].append(
+                {
+                    "symbol": r[0],
+                    "bias": r[1],
+                    "sourceSessionDate": r[2],
+                    "checkSessionDate": r[3],
+                    "anchor": {
+                        "side": r[4],
+                        "expiryDate": r[5],
+                        "strike": r[6],
+                    },
+                    "oiDeltaAnchorContract": r[7],
+                    "oiDeltaAnchorSide": r[8],
+                    "verdict": r[9],
+                    "verdictReason": r[10],
+                }
+            )
+        cur.execute(
+            "SELECT COUNT(*) FROM options_trigger_followups WHERE status = 'confirmed' AND (check_session_date IS NULL OR check_session_date <= ?)",
+            (today_key,),
+        )
+        row = cur.fetchone()
+        out["activeConfirmedCount"] = int((row or [0])[0] or 0)
+    except Exception as e:
+        out["status"] = "error"
+        out["error"] = _err_text(e)
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def _options_source_order(symbol_idx, run_ts_utc):
+    base = ["cboe", "nasdaq", "yahoo"]
+    mode = OPTIONS_SOURCE_ROTATION_MODE
+    if mode in {"round_robin", "rotate", "rotating"}:
+        day_seed = 0
+        if isinstance(run_ts_utc, datetime):
+            try:
+                day_seed = int(run_ts_utc.astimezone(NY_TZ).strftime("%j"))
+            except Exception:
+                day_seed = 0
+        shift = int((symbol_idx + day_seed) % len(base))
+        return base[shift:] + base[:shift]
+    return list(base)
+
+
 def collect_options_universe(symbols, run_ts_utc):
     rows = []
+    contract_rows_by_symbol = {}
     freeze_blob = _load_options_session_freeze()
     fallback_policy = {
-        "cboeFirst": True,
+        "sourceRotationMode": OPTIONS_SOURCE_ROTATION_MODE,
         "nasdaqLimit": int(max(0, OPTIONS_SCAN_NASDAQ_FALLBACK_LIMIT)),
         "yahooLimit": int(max(0, OPTIONS_SCAN_YAHOO_FALLBACK_LIMIT)),
+        "limitByAttempts": True,
     }
     fallback_stats = {
         "symbolsScanned": 0,
+        "cboeAttempts": 0,
+        "nasdaqAttempts": 0,
+        "yahooAttempts": 0,
         "cboeHits": 0,
         "nasdaqHits": 0,
         "yahooHits": 0,
@@ -2531,6 +4736,20 @@ def collect_options_universe(symbols, run_ts_utc):
         "nasdaqSkippedByLimit": 0,
         "yahooSkippedByLimit": 0,
     }
+    provider_attempts = {"cboe": 0, "nasdaq": 0, "yahoo": 0}
+    scan_started_mono = time.monotonic()
+    state_counts = {"ON_FREE": 0, "DEGRADED": 0, "OFF": 0}
+    _write_heartbeat_progress(
+        "options-scan-start",
+        {
+            "scanned": 0,
+            "total": int(len(symbols)),
+            "elapsedSec": 0.0,
+            "scanStats": dict(fallback_stats),
+            "stateCounts": dict(state_counts),
+        },
+        force_log=True,
+    )
 
     for symbol_idx, symbol in enumerate(symbols):
         fallback_stats["symbolsScanned"] += 1
@@ -2541,48 +4760,66 @@ def collect_options_universe(symbols, run_ts_utc):
         prev_opt = latest_options_flow_snapshot(symbol)
         options_sources_attempted = []
         options_sources_skipped = []
-        nasdaq_allowed = (
-            fallback_policy["nasdaqLimit"] > 0 and symbol_idx < fallback_policy["nasdaqLimit"]
-        )
-        yahoo_allowed = (
-            fallback_policy["yahooLimit"] > 0 and symbol_idx < fallback_policy["yahooLimit"]
-        )
+        contract_rows = []
+        source_order = _options_source_order(symbol_idx, run_ts_utc)
         symbol_fallback_policy = {
             "index": symbol_idx,
-            "nasdaqAllowed": bool(nasdaq_allowed),
-            "yahooAllowed": bool(yahoo_allowed),
+            "sourceOrder": list(source_order),
             "nasdaqLimit": fallback_policy["nasdaqLimit"],
             "yahooLimit": fallback_policy["yahooLimit"],
+            "providerAttemptsBefore": dict(provider_attempts),
         }
 
         opt = None
-        options_sources_attempted.append("cboe-delayed")
-        opt = fetch_cboe_options_summary(symbol)
-        if opt:
-            fallback_stats["cboeHits"] += 1
-
-        if not opt:
-            if nasdaq_allowed:
+        for provider in source_order:
+            if provider == "cboe":
+                provider_attempts["cboe"] += 1
+                fallback_stats["cboeAttempts"] += 1
+                options_sources_attempted.append("cboe-delayed")
+                opt = fetch_cboe_options_summary(symbol)
+                if opt:
+                    fallback_stats["cboeHits"] += 1
+                    break
+                continue
+            if provider == "nasdaq":
+                nasdaq_limit = int(fallback_policy["nasdaqLimit"] or 0)
+                if nasdaq_limit <= 0 or int(provider_attempts["nasdaq"]) >= nasdaq_limit:
+                    fallback_stats["nasdaqSkippedByLimit"] += 1
+                    options_sources_skipped.append("nasdaq-chain(limit)")
+                    continue
+                provider_attempts["nasdaq"] += 1
+                fallback_stats["nasdaqAttempts"] += 1
                 options_sources_attempted.append("nasdaq-chain")
                 opt = fetch_nasdaq_options_summary(symbol)
                 if opt:
                     fallback_stats["nasdaqHits"] += 1
-            else:
-                fallback_stats["nasdaqSkippedByLimit"] += 1
-                options_sources_skipped.append("nasdaq-chain(limit)")
-
-        if not opt:
-            if yahoo_allowed:
+                    break
+                continue
+            if provider == "yahoo":
+                if not YAHOO_NETWORK_ENABLED:
+                    fallback_stats["yahooSkippedByLimit"] += 1
+                    options_sources_skipped.append("yahoo-chain(disabled)")
+                    continue
+                yahoo_limit = int(fallback_policy["yahooLimit"] or 0)
+                if yahoo_limit <= 0 or int(provider_attempts["yahoo"]) >= yahoo_limit:
+                    fallback_stats["yahooSkippedByLimit"] += 1
+                    options_sources_skipped.append("yahoo-chain(limit)")
+                    continue
+                provider_attempts["yahoo"] += 1
+                fallback_stats["yahooAttempts"] += 1
                 options_sources_attempted.append("yahoo-chain")
                 opt = fetch_yahoo_options_summary(symbol, max_expiries=YAHOO_OPTIONS_MAX_EXPIRIES)
                 if opt:
                     fallback_stats["yahooHits"] += 1
-            else:
-                fallback_stats["yahooSkippedByLimit"] += 1
-                options_sources_skipped.append("yahoo-chain(limit)")
+                    break
+                continue
+        symbol_fallback_policy["providerAttemptsAfter"] = dict(provider_attempts)
 
         if opt:
             options_mode = str(opt.get("source") or "free-chain")
+            contract_rows = [row for row in (opt.get("contractRows") or []) if isinstance(row, dict)]
+            if contract_rows:
+                contract_rows_by_symbol[str(symbol).upper()] = contract_rows
             pcv = opt.get("putCallVol")
             tot_vol = opt.get("totalVol") or 0
             total_oi = opt.get("totalOI") or ((opt.get("callOI") or 0) + (opt.get("putOI") or 0))
@@ -2593,6 +4830,10 @@ def collect_options_universe(symbols, run_ts_utc):
             source_asof_utc = _parse_dt_utc(opt.get("sourceAsOfUtc"), assume_tz=NY_TZ)
             freshness = _compute_source_freshness(source_asof_utc, run_ts_utc)
             session_date = freshness.get("sessionDate")
+            prior_session_grace = bool(freshness.get("priorSessionGrace"))
+            opening_grace = _is_market_opening_grace_window(run_ts_utc)
+            min_state_total_vol = OPTIONS_STATE_OPENING_MIN_TOTAL_VOL if opening_grace else OPTIONS_STATE_MIN_TOTAL_VOL
+            min_state_total_oi = OPTIONS_STATE_MIN_TOTAL_OI
 
             put_vol_chg = None
             call_vol_chg = None
@@ -2606,9 +4847,15 @@ def collect_options_universe(symbols, run_ts_utc):
                 if isinstance(pcv, (int, float)) and isinstance(prev_opt.get("putCallVol"), (int, float)):
                     put_call_skew_chg = float(pcv) - float(prev_opt.get("putCallVol"))
 
-            if cache_stale or freshness.get("status") == "stale":
+            if (cache_stale or freshness.get("status") == "stale") and not prior_session_grace:
                 options_state = "DEGRADED"
-            elif completeness >= 0.75 and tot_vol >= 15000 and total_oi >= 50000:
+            elif (
+                completeness >= OPTIONS_STATE_MIN_COMPLETENESS
+                and total_oi >= min_state_total_oi
+                and tot_vol >= min_state_total_vol
+            ):
+                options_state = "ON_FREE"
+            elif completeness >= max(0.90, OPTIONS_STATE_MIN_COMPLETENESS + 0.12) and total_oi >= int(min_state_total_oi * 0.5):
                 options_state = "ON_FREE"
             elif completeness > 0.0:
                 options_state = "DEGRADED"
@@ -2648,12 +4895,17 @@ def collect_options_universe(symbols, run_ts_utc):
                 "expiriesAnalyzed": opt.get("expiriesAnalyzed"),
                 "totalVol": tot_vol,
                 "totalOI": total_oi,
+                "largestLongDteTrade": opt.get("largestLongDteTrade"),
+                "contractRowCount": len(contract_rows),
                 "expiryRows": opt.get("expiryRows") or [],
                 "sourceAsOfRaw": opt.get("sourceAsOfRaw"),
                 "sourceAsOfUtc": source_asof_utc.isoformat() if isinstance(source_asof_utc, datetime) else None,
                 "sourceSessionDate": session_date,
                 "sourceFreshness": freshness.get("status"),
                 "sourceAgeMinutes": freshness.get("ageMinutes"),
+                "priorSessionGrace": bool(freshness.get("priorSessionGrace")),
+                "weekendPriorSession": bool(freshness.get("weekendPriorSession")),
+                "openingGraceWindow": bool(opening_grace),
                 "capturedAtUtc": run_ts_utc.isoformat(),
                 "cache": cache_meta,
                 "note": "Using cached free options snapshot" if cache_used else None,
@@ -2695,6 +4947,9 @@ def collect_options_universe(symbols, run_ts_utc):
                 "sourceFreshness": "unknown",
                 "sourceSessionDate": run_ts_utc.date().isoformat(),
                 "sourceAgeMinutes": None,
+                "priorSessionGrace": False,
+                "weekendPriorSession": False,
+                "openingGraceWindow": bool(_is_market_opening_grace_window(run_ts_utc)),
                 "callPremiumNotional": 0.0,
                 "putPremiumNotional": 0.0,
                 "putCallPremium": None,
@@ -2706,6 +4961,7 @@ def collect_options_universe(symbols, run_ts_utc):
             options_summary["offhoursPriorSessionAllowed"] = _allow_offhours_prior_session(options_summary)
 
         watch = _compute_options_watch_signal(symbol, options_state, options_summary)
+        state_counts[options_state] = int(state_counts.get(options_state, 0) or 0) + 1
         rows.append({
             "symbol": symbol,
             "mode": options_mode,
@@ -2714,13 +4970,43 @@ def collect_options_universe(symbols, run_ts_utc):
             "summary": options_summary,
             "watch": watch,
         })
+        if (
+            symbol_idx == 0
+            or (symbol_idx + 1) == len(symbols)
+            or ((symbol_idx + 1) % HEARTBEAT_PROGRESS_EVERY_SYMBOLS) == 0
+        ):
+            _write_heartbeat_progress(
+                "options-scan",
+                {
+                    "scanned": int(symbol_idx + 1),
+                    "total": int(len(symbols)),
+                    "symbol": str(symbol),
+                    "elapsedSec": round(float(time.monotonic() - scan_started_mono), 1),
+                    "scanStats": dict(fallback_stats),
+                    "stateCounts": dict(state_counts),
+                },
+            )
 
     _save_options_session_freeze(freeze_blob)
     if not rows:
+        _write_heartbeat_progress(
+            "options-scan-complete",
+            {
+                "scanned": int(fallback_stats.get("symbolsScanned") or 0),
+                "total": int(len(symbols)),
+                "elapsedSec": round(float(time.monotonic() - scan_started_mono), 1),
+                "scanStats": dict(fallback_stats),
+                "stateCounts": dict(state_counts),
+                "empty": True,
+            },
+            force_log=True,
+        )
         return {
             "primary": None,
             "watchlist": [],
+            "allRows": [],
             "bySymbol": {},
+            "contractRowsBySymbol": {},
             "notes": ["Options universe scan returned no symbols"],
             "scanPolicy": fallback_policy,
             "scanStats": fallback_stats,
@@ -2732,19 +5018,28 @@ def collect_options_universe(symbols, run_ts_utc):
         total_vol = float(((row.get("summary") or {}).get("totalVol") or 0.0))
         return (state_rank, watch_score, total_vol)
 
-    ranked = sorted(rows, key=_rank_key, reverse=True)
-    primary = ranked[0]
-    watchlist = []
-    for row in ranked[:OPTIONS_FLOW_WATCHLIST_MAX]:
+    def _anomaly_rank_key(row):
+        watch = row.get("watch") or {}
+        summary = row.get("summary") or {}
+        expiry_flow = summary.get("expiryFlow") or {}
+        long_flow = expiry_flow.get("longDte") or {}
+        watch_score = float(watch.get("score") or 0.0)
+        long_prem = float(long_flow.get("totalPremiumNotional") or 0.0)
+        long_vol = float(long_flow.get("totalVol") or 0.0)
+        state_rank = 3 if row.get("state") == "ON_FREE" else 2 if row.get("state") == "DEGRADED" else 1
+        return (watch_score, long_prem, long_vol, state_rank)
+
+    def _serialize_watch_row(row):
         summary = row.get("summary") or {}
         expiry_flow = summary.get("expiryFlow") or {}
         long_flow = expiry_flow.get("longDte") or {}
         watch = row.get("watch") or {}
-        watchlist.append({
+        return {
             "symbol": row.get("symbol"),
             "state": row.get("state"),
             "mode": row.get("mode"),
             "freeScore": row.get("freeScore"),
+            "spot": summary.get("spot"),
             "sourceFreshness": summary.get("sourceFreshness"),
             "sourceAgeMinutes": summary.get("sourceAgeMinutes"),
             "sourceSessionDate": summary.get("sourceSessionDate"),
@@ -2758,9 +5053,13 @@ def collect_options_universe(symbols, run_ts_utc):
             "longDtePutCallPremium": expiry_flow.get("longPutCallPremium"),
             "longDteShareVol": expiry_flow.get("longShareVol"),
             "longDteSharePremium": expiry_flow.get("longSharePremium"),
+            "largestLongDteTrade": summary.get("largestLongDteTrade"),
             "anomalyScore": watch.get("score"),
             "bias": watch.get("bias"),
             "significanceTier": watch.get("significanceTier"),
+            "longFlowGatePass": watch.get("longFlowGatePass"),
+            "longFlowGateVolumePass": watch.get("longFlowGateVolumePass"),
+            "longFlowGatePremiumPass": watch.get("longFlowGatePremiumPass"),
             "directionalEvidence": watch.get("directionalEvidence"),
             "directionalConfidencePct": (watch.get("directionalEvidence") or {}).get("confidencePct"),
             "trigger": watch.get("trigger"),
@@ -2768,7 +5067,20 @@ def collect_options_universe(symbols, run_ts_utc):
             "deltaVsPriorSession": summary.get("deltaVsPriorSession"),
             "offhoursPriorSessionAllowed": summary.get("offhoursPriorSessionAllowed"),
             "sourcesAttempted": summary.get("sourcesAttempted"),
-        })
+        }
+
+    ranked = sorted(rows, key=_rank_key, reverse=True)
+    anomaly_ranked = sorted(rows, key=_anomaly_rank_key, reverse=True)
+    primary = ranked[0]
+    watchlist = [_serialize_watch_row(row) for row in ranked[:OPTIONS_FLOW_WATCHLIST_MAX]]
+    trigger_candidates = []
+    for row in anomaly_ranked:
+        watch = row.get("watch") or {}
+        if not watch.get("trigger"):
+            continue
+        trigger_candidates.append(_serialize_watch_row(row))
+        if len(trigger_candidates) >= OPTIONS_TRIGGER_CANDIDATES_MAX:
+            break
     notes = []
     skipped_deep = int(fallback_stats.get("nasdaqSkippedByLimit") or 0) + int(fallback_stats.get("yahooSkippedByLimit") or 0)
     if skipped_deep > 0:
@@ -2781,10 +5093,30 @@ def collect_options_universe(symbols, run_ts_utc):
             f"No options chain found for {int(fallback_stats.get('noData') or 0)} / "
             f"{int(fallback_stats.get('symbolsScanned') or 0)} scanned symbols."
         )
+    if trigger_candidates:
+        notes.append(
+            "Options triggers sourced from highest anomaly scores across full scan "
+            f"({len(trigger_candidates)} candidates), not watchlist cap."
+        )
+    _write_heartbeat_progress(
+        "options-scan-complete",
+        {
+            "scanned": int(fallback_stats.get("symbolsScanned") or 0),
+            "total": int(len(symbols)),
+            "elapsedSec": round(float(time.monotonic() - scan_started_mono), 1),
+            "scanStats": dict(fallback_stats),
+            "stateCounts": dict(state_counts),
+            "triggerCandidates": int(len(trigger_candidates)),
+        },
+        force_log=True,
+    )
     return {
         "primary": primary,
         "watchlist": watchlist,
+        "allRows": [_serialize_watch_row(row) for row in rows],
+        "triggerCandidates": trigger_candidates,
         "bySymbol": {r.get("symbol"): r.get("summary") for r in rows},
+        "contractRowsBySymbol": contract_rows_by_symbol,
         "notes": notes,
         "scanPolicy": fallback_policy,
         "scanStats": fallback_stats,
@@ -2852,6 +5184,15 @@ def fetch_yahoo_fundamental_snapshot(symbol):
             payload = dict(payload)
             payload["cache"] = {"used": True, "stale": False, "ageSec": int(cached.get("ageSec", 0))}
             return payload
+
+    if not YAHOO_NETWORK_ENABLED:
+        if cached and cached.get("ageSec", 10**9) <= YAHOO_FUNDAMENTAL_CACHE_STALE_MAX_SEC:
+            payload = cached.get("data") or {}
+            if isinstance(payload, dict):
+                payload = dict(payload)
+                payload["cache"] = {"used": True, "stale": True, "ageSec": int(cached.get("ageSec", 0))}
+                return payload
+        return None
 
     try:
         modules = "summaryDetail,defaultKeyStatistics,financialData,price"
@@ -3371,7 +5712,12 @@ def compute_confidence_composite(
         penalties.append({"name": "data_error_penalty", "points": -min(8.0, len(data_errors) * 2.0)})
     if not triggers:
         penalties.append({"name": "no_trigger_penalty", "points": -3.0})
-    stale_watch = sum(1 for row in (options_watchlist or []) if str(row.get("sourceFreshness") or "").lower() == "stale")
+    stale_watch = sum(
+        1
+        for row in (options_watchlist or [])
+        if str(row.get("sourceFreshness") or "").lower() == "stale"
+        and not bool(row.get("offhoursPriorSessionAllowed"))
+    )
     if stale_watch > 0:
         penalties.append({"name": "stale_watchlist_penalty", "points": -min(4.0, stale_watch * 1.5)})
 
@@ -3398,101 +5744,863 @@ def compute_confidence_composite(
     }
 
 
-def build_human_readable_sections(
-    *,
-    focus_symbol,
-    confidence,
-    options_primary_symbol,
-    options_state,
-    options_mode,
-    options_watchlist,
-    triggers,
-    confidence_composite,
-):
-    components = confidence_composite.get("components") if isinstance(confidence_composite, dict) else []
-    comp_map = {
-        str(row.get("name")): row
-        for row in (components or [])
-        if isinstance(row, dict)
-    }
-    top_watch = (options_watchlist or [])[:3]
-    watch_lines = []
-    for row in top_watch:
-        symbol = row.get("symbol")
-        state = row.get("state")
-        pcv = row.get("longDtePutCallVol")
-        long_vol = row.get("longDteTotalVol")
-        long_prem = row.get("longDteTotalPremiumNotional")
-        fresh = row.get("sourceFreshness")
-        dir_conf = row.get("directionalConfidencePct")
-        tier = row.get("significanceTier")
-        reasons = row.get("reasons") if isinstance(row, dict) else []
-        offhours_tag = " [prior-session]" if isinstance(reasons, list) and "offhoursPriorSession" in reasons else ""
-        signal = "TRIGGER" if row.get("trigger") else "observe"
-        watch_lines.append(
-            f"{symbol}: {signal}{offhours_tag}, state={state}, longDTEvol={long_vol}, "
-            f"longDTE premium~{_fmt_usd_compact(long_prem)}, longDTE put/call={pcv}, "
-            f"directionConf={dir_conf}, significance={tier}, freshness={fresh}"
+def build_human_readable_sections(out):
+    return _build_human_readable_snapshot(out if isinstance(out, dict) else {})
+
+
+def _hr_to_int(v, default=0):
+    try:
+        return int(round(float(v)))
+    except Exception:
+        if default is None:
+            return None
+        return int(default)
+
+
+def _hr_to_float(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        if default is None:
+            return None
+        return float(default)
+
+
+def _hr_fmt_num(v):
+    return f"{_hr_to_int(v):,}"
+
+
+def _hr_fmt_ratio(v):
+    if v is None:
+        return "n/a"
+    try:
+        return f"{float(v):.2f}"
+    except Exception:
+        return "n/a"
+
+
+def _hr_fmt_money(v):
+    x = _hr_to_float(v, 0.0)
+    if x >= 1_000_000_000:
+        return f"${x / 1_000_000_000:.2f}B"
+    if x >= 1_000_000:
+        return f"${x / 1_000_000:.2f}M"
+    if x >= 1_000:
+        return f"${x / 1_000:.1f}K"
+    return f"${x:,.0f}"
+
+
+def _hr_fmt_pct(v):
+    return f"{_hr_to_int(v)}%"
+
+
+def _hr_fmt_age(v):
+    if v is None:
+        return "n/a"
+    try:
+        return f"{int(round(float(v)))}m"
+    except Exception:
+        return "n/a"
+
+
+def _hr_asof_et(raw):
+    if not raw:
+        return "n/a"
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if ZoneInfo is not None:
+            dt = dt.astimezone(ZoneInfo("America/New_York"))
+            return dt.strftime("%a %b %d, %Y %I:%M %p ET")
+        return dt.astimezone().strftime("%a %b %d, %Y %I:%M %p %Z")
+    except Exception:
+        return str(raw)
+
+
+def _hr_fmt_strike(v):
+    x = _hr_to_float(v, None)
+    if x is None:
+        return "n/a"
+    if abs(x - int(x)) < 1e-9:
+        return f"${int(x)}"
+    return f"${x:.2f}".rstrip("0").rstrip(".")
+
+
+def _hr_fmt_largest_trade(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    if not isinstance(trade, dict):
+        return None
+    side = str(trade.get("side") or "").upper()
+    expiry = str(trade.get("expiryDate") or "")
+    if side not in {"CALL", "PUT"} or not expiry:
+        return None
+    strike_txt = _hr_fmt_strike(trade.get("strike"))
+    volume_txt = _hr_fmt_num(trade.get("volume"))
+    premium_txt = _hr_fmt_money(trade.get("premiumNotional"))
+    dte_txt = ""
+    dte_raw = trade.get("dte")
+    if isinstance(dte_raw, (int, float)):
+        dte_txt = f" | {int(dte_raw)} DTE"
+    return f"{side} {expiry} {strike_txt} x{volume_txt} | est premium {premium_txt}{dte_txt}"
+
+
+def _hr_norm_bias(v):
+    b = str(v or "neutral").strip().lower()
+    return b if b in {"bullish", "bearish", "neutral"} else "neutral"
+
+
+def _hr_flow_tone(rows):
+    rows = rows if isinstance(rows, list) else []
+    bull = sum(1 for row in rows if _hr_norm_bias((row or {}).get("bias")) == "bullish")
+    bear = sum(1 for row in rows if _hr_norm_bias((row or {}).get("bias")) == "bearish")
+    if bull > bear:
+        return f"bullish tilt ({bull} bullish vs {bear} bearish)"
+    if bear > bull:
+        return f"bearish tilt ({bear} bearish vs {bull} bullish)"
+    return f"mixed ({bull} bullish vs {bear} bearish)"
+
+
+def _hr_flow_read(row):
+    if not isinstance(row, dict):
+        return "mixed directional flow"
+    bias = _hr_norm_bias(row.get("bias"))
+    pc_vol = row.get("longDtePutCallVol")
+    pc_prem = row.get("longDtePutCallPremium")
+    if bias == "bullish":
+        if isinstance(pc_vol, (int, float)) and isinstance(pc_prem, (int, float)) and pc_vol < 1 and pc_prem < 1:
+            return "call-side pressure dominates"
+        return "bullish call tilt"
+    if bias == "bearish":
+        if isinstance(pc_vol, (int, float)) and isinstance(pc_prem, (int, float)) and pc_vol > 1 and pc_prem > 1:
+            return "put-side pressure dominates"
+        return "bearish put tilt"
+    return "mixed directional flow"
+
+
+def _hr_fmt_signed_num(v):
+    n = _hr_to_int(v, 0)
+    if n > 0:
+        return f"+{n:,}"
+    if n < 0:
+        return f"-{abs(n):,}"
+    return "0"
+
+
+def _hr_fmt_signed_money(v):
+    x = _hr_to_float(v, 0.0)
+    if x > 0:
+        return f"+{_hr_fmt_money(abs(x))}"
+    if x < 0:
+        return f"-{_hr_fmt_money(abs(x))}"
+    return "$0"
+
+
+def _hr_direction_consensus(row):
+    ev = (row or {}).get("directionalEvidence") or {}
+    supporting = ev.get("supporting") if isinstance(ev.get("supporting"), list) else []
+    contradicting = ev.get("contradicting") if isinstance(ev.get("contradicting"), list) else []
+    sup = len(supporting)
+    con = len(contradicting)
+    avail = _hr_to_int(ev.get("availableSignals"), 0)
+    if avail <= 0:
+        return "limited directional confirmation"
+    if sup >= max(3, con + 2):
+        return f"strong directional confirmation ({sup} supporting / {con} contradicting)"
+    if sup > con:
+        return f"moderate directional confirmation ({sup} supporting / {con} contradicting)"
+    if sup == con:
+        return f"mixed directional confirmation ({sup} supporting / {con} contradicting)"
+    return f"conflicting directional confirmation ({sup} supporting / {con} contradicting)"
+
+
+def _hr_opening_closing_read(row):
+    if not isinstance(row, dict):
+        return "unconfirmed", "no prior-session comparison available"
+    delta = row.get("deltaVsPriorSession")
+    if not isinstance(delta, dict) or not delta:
+        return "unconfirmed", "no prior-session comparison available"
+    bias = _hr_norm_bias(row.get("bias"))
+    long_total = max(1, _hr_to_int(row.get("longDteTotalVol"), 0))
+    d_total = _hr_to_int(delta.get("longTotalVol"), 0)
+    d_call = _hr_to_int(delta.get("longCallVol"), 0)
+    d_put = _hr_to_int(delta.get("longPutVol"), 0)
+    d_call_p = _hr_to_float(delta.get("longCallPremiumNotional"), 0.0)
+    d_put_p = _hr_to_float(delta.get("longPutPremiumNotional"), 0.0)
+    if bias == "bullish":
+        supportive_vol = d_call - d_put
+        supportive_prem = d_call_p - d_put_p
+    elif bias == "bearish":
+        supportive_vol = d_put - d_call
+        supportive_prem = d_put_p - d_call_p
+    else:
+        supportive_vol = 0
+        supportive_prem = 0.0
+    participation = abs(d_total) / max(1.0, float(long_total))
+    if d_total > 0 and supportive_vol > 0 and supportive_prem > 0 and participation >= 0.10:
+        label = "likely fresh opening pressure"
+    elif d_total > 0 and (supportive_vol > 0 or supportive_prem > 0):
+        label = "possible fresh positioning"
+    elif d_total <= 0:
+        label = "possible rolls/closing flow"
+    else:
+        label = "mixed opening/closing signal"
+    detail = (
+        f"Δlong vol {_hr_fmt_signed_num(d_total)} ({participation * 100:.0f}% of current long-DTE vol), "
+        f"Δcall {_hr_fmt_signed_num(d_call)} / Δput {_hr_fmt_signed_num(d_put)}, "
+        f"Δcall prem {_hr_fmt_signed_money(d_call_p)} / Δput prem {_hr_fmt_signed_money(d_put_p)}"
+    )
+    return label, detail
+
+
+def _hr_strike_step(strike):
+    s = abs(_hr_to_float(strike, 0.0))
+    if s >= 200:
+        return 5.0
+    if s >= 50:
+        return 2.5
+    if s >= 10:
+        return 1.0
+    if s >= 2:
+        return 0.5
+    return 0.1
+
+
+def _hr_round_to_step(x, step):
+    if step <= 0:
+        return x
+    return round(round(float(x) / step) * step, 4)
+
+
+def _hr_band_bounds(low, high, step):
+    lo = _hr_round_to_step(low, step)
+    hi = _hr_round_to_step(high, step)
+    if abs(lo - hi) < max(0.0001, step * 0.25):
+        hi = _hr_round_to_step(hi + step, step)
+    return lo, hi
+
+
+def _hr_fmt_band(a, b):
+    lo = min(a, b)
+    hi = max(a, b)
+    return f"{_hr_fmt_strike(lo)} to {_hr_fmt_strike(hi)}"
+
+
+def _hr_retail_anchor_hint(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    if not isinstance(trade, dict):
+        return "anchor unavailable; start from the highest-volume long-DTE strikes"
+    side = str(trade.get("side") or "").upper()
+    expiry = str(trade.get("expiryDate") or "")
+    strike = _hr_fmt_strike(trade.get("strike"))
+    px = _hr_to_float(trade.get("contractPrice"), None)
+    if isinstance(px, float) and px > 0:
+        px_txt = f"quoted ~${px:.2f} (about {_hr_fmt_money(px * 100.0)} for 1 contract)"
+    else:
+        px_txt = "price n/a"
+    return f"{side} {expiry} {strike} ({px_txt})"
+
+
+def _hr_target_option_side(row):
+    bias = _hr_norm_bias((row or {}).get("bias"))
+    if bias == "bullish":
+        return "CALL"
+    if bias == "bearish":
+        return "PUT"
+    trade = (row or {}).get("largestLongDteTrade")
+    side = str((trade or {}).get("side") or "").upper()
+    return side if side in {"CALL", "PUT"} else None
+
+
+def _hr_anchor_side_note(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    anchor_side = str((trade or {}).get("side") or "").upper()
+    target_side = _hr_target_option_side(row)
+    bias = _hr_norm_bias((row or {}).get("bias")).upper()
+    if anchor_side in {"CALL", "PUT"} and target_side in {"CALL", "PUT"} and anchor_side != target_side and bias in {"BULLISH", "BEARISH"}:
+        return f"anchor was {anchor_side}, but aggregated flow still scores {bias}; do not blindly copy the anchor side"
+    return None
+
+
+def _hr_retail_target_lane(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    if not isinstance(trade, dict):
+        return "strike lane unavailable", "duration lane unavailable"
+    side = _hr_target_option_side(row)
+    strike = _hr_to_float(trade.get("strike"), None)
+    spot = _hr_to_float((row or {}).get("spot"), None)
+    dte = _hr_to_int(trade.get("dte"), None)
+    if strike is None or side not in {"CALL", "PUT"}:
+        return "strike lane unavailable", "duration lane unavailable"
+    step = _hr_strike_step(strike)
+    use_spot_lane = bool(isinstance(spot, float) and spot > 0 and abs(strike - spot) / max(1e-9, abs(spot)) >= 0.20)
+    if side == "CALL":
+        if use_spot_lane:
+            spot_step = _hr_strike_step(spot)
+            cons_lo, cons_hi = _hr_band_bounds(spot * 0.98, spot * 1.05, spot_step)
+            agg_lo, agg_hi = _hr_band_bounds(spot * 1.05, spot * 1.12, spot_step)
+            strike_lane = (
+                "calls: anchor is far from spot, so start near the tape instead of copying it; "
+                f"conservative {_hr_fmt_band(cons_lo, cons_hi)}; aggressive {_hr_fmt_band(agg_lo, agg_hi)}"
+            )
+        else:
+            cons_lo, cons_hi = _hr_band_bounds(strike * 0.92, strike, step)
+            agg_lo, agg_hi = _hr_band_bounds(strike, strike * 1.08, step)
+            strike_lane = f"calls: conservative {_hr_fmt_band(cons_lo, cons_hi)}; aggressive {_hr_fmt_band(agg_lo, agg_hi)}"
+    else:
+        if use_spot_lane:
+            spot_step = _hr_strike_step(spot)
+            cons_lo, cons_hi = _hr_band_bounds(spot, spot * 1.05, spot_step)
+            agg_lo, agg_hi = _hr_band_bounds(spot * 0.90, spot, spot_step)
+            strike_lane = (
+                "puts: anchor is far from spot, so start near the tape instead of copying it; "
+                f"conservative {_hr_fmt_band(cons_lo, cons_hi)}; aggressive {_hr_fmt_band(agg_lo, agg_hi)}"
+            )
+        else:
+            cons_lo, cons_hi = _hr_band_bounds(strike, strike * 1.08, step)
+            agg_lo, agg_hi = _hr_band_bounds(strike * 0.92, strike, step)
+            strike_lane = f"puts: conservative {_hr_fmt_band(cons_lo, cons_hi)}; aggressive {_hr_fmt_band(agg_lo, agg_hi)}"
+    if dte is None:
+        duration_lane = "use same expiry first; secondary lane 90-180 DTE"
+    elif dte <= 120:
+        duration_lane = f"same expiry is primary ({dte} DTE); secondary lane 60-120 DTE"
+    elif dte <= 300:
+        duration_lane = f"same expiry is valid ({dte} DTE); retail secondary lane 90-180 DTE"
+    else:
+        duration_lane = f"anchor is very long dated ({dte} DTE); retail lane 120-240 DTE in same direction"
+    return strike_lane, duration_lane
+
+
+def _hr_retail_budget_hint(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    if not isinstance(trade, dict):
+        return "small-account budget lane unavailable"
+    px = _hr_to_float(trade.get("contractPrice"), None)
+    if not isinstance(px, float) or px <= 0:
+        return "small-account budget lane unavailable"
+    if px >= 20:
+        return "small-account lane: use farther OTM strikes until quoted premium is roughly $2-$8 (about $200-$800 for 1 contract)"
+    if px >= 8:
+        return "small-account lane: target quoted premium roughly $1.5-$6 (about $150-$600 for 1 contract)"
+    if px >= 3:
+        return "small-account lane: anchor or 1 strike away often fits quoted premium $1-$4 (about $100-$400 for 1 contract)"
+    return "small-account lane: anchor is already low-ticket; prioritize liquidity and spread quality"
+
+
+def _hr_retail_management_template(row):
+    trade = (row or {}).get("largestLongDteTrade")
+    if not isinstance(trade, dict):
+        return "management template unavailable"
+    px = _hr_to_float(trade.get("contractPrice"), None)
+    if not isinstance(px, float) or px <= 0:
+        return "management template unavailable"
+    dte = _hr_to_int(trade.get("dte"), 120)
+    if dte >= 300:
+        stop_pct = 0.25
+        trim1_pct = 0.30
+        trim2_pct = 0.60
+    elif dte >= 120:
+        stop_pct = 0.30
+        trim1_pct = 0.35
+        trim2_pct = 0.70
+    else:
+        stop_pct = 0.35
+        trim1_pct = 0.40
+        trim2_pct = 0.80
+    one_lot = px * 100.0
+    stop_amt = one_lot * stop_pct
+    trim1_amt = one_lot * trim1_pct
+    trim2_amt = one_lot * trim2_pct
+    return (
+        "premium-buying management template (not a forecast): "
+        f"stop near -{int(round(stop_pct * 100))}% (~-{_hr_fmt_money(stop_amt)}), "
+        f"trim 1 near +{int(round(trim1_pct * 100))}% (~+{_hr_fmt_money(trim1_amt)}), "
+        f"trim 2 near +{int(round(trim2_pct * 100))}% (~+{_hr_fmt_money(trim2_amt)})"
+    )
+
+
+def _hr_layman_flow_read(row):
+    if not isinstance(row, dict):
+        return "the flow read is mixed, so there is no clean directional edge yet"
+    bias = _hr_norm_bias(row.get("bias"))
+    long_vol = _hr_fmt_num(row.get("longDteTotalVol"))
+    long_prem = _hr_fmt_money(row.get("longDteTotalPremiumNotional"))
+    pc_vol = row.get("longDtePutCallVol")
+    if bias == "bullish":
+        if isinstance(pc_vol, (int, float)) and pc_vol < 1:
+            return f"buyers leaned into long-dated calls, with {long_vol} contracts and about {long_prem} in premium changing hands"
+        return f"bullish flow led the scan, with {long_vol} long-dated contracts and about {long_prem} in premium"
+    if bias == "bearish":
+        if isinstance(pc_vol, (int, float)) and pc_vol > 1:
+            return f"buyers leaned into long-dated puts, with {long_vol} contracts and about {long_prem} in premium changing hands"
+        return f"bearish flow led the scan, with {long_vol} long-dated contracts and about {long_prem} in premium"
+    return f"flow was active ({long_vol} long-dated contracts / {long_prem} premium), but direction is still mixed"
+
+
+def _hr_layman_action_read(row, summary):
+    age_min = _hr_to_int((summary or {}).get("sourceAgeMinutes"), 0)
+    freshness = str((summary or {}).get("sourceFreshness") or "unknown")
+    if age_min >= 720:
+        return "Use this as a watchlist only. Wait for the next live session and only paper-enter after the flow still points the same way."
+    if freshness in {"delayed", "stale", "stale-prior-session"}:
+        return "Do not chase this blindly. Re-check the live chain, spreads, and open interest before any paper entry."
+    return "Start with the conservative lane, then only paper-enter if the opening tape and OI follow-through still agree with the signal."
+
+
+def _hr_layman_risk_read(row):
+    label, _detail = _hr_opening_closing_read(row)
+    if label == "likely fresh opening pressure":
+        return "Best case: the trade was new positioning, not just noise."
+    if label == "possible fresh positioning":
+        return "Promising, but not clean enough to trust without next-session OI confirmation."
+    if label == "possible rolls/closing flow":
+        return "High caution: this can still be old positions rolling or closing."
+    return "High caution: the opening-versus-closing read is mixed."
+
+
+def _hr_fmt_anchor_from_followup(item):
+    anchor = (item or {}).get("anchor")
+    if not isinstance(anchor, dict):
+        return "anchor n/a"
+    side = str(anchor.get("side") or "").upper()
+    expiry = str(anchor.get("expiryDate") or "")
+    strike = _hr_fmt_strike(anchor.get("strike"))
+    if side in {"CALL", "PUT"} and expiry:
+        return f"{side} {expiry} {strike}"
+    return "anchor n/a"
+
+
+def _hr_fmt_followup_status(item):
+    status = str((item or {}).get("status") or "unresolved").strip().lower()
+    if status == "confirmed":
+        return "CONFIRMED"
+    if status == "rejected":
+        return "REJECTED"
+    if status == "failed":
+        return "FAILED"
+    return "UNRESOLVED"
+
+
+def _hr_fmt_followup_delta(item):
+    if not isinstance(item, dict):
+        return "OI comparison not available yet"
+    delta = item.get("oiDeltaAnchorContract")
+    side_delta = item.get("oiDeltaAnchorSide")
+    side_pct = item.get("oiDeltaAnchorSidePct")
+    if isinstance(delta, (int, float)) and isinstance(side_delta, (int, float)):
+        contract_txt = f"same contract OI {_hr_fmt_signed_num(delta)}"
+        side_txt = _hr_fmt_signed_num(side_delta)
+        if isinstance(side_pct, (int, float)):
+            side_txt = f"{side_txt} ({side_pct * 100:+.1f}%)"
+        if (float(delta) > 0 > float(side_delta)) or (float(delta) < 0 < float(side_delta)):
+            return f"{contract_txt} (primary), expiry-side mixed {side_txt}"
+        return f"{contract_txt} | expiry-side OI {side_txt}"
+    bits = []
+    if isinstance(delta, (int, float)):
+        bits.append(f"same contract OI {_hr_fmt_signed_num(delta)}")
+    if isinstance(side_delta, (int, float)):
+        side_txt = _hr_fmt_signed_num(side_delta)
+        if isinstance(side_pct, (int, float)):
+            bits.append(f"expiry-side OI {side_txt} ({side_pct * 100:+.1f}%)")
+        else:
+            bits.append(f"expiry-side OI {side_txt}")
+    return " | ".join(bits) if bits else "OI comparison not available yet"
+
+
+def _hr_scorecard_line(scorecard):
+    if not isinstance(scorecard, dict) or str(scorecard.get("status")) != "ok":
+        return None
+    labeled1 = _hr_to_int(scorecard.get("labeled1s"), 0)
+    hit1 = scorecard.get("directionalHitRate1s")
+    if labeled1 <= 0 or not isinstance(hit1, (int, float)):
+        return None
+    lookback = _hr_to_int(scorecard.get("lookbackDays"), SCORECARD_LOOKBACK_DAYS)
+    labeled3 = _hr_to_int(scorecard.get("labeled3s"), 0)
+    hit3 = scorecard.get("directionalHitRate3s")
+    scope = "actionable" if bool(scorecard.get("actionableOnly")) else "labeled"
+    if labeled3 > 0 and isinstance(hit3, (int, float)):
+        return (
+            f"- Recent track record: last {lookback}d {scope} alerts hit direction "
+            f"{int(round(hit1 * 100))}% at T+1 ({labeled1} setups) and {int(round(hit3 * 100))}% at T+3 ({labeled3} setups)."
         )
-    if not watch_lines:
-        watch_lines.append("No options watchlist candidates on this run.")
+    return (
+        f"- Recent track record: last {lookback}d {scope} alerts hit direction "
+        f"{int(round(hit1 * 100))}% at T+1 over {labeled1} setup(s)."
+    )
 
-    summary_lines = [
-        f"Focus {focus_symbol} | Confidence {confidence}% | Options {options_primary_symbol} {options_state} ({options_mode}).",
-        (
-            "Component scores: "
-            f"options={comp_map.get('optionsFlow', {}).get('score')}, "
-            f"technical={comp_map.get('technical', {}).get('score')}, "
-            f"macro={comp_map.get('macroProfile', {}).get('score')}, "
-            f"fundamental={comp_map.get('fundamental', {}).get('score')}."
-        ),
-        (
-            "Confidence path: "
-            f"prePenalty={confidence_composite.get('prePenaltyScore') if isinstance(confidence_composite, dict) else None}, "
-            f"preCal={confidence_composite.get('preCalibrationConfidence') if isinstance(confidence_composite, dict) else None}, "
-            f"postCal={confidence_composite.get('postCalibrationConfidence') if isinstance(confidence_composite, dict) else None}, "
-            f"smoothed={confidence_composite.get('smoothedConfidence') if isinstance(confidence_composite, dict) else confidence}."
-        ),
-        f"Triggers detected: {len(triggers or [])}.",
+
+def _hr_scorecard_plain_english(scorecard, recommendation_criteria):
+    if not isinstance(scorecard, dict) or str(scorecard.get("status")) != "ok":
+        return None
+    lookback = _hr_to_int(scorecard.get("lookbackDays"), SCORECARD_LOOKBACK_DAYS)
+    labeled1 = _hr_to_int(scorecard.get("labeled1s"), 0)
+    hit1 = scorecard.get("directionalHitRate1s")
+    if labeled1 <= 0 or not isinstance(hit1, (int, float)):
+        return None
+    labeled3 = _hr_to_int(scorecard.get("labeled3s"), 0)
+    hit3 = scorecard.get("directionalHitRate3s")
+    good1 = int(round(float(hit1) * labeled1))
+    if labeled3 > 0 and isinstance(hit3, (int, float)):
+        good3 = int(round(float(hit3) * labeled3))
+        base = (
+            f"- Reality check: over the last {lookback} days, {good1} of {labeled1} paper-trade setups were right the next session "
+            f"and {good3} of {labeled3} still held up by day 3."
+        )
+    else:
+        base = f"- Reality check: over the last {lookback} days, {good1} of {labeled1} paper-trade setups were right the next session."
+    if isinstance(recommendation_criteria, dict) and str(recommendation_criteria.get("status")) in {"tightened-hard", "tightened-moderate"}:
+        return base + " Until that improves, trade cards stay strict."
+    return base
+
+
+def _hr_market_timing_plain_english(summary, asof_raw=None):
+    summary = summary if isinstance(summary, dict) else {}
+    run_ts = _parse_dt_utc(asof_raw, assume_tz=timezone.utc) or _parse_dt_utc(summary.get("capturedAtUtc"), assume_tz=timezone.utc)
+    source_session = str(summary.get("sourceSessionDate") or "").strip()
+    weekend_prior = bool(summary.get("weekendPriorSession"))
+    prior_session = bool(summary.get("priorSessionGrace"))
+    freshness = str(summary.get("sourceFreshness") or "unknown").lower()
+    age_txt = _hr_fmt_age(summary.get("sourceAgeMinutes"))
+    if weekend_prior:
+        return (
+            f"- Market status: US market is closed. This is the most recent completed session ({source_session}), "
+            "so use it to build the next-session watchlist and wait for fresh live chain/OI before any paper entry."
+        )
+    if isinstance(run_ts, datetime) and not _is_us_equity_market_open(run_ts):
+        run_ny = run_ts.astimezone(NY_TZ)
+        run_session = run_ny.date().isoformat()
+        after_close = run_ny.weekday() < 5 and ((run_ny.hour * 60) + run_ny.minute) > ((16 * 60) + 15)
+        if after_close and source_session and source_session == run_session:
+            return (
+                f"- Market status: cash session is over. This is the completed {source_session} recap, "
+                "so use it to plan the next session and wait for the next source update before acting."
+            )
+    if isinstance(run_ts, datetime) and not _is_us_equity_market_open(run_ts) and prior_session:
+        return (
+            f"- Market status: off-hours. This is prior-session carry from {source_session}, "
+            "so use it for prep and wait for the next open before acting."
+        )
+    if freshness in {"delayed", "stale", "stale-prior-session"}:
+        return f"- Data timing: {freshness} ({age_txt} old), so treat this as research first and re-check the live chain before any entry."
+    return None
+
+
+def _hr_watchlist_filter_note(trigger_rows, recommended_rows):
+    if not trigger_rows:
+        return None
+    if recommended_rows:
+        dropped = max(0, len(trigger_rows) - len(recommended_rows))
+        if dropped > 0:
+            return f"- Translation: the trigger board cast a wide net, but only {len(recommended_rows)} setup(s) were strong enough to earn trade cards."
+        return None
+    return "- Translation: unusual flow showed up, but none of it was strong enough for a paper-trade card yet."
+
+
+def _hr_watchlist_anchor_line(row, idx=None):
+    if not isinstance(row, dict):
+        return None
+    prefix = f"{idx}. " if isinstance(idx, int) else ""
+    largest = _hr_fmt_largest_trade(row)
+    if not largest:
+        return None
+    side_note = _hr_anchor_side_note(row)
+    parts = [
+        f"{prefix}{row.get('symbol', 'n/a')} | {str(row.get('bias') or 'neutral').upper()}",
+        f"anchor print {largest}",
     ]
+    if side_note:
+        parts.append(side_note)
+    return " | ".join(parts)
 
-    legend = {
-        "optionsState": {
-            "ON_FREE": "Fresh/usable free options chain.",
-            "DEGRADED": "Stale or partial chain; lower trust.",
-            "OFF": "No usable options chain this run.",
-        },
-        "watchlistFields": {
-            "longDteTotalVol": "Total options volume in long-dated expiries (>= HB_OPTIONS_LONG_DTE_MIN days).",
-            "longDteTotalPremiumNotional": "Estimated premium notional from traded contracts (volume * premium * contract multiplier).",
-            "longDtePutCallVol": "Long-dated put/call volume skew (>1 put-heavy, <1 call-heavy).",
-            "longDtePutCallPremium": "Long-dated put/call premium skew (>1 put-premium-heavy, <1 call-premium-heavy).",
-            "directionalConfidencePct": "How strongly multi-factor options evidence supports bullish/bearish bias.",
-            "sourceFreshness": "Feed recency label based on source as-of timestamp.",
-            "prior-session marker": "[prior-session] means off-hours prior-session data was used with a confidence penalty.",
-        },
-        "confidenceModel": (
-            "Confidence is a weighted aggregate of options-flow, technical, macro profile, and fundamentals, "
-            "then adjusted by SQLite calibration from realized historical outcomes."
-        ),
-    }
 
-    details = {
-        "watchlistTop3": watch_lines,
-        "confidence": {
-            "prePenaltyScore": confidence_composite.get("prePenaltyScore") if isinstance(confidence_composite, dict) else None,
-            "preCalibrationConfidence": confidence_composite.get("preCalibrationConfidence") if isinstance(confidence_composite, dict) else None,
-            "postCalibrationConfidence": confidence_composite.get("postCalibrationConfidence") if isinstance(confidence_composite, dict) else None,
-            "smoothedConfidence": confidence_composite.get("smoothedConfidence") if isinstance(confidence_composite, dict) else None,
-            "penalties": confidence_composite.get("penalties") if isinstance(confidence_composite, dict) else None,
-        },
-    }
+def _build_human_readable_snapshot(out):
+    payload = out if isinstance(out, dict) else {}
+    scan_meta = payload.get("optionsScanMeta") or {}
+    scan_stats = payload.get("optionsScanStats") or {}
+    scan_persistence = payload.get("optionsScanPersistence") or {}
+    contract_persistence = payload.get("optionsContractPersistence") or {}
+    provider_stats = payload.get("httpProviderStats") or {}
+    summary = payload.get("optionsSummary") or {}
+    scorecard = payload.get("scorecardSummary") or {}
+    labeling = payload.get("tradeOutcomeLabeling") or {}
+    watch = payload.get("optionsWatchlist") or []
+    trigger_candidates = payload.get("optionsTriggerCandidates") or []
+    recommendation_rows = payload.get("recommendedOptionsSetups") or []
+    recommendation_criteria = payload.get("optionsRecommendationCriteria") or {}
+    followups = payload.get("optionsTriggerFollowups") or {}
+    trigger_criteria = payload.get("optionsTriggerCriteria") or {}
+    top = recommendation_rows[0] if recommendation_rows else (trigger_candidates[0] if trigger_candidates else (watch[0] if watch else {}))
+    followup_checked = _hr_to_int(followups.get("checked"), 0)
+    followup_confirmed = _hr_to_int(followups.get("confirmed"), 0)
+    followup_rejected = _hr_to_int(followups.get("rejected"), 0)
+    followup_failed = _hr_to_int(followups.get("failed"), 0)
+    followup_unresolved = _hr_to_int(followups.get("unresolved"), 0)
+    followup_pending = _hr_to_int(followups.get("pending"), 0)
+    followup_active_confirmed = _hr_to_int(followups.get("activeConfirmed"), 0)
+    followup_registered = _hr_to_int(followups.get("registered"), 0)
+    followup_latest = followups.get("latestEvaluations") if isinstance(followups.get("latestEvaluations"), list) else []
+    followup_tracking = followups.get("trackingSnapshot") if isinstance(followups.get("trackingSnapshot"), dict) else {}
 
+    score_gate = _hr_to_float(trigger_criteria.get("scoreMin"), _hr_to_float(os.getenv("HB_OPTIONS_TRIGGER_SCORE_MIN", "24"), 24.0))
+    long_vol_gate = _hr_to_int(trigger_criteria.get("longDteTotalVolMin"), _hr_to_int(os.getenv("HB_OPTIONS_LONG_TOTAL_VOL_MIN", "30000"), 30000))
+    long_prem_gate = _hr_to_float(
+        trigger_criteria.get("longDteTotalPremiumNotionalMin"),
+        _hr_to_float(os.getenv("HB_OPTIONS_LONG_PREMIUM_TRIGGER_MIN", "25000000"), 25000000.0),
+    )
+    long_gate_mode = str(trigger_criteria.get("longFlowGateMode") or "volume_or_premium")
+    dir_gate = _hr_to_int(trigger_criteria.get("directionConfidenceMin"), _hr_to_int(os.getenv("HB_OPTIONS_DIRECTION_CONFIDENCE_MIN", "54"), 54))
+    long_dte_gate = _hr_to_int(trigger_criteria.get("longDteMin"), _hr_to_int(os.getenv("HB_OPTIONS_LONG_DTE_MIN", "60"), 60))
+
+    score_val = _hr_to_float(top.get("anomalyScore"), 0.0)
+    long_val = _hr_to_int(top.get("longDteTotalVol"), 0)
+    long_prem_val = _hr_to_float(top.get("longDteTotalPremiumNotional"), 0.0)
+    dir_val = _hr_to_int(top.get("directionalConfidencePct"), 0)
+    candidate_state = str(top.get("state") or payload.get("optionsState") or "OFF")
+    state_pass = candidate_state == "ON_FREE" or bool(top.get("offhoursPriorSessionAllowed"))
+    score_pass = score_val >= score_gate
+    long_pass = long_val >= long_vol_gate
+    long_prem_pass = long_prem_val >= long_prem_gate
+    long_flow_pass = long_pass if long_gate_mode == "volume_only" else (long_pass or long_prem_pass)
+    dir_pass = dir_val >= dir_gate
+    all_pass = score_pass and long_flow_pass and dir_pass and state_pass
+
+    cc = payload.get("confidenceComposite") or {}
+    component_rows = cc.get("components") if isinstance(cc, dict) else []
+    component_map = {}
+    for row in (component_rows or []):
+        if isinstance(row, dict) and row.get("name"):
+            component_map[str(row.get("name"))] = row
+
+    trigger_rows = [row for row in trigger_candidates if isinstance(row, dict) and row.get("trigger")]
+    recommended_rows = [row for row in recommendation_rows if isinstance(row, dict) and row.get("trigger")]
+    if not trigger_rows:
+        trigger_rows = [row for row in watch if isinstance(row, dict) and row.get("trigger")]
+    leaders = trigger_candidates if trigger_candidates else watch
+    leader_rows = [row for row in leaders if _hr_to_float((row or {}).get("anomalyScore"), 0.0) > 0.0] or leaders
+
+    freshness = str(summary.get("sourceFreshness") or "unknown")
+    age_min = _hr_to_int(summary.get("sourceAgeMinutes"), 0)
+    trade_decision = str(payload.get("tradeDecision", "NO_TRADE"))
+    actionability = str(payload.get("actionability", "no_trade"))
+    should_alert = bool(payload.get("shouldAlert"))
+    actionable_label = (
+        "paper-trade ready"
+        if recommended_rows and should_alert and actionability != "no_trade"
+        else "watchlist only"
+        if trigger_rows
+        else "stand aside"
+    )
+
+    plain_english_lines = []
+    if trigger_rows:
+        plain_english_lines.append(
+            f"- Lead setup: {top.get('symbol', 'n/a')} ({_hr_norm_bias(top.get('bias')).upper()}) | confidence {_hr_fmt_pct(payload.get('confidence'))} | posture {actionable_label}."
+        )
+        if bool(payload.get("singleTriggerOptionsActionable")):
+            plain_english_lines.append("- Why it made the cut: one unusually strong options setup cleared the higher single-trigger actionability bar on its own.")
+        plain_english_lines.append(f"- Why it matters: {_hr_layman_flow_read(top)}.")
+        if recommended_rows:
+            plain_english_lines.append(f"- What to do next: {_hr_layman_action_read(top, summary)}")
+        else:
+            plain_english_lines.append("- What to do next: keep this on the watchlist only. The trigger board found flow, but none of it cleared the tighter paper-trade bar.")
+        plain_english_lines.append(f"- Risk lens: {_hr_layman_risk_read(top)}")
+        scorecard_line = _hr_scorecard_plain_english(scorecard, recommendation_criteria)
+        if scorecard_line:
+            plain_english_lines.append(scorecard_line)
+        filter_note = _hr_watchlist_filter_note(trigger_rows, recommended_rows)
+        if filter_note:
+            plain_english_lines.append(filter_note)
+        anchor_note = _hr_anchor_side_note(top)
+        if anchor_note:
+            plain_english_lines.append(f"- Important nuance: {anchor_note}.")
+        timing_line = _hr_market_timing_plain_english(summary, payload.get("asOf"))
+        if timing_line:
+            plain_english_lines.append(timing_line)
+        elif age_min >= 720:
+            plain_english_lines.append("- Market status: prior-session carry. Use it as a pre-open watchlist, not a blind entry signal.")
+    else:
+        plain_english_lines.append("- No clean trigger fired. Treat this run as a scouting pass and wait for better confirmation.")
+        if leader_rows:
+            plain_english_lines.append(
+                f"- Best watchlist name: {leader_rows[0].get('symbol', 'n/a')} ({_hr_norm_bias((leader_rows[0] or {}).get('bias')).upper()}) with score {_hr_fmt_ratio((leader_rows[0] or {}).get('anomalyScore'))}."
+            )
+
+    action_card_lines = []
+    if recommended_rows:
+        for idx, row in enumerate(recommended_rows[:2], 1):
+            strike_lane, duration_lane = _hr_retail_target_lane(row)
+            management = _hr_retail_management_template(row)
+            budget_hint = _hr_retail_budget_hint(row)
+            anchor_hint = _hr_retail_anchor_hint(row)
+            largest_trade = _hr_fmt_largest_trade(row) or "anchor print unavailable"
+            target_side = _hr_target_option_side(row)
+            side_word = "calls" if target_side == "CALL" else "puts" if target_side == "PUT" else "options"
+            anchor_note = _hr_anchor_side_note(row)
+            card = (
+                f"{idx}. {row.get('symbol', 'n/a')} | {str(row.get('bias') or 'neutral').upper()} | anchor {anchor_hint}; "
+                f"largest print {largest_trade}; start with {side_word}; "
+                f"{strike_lane}; {duration_lane}; {management}."
+            )
+            if budget_hint and "unavailable" not in budget_hint and "already low-ticket" not in budget_hint:
+                card = f"{card} Budget lane: {budget_hint}."
+            if anchor_note:
+                card = f"{card} Note: {anchor_note}."
+            action_card_lines.append(card)
+        action_card_lines.append("- Entry filter: only paper-enter after the open if price action and OI follow-through still agree with the signal.")
+        action_card_lines.append("- OI rule: exact anchor-contract OI is preferred; expiry-side OI is fallback only.")
+    elif trigger_rows:
+        action_card_lines.append("- No paper-trade card this pass. Triggers exist, but none cleared the tighter recommendation bar.")
+        action_card_lines.append("- Watchlist anchor prints to inspect:")
+        for idx, row in enumerate(trigger_rows[:2], 1):
+            anchor_line = _hr_watchlist_anchor_line(row, idx=idx)
+            if anchor_line:
+                action_card_lines.append(anchor_line)
+    else:
+        action_card_lines.append("- No action cards this pass because no setup cleared the trigger gate.")
+
+    verification_lines = []
+    if followup_checked > 0:
+        verification_lines.append(
+            f"- Prior triggers checked: {followup_confirmed} confirmed / {followup_rejected} rejected / {followup_failed} failed / {followup_unresolved} unresolved."
+        )
+        for idx, item in enumerate(followup_latest[:2], 1):
+            verification_lines.append(
+                f"{idx}. {item.get('symbol', 'n/a')} | {_hr_fmt_followup_status(item)} | {_hr_fmt_anchor_from_followup(item)} | {_hr_fmt_followup_delta(item)}"
+            )
+    elif followup_pending > 0:
+        verification_lines.append(f"- Pending: {followup_pending} trigger(s) still waiting for a newer source session.")
+    else:
+        verification_lines.append("- No queued follow-up checks on this pass.")
+    if followup_active_confirmed > 0:
+        verification_lines.append(f"- Active confirmed triggers being tracked: {followup_active_confirmed}.")
+    if isinstance(followup_tracking, dict) and isinstance(followup_tracking.get("days"), list) and followup_tracking.get("days"):
+        verification_lines.append("- Last 5 trading days (confirm/reject/fail):")
+        for day in (followup_tracking.get("days") or [])[:5]:
+            if not isinstance(day, dict):
+                continue
+            verification_lines.append(
+                f"  • {day.get('date', 'n/a')}: C {int(day.get('confirmed') or 0)} | R {int(day.get('rejected') or 0)} | F {int(day.get('failed') or 0)}"
+            )
+    if isinstance(followup_tracking, dict) and isinstance(followup_tracking.get("activeConfirmed"), list) and followup_tracking.get("activeConfirmed"):
+        act = followup_tracking.get("activeConfirmed")[:3]
+        verification_lines.append("- Active board (sample):")
+        for idx, item in enumerate(act, 1):
+            a = item.get("anchor") if isinstance(item.get("anchor"), dict) else {}
+            verification_lines.append(
+                f"  {idx}. {item.get('symbol', 'n/a')} | {str(item.get('bias') or 'neutral').upper()} | {a.get('side', 'n/a')} {a.get('expiryDate', 'n/a')} {_hr_fmt_strike(a.get('strike'))}"
+            )
+    if followup_registered > 0:
+        verification_lines.append(f"- New anchors queued for next-session OI verification: {followup_registered}.")
+    if followups.get("registrationError"):
+        verification_lines.append("- Follow-up registration warning: review technical notes.")
+    labeled_rows = _hr_to_int(labeling.get("updatedRows"), 0)
+    if labeled_rows > 0:
+        verification_lines.append(f"- Scorecard refresh: labeled {labeled_rows} older alert(s) this run.")
+
+    technical_lines = []
+    technical_lines.append(
+        f"- Scan {_hr_fmt_num(scan_meta.get('selectedCount'))}/{_hr_fmt_num(scan_meta.get('candidateUniverseSize'))} | "
+        f"feed {payload.get('optionsState', 'OFF')} via {payload.get('optionsMode', 'unknown')} | "
+        f"session {summary.get('sourceSessionDate', 'n/a')} | age {_hr_fmt_age(summary.get('sourceAgeMinutes'))}"
+    )
+    technical_lines.append(
+        f"- Coverage CBOE {_hr_fmt_num(scan_stats.get('cboeHits'))} | Nasdaq {_hr_fmt_num(scan_stats.get('nasdaqHits'))} | "
+        f"Yahoo {_hr_fmt_num(scan_stats.get('yahooHits'))} | no-chain {_hr_fmt_num(scan_stats.get('noData'))}"
+    )
+    if isinstance(provider_stats, dict) and provider_stats:
+        provider_bits = []
+        for provider in ("cboe", "nasdaq", "yahoo"):
+            row = provider_stats.get(provider)
+            if isinstance(row, dict):
+                provider_bits.append(f"{provider} 429={_hr_fmt_num(row.get('http429Count'))}/retry={_hr_fmt_num(row.get('retryCount'))}")
+        if provider_bits:
+            technical_lines.append("- Rate pressure: " + " | ".join(provider_bits))
+    if component_map:
+        technical_lines.append(
+            f"- Decision {trade_decision} ({actionability}) | components O/T/M/F "
+            f"{component_map.get('optionsFlow', {}).get('score')}/"
+            f"{component_map.get('technical', {}).get('score')}/"
+            f"{component_map.get('macroProfile', {}).get('score')}/"
+            f"{component_map.get('fundamental', {}).get('score')}"
+        )
+    else:
+        technical_lines.append(f"- Decision {trade_decision} ({actionability}) | confidence {_hr_fmt_pct(payload.get('confidence'))}")
+    if bool(payload.get("singleTriggerOptionsActionable")):
+        technical_lines.append("- Actionability override: single high-quality options trigger cleared the elevated gate.")
+    technical_lines.append(
+        f"- Gate summary: score>={score_gate:.0f}; long flow {'vol only' if long_gate_mode == 'volume_only' else f'vol>={long_vol_gate:,} or prem>={_hr_fmt_money(long_prem_gate)}'}; "
+        f"direction>={dir_gate}%; state ON_FREE/prior-session grace"
+    )
+    if isinstance(recommendation_criteria, dict) and recommendation_criteria:
+        rec_tiers = "/".join(str(x).upper() for x in (recommendation_criteria.get("requiredSignificanceTiers") or []))
+        technical_lines.append(
+            f"- Recommendation bar: {recommendation_criteria.get('status', 'base')} | "
+            f"score>={_hr_fmt_ratio(recommendation_criteria.get('scoreMin'))} | "
+            f"direction>={_hr_fmt_num(recommendation_criteria.get('directionConfidenceMin'))}% | "
+            f"confidence>={_hr_fmt_num(recommendation_criteria.get('confidenceMin'))}% | "
+            f"tiers {rec_tiers or 'HIGH/EXTREME'}"
+        )
+    if top:
+        technical_lines.append(
+            f"- Lead technicals: {top.get('symbol', 'n/a')} score {_hr_fmt_ratio(top.get('anomalyScore'))} | "
+            f"longDTE vol {_hr_fmt_num(top.get('longDteTotalVol'))} | premium {_hr_fmt_money(top.get('longDteTotalPremiumNotional'))} | "
+            f"put/call vol {_hr_fmt_ratio(top.get('longDtePutCallVol'))} | direction {_hr_fmt_pct(top.get('directionalConfidencePct'))}"
+        )
+    if trigger_rows:
+        top_technical = []
+        for row in trigger_rows[:5]:
+            top_technical.append(
+                f"{row.get('symbol')} {_hr_fmt_ratio(row.get('anomalyScore'))} {str(row.get('bias') or 'neutral').upper()}"
+            )
+        technical_lines.append("- Trigger board: " + " | ".join(top_technical))
+    stored_scan_rows = _hr_to_int(scan_persistence.get("stored"), 0)
+    stored_contract_rows = _hr_to_int(contract_persistence.get("stored"), 0)
+    if stored_scan_rows > 0 or stored_contract_rows > 0:
+        technical_lines.append(
+            f"- History capture: scans {_hr_fmt_num(stored_scan_rows)} | contracts {_hr_fmt_num(stored_contract_rows)}"
+        )
+    if isinstance(scorecard, dict) and str(scorecard.get("status")) == "ok" and _hr_to_int(scorecard.get("labeled1s"), 0) > 0:
+        grade_counts = scorecard.get("gradeCounts") if isinstance(scorecard.get("gradeCounts"), dict) else {}
+        grade_bits = []
+        for key in ("A", "B", "C", "D"):
+            if key in grade_counts:
+                grade_bits.append(f"{key}:{_hr_fmt_num(grade_counts.get(key))}")
+        scorecard_label = "actionable-only" if bool(scorecard.get("actionableOnly")) else "all-signals"
+        base = (
+            f"- Scorecard {scorecard_label} { _hr_to_int(scorecard.get('lookbackDays'), SCORECARD_LOOKBACK_DAYS) }d: "
+            f"T+1 {_hr_fmt_pct(round(float(scorecard.get('directionalHitRate1s', 0.0)) * 100))}/{_hr_fmt_num(scorecard.get('labeled1s'))}"
+        )
+        if _hr_to_int(scorecard.get("labeled3s"), 0) > 0 and isinstance(scorecard.get("directionalHitRate3s"), (int, float)):
+            base += f" | T+3 {_hr_fmt_pct(round(float(scorecard.get('directionalHitRate3s', 0.0)) * 100))}/{_hr_fmt_num(scorecard.get('labeled3s'))}"
+        if grade_bits:
+            base += " | grades " + " ".join(grade_bits)
+        technical_lines.append(base)
     return {
-        "summaryLines": summary_lines,
-        "legend": legend,
-        "details": details,
+        "plainEnglish": plain_english_lines,
+        "actionCards": action_card_lines,
+        "verificationQueue": verification_lines,
+        "technicalAppendix": technical_lines,
     }
+
+
+def render_human_readable_slack_message(out):
+    snapshot = _build_human_readable_snapshot(out)
+    lines = [f"Heartbeat daily ({_hr_asof_et((out or {}).get('asOf'))})", "", "Plain-English Plan (non-technical)"]
+    lines.extend(snapshot.get("plainEnglish") or ["- No layman summary available."])
+    lines.extend(["", "Trade Cards (paper trade ideas)"])
+    lines.extend(snapshot.get("actionCards") or ["- No trade cards available."])
+    lines.extend(["", "Verification Queue"])
+    lines.extend(snapshot.get("verificationQueue") or ["- No verification summary available."])
+    lines.extend(["", "Technical Appendix (advanced)"])
+    lines.extend(snapshot.get("technicalAppendix") or ["- No technical appendix available."])
+    return "\n".join(lines)
+
+
+def attach_human_readable_payload(out, human_readable=None):
+    payload = dict(human_readable or {})
+    payload.update(_build_human_readable_snapshot(out))
+    payload["slackMessage"] = render_human_readable_slack_message(out)
+    return payload
 
 
 def build_rotating_batch(state):
@@ -4185,7 +7293,7 @@ def market_profile_spy(spy_daily, bins=24, lookback=60):
 
 
 def strict_calibration_outcome(row):
-    return 1.0 if ((row.get("trigger_count", 0) >= 1) or (row.get("critical", 0) == 1)) else 0.0
+    return 1.0 if is_strict_signal_row(row) else 0.0
 
 
 def strict_calibration_outcome_horizon(rows, idx):
@@ -4391,6 +7499,8 @@ def compute_calibration_from_rows(rows, min_samples=30):
             weight += 0.35 * recency
         if cur["trigger_count"] >= 3:
             weight += 0.2 * recency
+        if bool(cur.get("singleTriggerOptionsActionable")):
+            weight += 0.18 * recency
         samples.append((float(cur["confidence"]), outcome, weight))
 
     if len(samples) < min_samples:
@@ -5732,10 +8842,17 @@ def load_confidence_calibration(conn, lookback=260):
     for r in rows:
         if r[0] is None:
             continue
-        row = {"confidence": r[0], "trigger_count": r[1] or 0, "critical": r[2] or 0, "should_alert": r[3] or 0}
+        row = {
+            "confidence": r[0],
+            "trigger_count": r[1] or 0,
+            "critical": r[2] or 0,
+            "should_alert": r[3] or 0,
+            "singleTriggerOptionsActionable": False,
+        }
         if len(r) >= 5 and r[4]:
             try:
                 payload = json.loads(r[4])
+                row["singleTriggerOptionsActionable"] = bool(payload.get("singleTriggerOptionsActionable"))
                 scan = payload.get("universeScan")
                 if isinstance(scan, dict) and scan:
                     row["universeScan"] = scan
@@ -5796,7 +8913,7 @@ def load_confidence_calibration(conn, lookback=260):
         for r in recent_rows
         if isinstance(r.get("confidence"), (int, float))
         and float(r.get("confidence")) >= 64.0
-        and ((r.get("trigger_count", 0) or 0) > 0 or int(r.get("critical", 0) or 0) == 1)
+        and is_strict_signal_row(r)
     )
     recent_high_conf_strict_support_factor = clamp(recent_high_conf_strict_support / 12.0, 0.58, 1.0)
     # Absolute support can look adequate in larger windows while strict quality share
@@ -5822,7 +8939,7 @@ def load_confidence_calibration(conn, lookback=260):
         for r in recent_hi_window_rows
         if isinstance(r.get("confidence"), (int, float))
         and float(r.get("confidence")) >= 64.0
-        and ((r.get("trigger_count", 0) or 0) > 0 or int(r.get("critical", 0) or 0) == 1)
+        and is_strict_signal_row(r)
     )
     recent_hi_window_support_factor = clamp(recent_hi_window_strict_support / 12.0, 0.55, 1.0)
     recent_hi_window_strict_share = (
@@ -9659,6 +12776,8 @@ def build_universe_play_candidates(leaders, laggards, max_per_side=2):
 
 
 def main():
+    run_started_mono = time.monotonic()
+    _write_heartbeat_progress("bootstrap", {"elapsedSec": 0.0}, force_log=True)
     quotes = {}
     hist = {}
     data_errors = []
@@ -9680,25 +12799,7 @@ def main():
     slv = quotes.get("SLV")
     triggers = []
     drivers = []
-
-    if slv:
-        c = slv["close"]
-        if c < FIB["slv_down_50"]:
-            triggers.append(f"SLV below 50% fib ({c:.2f} < {FIB['slv_down_50']:.2f})")
-        if c < FIB["slv_down_618"]:
-            triggers.append(f"SLV below 61.8% fib ({c:.2f} < {FIB['slv_down_618']:.2f})")
-        if c > FIB["slv_up_236"]:
-            triggers.append(f"SLV above 23.6% fib resistance ({c:.2f} > {FIB['slv_up_236']:.2f})")
-
     slv_hist = hist["SLV"]
-    if len(slv_hist) >= 21 and slv and slv["volume"]:
-        vols = [x["volume"] for x in slv_hist[-21:-1] if x["volume"]]
-        if vols:
-            avg20 = statistics.fmean(vols)
-            ratio = slv["volume"] / avg20 if avg20 else 0
-            if ratio >= 1.8:
-                triggers.append(f"SLV volume anomaly: {ratio:.2f}x 20d avg")
-            drivers.append(f"SLV vol ratio {ratio:.2f}x vs 20d")
 
     spy_closes = [x["close"] for x in hist["SPY"]]
     if len(spy_closes) >= 61:
@@ -9723,7 +12824,15 @@ def main():
                 triggers.append(f"Vol regime shift proxy: VIXY return z-score {vixy_z:.2f} (>= 2.0)")
             drivers.append(f"VIXY 1d return z-score {vixy_z:.2f}")
 
-    slv_r = returns([x["close"] for x in hist.get("SLV", [])])
+    # SLV stays as macro context only. It no longer seeds trade triggers.
+    if slv and len(slv_hist) >= 21 and slv["volume"]:
+        vols = [x["volume"] for x in slv_hist[-21:-1] if x["volume"]]
+        if vols:
+            avg20 = statistics.fmean(vols)
+            ratio = slv["volume"] / avg20 if avg20 else 0
+            if ratio >= 1.8:
+                drivers.append(f"SLV macro context: volume {ratio:.2f}x vs 20d")
+    slv_r = returns([x["close"] for x in slv_hist])
     for k in ("SPY", "QQQ", "UUP", "UDN", "TLT"):
         r2 = returns([x["close"] for x in hist[k]])
         c20 = corr(slv_r[-20:], r2[-20:]) if len(slv_r) >= 20 and len(r2) >= 20 else None
@@ -9731,7 +12840,7 @@ def main():
         if c20 is not None and c60 is not None:
             delta = abs(c20 - c60)
             if delta >= 0.35:
-                triggers.append(f"Corr break SLV-{k}: 20d {c20:+.2f} vs 60d {c60:+.2f}")
+                drivers.append(f"SLV macro corr shift vs {k}: 20d {c20:+.2f} vs 60d {c60:+.2f}")
 
     mp = market_profile_spy(hist.get("SPY", []), bins=24, lookback=60)
     if mp:
@@ -9765,28 +12874,57 @@ def main():
         }
 
     run_ts_utc = datetime.now(timezone.utc)
-    options_symbols, options_scan_meta = build_options_scan_universe(OPTIONS_FLOW_SYMBOLS or ("SLV",), state)
+    _write_heartbeat_progress(
+        "pre-options-scan",
+        {
+            "elapsedSec": round(float(time.monotonic() - run_started_mono), 1),
+            "quoteErrors": int(sum(1 for x in data_errors if str(x).startswith("quote:"))),
+            "dailyErrors": int(sum(1 for x in data_errors if str(x).startswith("daily:"))),
+        },
+        force_log=True,
+    )
+    options_symbols, options_scan_meta = build_options_scan_universe(
+        OPTIONS_FLOW_SYMBOLS or (PRIMARY_MARKET_PROXY_SYMBOL,),
+        state,
+    )
     options_universe = collect_options_universe(options_symbols, run_ts_utc)
     options_primary = options_universe.get("primary") or {}
     options_watchlist = options_universe.get("watchlist") or []
+    options_all_rows = options_universe.get("allRows") or []
+    options_trigger_candidates = options_universe.get("triggerCandidates") or []
     options_by_symbol = options_universe.get("bySymbol") or {}
+    options_contract_rows_by_symbol = options_universe.get("contractRowsBySymbol") or {}
     options_scan_notes = options_universe.get("notes") or []
     options_scan_policy = options_universe.get("scanPolicy") or {}
     options_scan_stats = options_universe.get("scanStats") or {}
+    options_scan_persistence = store_options_universe_scan_rows(run_ts_utc, options_all_rows, options_by_symbol)
+    options_contract_persistence = store_options_contract_snapshots(
+        run_ts_utc,
+        options_contract_rows_by_symbol,
+        options_by_symbol,
+    )
+    options_trigger_followups = evaluate_options_trigger_followups(
+        options_by_symbol,
+        run_ts_utc,
+        contract_rows_by_symbol=options_contract_rows_by_symbol,
+    )
 
     options_mode = str(options_primary.get("mode") or "fallback-proxy")
     options_state = str(options_primary.get("state") or "OFF")
     options_summary = dict(options_primary.get("summary") or {})
     options_free_score = int(options_primary.get("freeScore") or 0)
-    options_primary_symbol = str(options_primary.get("symbol") or "SLV")
+    options_primary_symbol = str(options_primary.get("symbol") or PRIMARY_MARKET_PROXY_SYMBOL)
     focus_symbol = options_primary_symbol
-    for row in options_watchlist:
-        if row.get("trigger"):
-            focus_symbol = str(row.get("symbol") or options_primary_symbol)
-            break
+    if options_trigger_candidates:
+        focus_symbol = str(options_trigger_candidates[0].get("symbol") or options_primary_symbol)
+    else:
+        for row in options_watchlist:
+            if row.get("trigger"):
+                focus_symbol = str(row.get("symbol") or options_primary_symbol)
+                break
     triggered_watch_symbols = [
         str(row.get("symbol") or "").upper()
-        for row in options_watchlist
+        for row in options_trigger_candidates
         if row.get("trigger")
     ]
     if triggered_watch_symbols:
@@ -9805,6 +12943,9 @@ def main():
             "sourceFreshness": "unknown",
             "sourceSessionDate": run_ts_utc.date().isoformat(),
             "sourceAgeMinutes": None,
+            "priorSessionGrace": False,
+            "weekendPriorSession": False,
+            "openingGraceWindow": bool(_is_market_opening_grace_window(run_ts_utc)),
             "callPremiumNotional": 0.0,
             "putPremiumNotional": 0.0,
             "putCallPremium": None,
@@ -9814,23 +12955,30 @@ def main():
 
     if options_watchlist:
         top = options_watchlist[0]
+        top_bias = str(top.get("bias") or "neutral").lower()
         drivers.append(
             f"Options watchlist top {top.get('symbol')}[{top.get('state')}] longDTE vol {top.get('longDteTotalVol', 0)} "
-            f"pcv {top.get('longDtePutCallVol')}"
+            f"pcv {top.get('longDtePutCallVol')} bias {top_bias}"
         )
-        for row in options_watchlist[:2]:
+    if options_trigger_candidates:
+        top_trigger = options_trigger_candidates[0]
+        drivers.append(
+            f"Options full-scan trigger lead {top_trigger.get('symbol')} score {top_trigger.get('anomalyScore')} "
+            f"bias {top_trigger.get('bias')} longDTE vol {top_trigger.get('longDteTotalVol', 0)}"
+        )
+        seen_triggers = set(triggers)
+        for row in options_trigger_candidates[:OPTIONS_CONFIRMATION_TOP]:
             trigger = row.get("trigger")
-            if trigger:
+            if trigger and trigger not in seen_triggers:
                 triggers.append(trigger)
-    elif slv and len(slv_hist) >= 6 and slv["volume"]:
-        recent = [x["volume"] for x in slv_hist[-6:-1] if x["volume"]]
-        if recent:
-            avg5 = statistics.fmean(recent)
-            if avg5 and (slv["volume"] / avg5) >= 2.2:
-                drivers.append(
-                    "Options proxy signal observed (underlying volume shock), but proxy triggers are disabled."
-                )
-
+                seen_triggers.add(trigger)
+    elif options_watchlist:
+        seen_triggers = set(triggers)
+        for row in options_watchlist[:OPTIONS_CONFIRMATION_TOP]:
+            trigger = row.get("trigger")
+            if trigger and trigger not in seen_triggers:
+                triggers.append(trigger)
+                seen_triggers.add(trigger)
     strict_issues = strict_data_issues(
         quotes=quotes,
         hist=hist,
@@ -9839,6 +12987,7 @@ def main():
         options_mode=options_mode,
         options_summary=options_summary,
     )
+    http_provider_stats = _provider_stats_snapshot()
     if STRICT_DATA_MODE and strict_issues:
         fail_payload = {
             "status": "error",
@@ -9856,9 +13005,14 @@ def main():
             "optionsScanMeta": options_scan_meta,
             "optionsScanPolicy": options_scan_policy,
             "optionsScanStats": options_scan_stats,
+            "optionsScanPersistence": options_scan_persistence,
+            "optionsContractPersistence": options_contract_persistence,
             "optionsSummary": options_summary,
             "optionsWatchlist": options_watchlist,
+            "optionsTriggerCandidates": options_trigger_candidates,
             "optionsUniverseBySymbol": options_by_symbol,
+            "optionsTriggerFollowups": options_trigger_followups,
+            "httpProviderStats": http_provider_stats,
             "requiredSymbols": STRICT_REQUIRED_SYMBOLS,
             "requiredHistoryBars": STRICT_REQUIRED_HIST_BARS,
             "notes": [
@@ -9868,6 +13022,21 @@ def main():
         }
         if options_scan_notes:
             fail_payload.setdefault("notes", []).extend(options_scan_notes)
+        if options_scan_persistence.get("error"):
+            fail_payload.setdefault("notes", []).append(
+                f"Options scan persistence warning: {options_scan_persistence.get('error')}"
+            )
+        _write_heartbeat_progress(
+            "strict-data-gate-fail",
+            {
+                "elapsedSec": round(float(time.monotonic() - run_started_mono), 1),
+                "issues": strict_issues,
+                "optionsState": options_state,
+                "optionsMode": options_mode,
+                "scanStats": options_scan_stats,
+            },
+            force_log=True,
+        )
         error_written, error_write_err = write_latest_error_snapshot(fail_payload)
         if not error_written:
             fail_payload.setdefault("notes", []).append(
@@ -9940,11 +13109,35 @@ def main():
         "prevWeight": 0.72,
     }
 
-    light = "Bear" if len(triggers) >= 3 else "Neutral"
+    scorecard_summary_runtime = load_scorecard_summary(
+        lookback_days=SCORECARD_LOOKBACK_DAYS,
+        actionable_only=True,
+    )
+    options_recommendation_criteria = derive_options_recommendation_thresholds(scorecard_summary_runtime)
+    recommended_options_setups = [
+        row
+        for row in options_trigger_candidates
+        if is_single_options_actionable_candidate(row, conf, thresholds=options_recommendation_criteria)
+    ]
+    recommendation_ready = bool(recommended_options_setups)
+    top_options_trigger = recommended_options_setups[0] if recommended_options_setups else (options_trigger_candidates[0] if options_trigger_candidates else None)
+    single_trigger_options_actionable = bool(recommendation_ready and len(triggers) < RISK_MIN_TRIGGER_COUNT_ACTIONABLE)
+    direction_bias = infer_direction_bias(triggers, lead_row=top_options_trigger)
+    if (len(triggers) >= 2 and conf >= 55) or single_trigger_options_actionable:
+        if direction_bias == "bullish":
+            light = "Bull"
+        elif direction_bias == "bearish":
+            light = "Bear"
+        else:
+            light = "Neutral"
+    else:
+        light = "Neutral"
 
     top = []
-    if slv:
-        top.append(f"SLV close {slv['close']:.2f} vs fib 50% {FIB['slv_down_50']:.2f}")
+    if not top and isinstance(options_summary, dict):
+        top.append(
+            f"{options_primary_symbol} options score {options_free_score} ({options_state}, {options_mode})"
+        )
     top.extend(drivers[:2])
     component_map = {
         str(row.get("name")): row
@@ -9962,24 +13155,24 @@ def main():
     while len(top) < 3:
         top.append("No high-confidence trigger detected")
 
-    is_major_fib = any("below 50% fib" in t or "below 61.8% fib" in t or "above 23.6% fib" in t for t in triggers)
-    has_vol_confirm = any("volume anomaly" in t for t in triggers)
-    has_volreg_confirm = any("Vol regime shift" in t for t in triggers)
-    critical = bool(is_major_fib and (has_vol_confirm or has_volreg_confirm))
+    critical = is_critical_options_candidate(
+        top_options_trigger,
+        conf,
+        recommendation_thresholds=options_recommendation_criteria,
+    )
 
     trigger_count = len(triggers)
-    base_gate = (trigger_count >= 2 and conf >= 55) or critical
+    base_gate = (trigger_count >= 2 and conf >= 55) or critical or single_trigger_options_actionable
     should_alert = base_gate and (state["alertsSent"] < ALERT_CAP_PER_DAY or critical)
     if should_alert:
         state["alertsSent"] += 1
 
     trigger_family = infer_trigger_family(triggers)
-    direction_bias = infer_direction_bias(triggers)
-    playbook_action = infer_playbook_action(triggers)
-    reason_codes = build_reason_codes(triggers, options_state, data_errors)
+    playbook_action = infer_playbook_action(triggers, lead_row=top_options_trigger)
+    reason_codes = build_reason_codes(triggers, options_state, data_errors, lead_row=top_options_trigger)
     signal_bucket = infer_signal_bucket(options_state, reason_codes)
     expected_horizon_sessions = derive_expected_horizon_sessions(trigger_family)
-    invalidation_level = derive_invalidation_level(triggers, slv)
+    invalidation_level = derive_invalidation_level(triggers, focus_symbol, quotes.get(focus_symbol), top_options_trigger)
     risk_load = current_actionable_signal_load(symbol=focus_symbol, lookback_hours=RISK_LOOKBACK_HOURS)
     risk_guardrails = build_risk_guardrails(
         should_alert=should_alert,
@@ -9990,6 +13183,8 @@ def main():
         trigger_family=trigger_family,
         data_error_count=len(data_errors),
         risk_load=risk_load,
+        recommendation_ready=recommendation_ready,
+        single_trigger_options_actionable=single_trigger_options_actionable,
     )
     trade_decision = risk_guardrails.get("decision")
     actionability = risk_guardrails.get("actionability")
@@ -10011,16 +13206,15 @@ def main():
         else "Strict mode: OFF (degraded/fallback proxy paths allowed)."
     )
     options_source_health = load_options_source_health(lookback_runs=36)
-    human_readable = build_human_readable_sections(
-        focus_symbol=focus_symbol,
-        confidence=conf,
-        options_primary_symbol=options_primary_symbol,
-        options_state=options_state,
-        options_mode=options_mode,
-        options_watchlist=options_watchlist,
-        triggers=triggers,
-        confidence_composite=confidence_composite,
-    )
+    followup_registration = register_options_trigger_followups(run_ts_utc, options_trigger_candidates, options_by_symbol)
+    followup_tracking_snapshot = load_followup_tracking_snapshot(max_days=5, active_limit=12)
+    options_trigger_followups = dict(options_trigger_followups or {})
+    options_trigger_followups["registered"] = int(followup_registration.get("registered") or 0)
+    options_trigger_followups["duplicates"] = int(followup_registration.get("duplicates") or 0)
+    options_trigger_followups["registrationSkipped"] = int(followup_registration.get("skipped") or 0)
+    if followup_registration.get("error"):
+        options_trigger_followups["registrationError"] = followup_registration.get("error")
+    options_trigger_followups["trackingSnapshot"] = followup_tracking_snapshot
 
     out = {
         "asOf": run_ts,
@@ -10055,8 +13249,24 @@ def main():
         "optionsScanMeta": options_scan_meta,
         "optionsScanPolicy": options_scan_policy,
         "optionsScanStats": options_scan_stats,
+        "optionsScanPersistence": options_scan_persistence,
+        "optionsContractPersistence": options_contract_persistence,
         "optionsSummary": options_summary,
+        "httpProviderStats": http_provider_stats,
+        "optionsTriggerCriteria": {
+            "scoreMin": round(float(OPTIONS_FLOW_TRIGGER_SCORE_MIN), 2),
+            "longDteMin": int(OPTIONS_FLOW_LONG_DTE_MIN),
+            "longDteTotalVolMin": int(OPTIONS_FLOW_LONG_TOTAL_VOL_MIN),
+            "longDteTotalPremiumNotionalMin": round(float(OPTIONS_FLOW_LONG_PREMIUM_TRIGGER_MIN), 2),
+            "longFlowGateMode": "volume_or_premium",
+            "directionConfidenceMin": int(OPTIONS_FLOW_DIRECTION_CONFIDENCE_MIN),
+            "requiresOnFreeOrApprovedPriorSession": True,
+        },
+        "optionsRecommendationCriteria": dict(options_recommendation_criteria or {}),
         "optionsWatchlist": options_watchlist,
+        "optionsTriggerCandidates": options_trigger_candidates,
+        "recommendedOptionsSetups": recommended_options_setups,
+        "optionsTriggerFollowups": options_trigger_followups,
         "optionsUniverseBySymbol": options_by_symbol,
         "optionsSourceHealth": options_source_health,
         "universeLeaders": leaders,
@@ -10070,18 +13280,26 @@ def main():
         "riskGuardrails": risk_guardrails,
         "dbPath": DB_PATH,
         "dbBackupPath": BACKUP_DB_PATH,
-        "alertGate": {"baseGate": base_gate, "rule": "trigger_count>=2 and confidence>=55 unless CRITICAL"},
+        "alertGate": {
+            "baseGate": base_gate,
+            "rule": (
+                "trigger_count>=2 and confidence>=55, OR CRITICAL, "
+                "OR one high-quality options trigger passes the elevated single-trigger gate"
+            ),
+        },
+        "singleTriggerOptionsActionable": bool(single_trigger_options_actionable),
         "dataGaps": paid_data_gaps,
         "paidDataGaps": paid_data_gaps,
         "confidenceComposite": confidence_composite,
         "confidenceCalibration": cal_meta,
-        "humanReadable": human_readable,
+        "humanReadable": {},
         "notes": [
             options_status_line,
             data_mode_line,
             f"Options wide-net scan ({len(options_symbols)} symbols) then watchlist whittle: {', '.join(options_symbols)}",
             f"Options candidate universe size: {int(options_scan_meta.get('candidateUniverseSize') or 0)} symbols.",
             "Broader rotating scan active with time-budgeted deepen step (SPX/NDX/R3K).",
+            "Options anomaly score is a signal-strength metric (not a price).",
             (
                 "Confidence path: "
                 f"prePenalty={confidence_composite.get('prePenaltyScore')}, "
@@ -10097,18 +13315,100 @@ def main():
             "Top options watch significance: "
             f"{top_watch.get('symbol')} tier={top_watch.get('significanceTier')} "
             f"longPrem={_fmt_usd_compact(top_watch.get('longDteTotalPremiumNotional'))} "
+            f"bias={str(top_watch.get('bias') or 'neutral').lower()} "
             f"directionConf={top_watch.get('directionalConfidencePct')}."
         )
     if options_scan_notes:
         out["notes"].extend(options_scan_notes)
+    stored_scan_rows = int(options_scan_persistence.get("stored") or 0)
+    if stored_scan_rows > 0:
+        out["notes"].append(f"Persisted {stored_scan_rows} scanned option symbols for backward OI/volume analysis.")
+    if options_scan_persistence.get("error"):
+        out["notes"].append(f"Options scan persistence warning: {options_scan_persistence.get('error')}")
+    stored_contract_rows = int(options_contract_persistence.get("stored") or 0)
+    if stored_contract_rows > 0:
+        out["notes"].append(f"Persisted {stored_contract_rows} long-DTE contract snapshots for contract-level OI follow-up.")
+    if options_contract_persistence.get("error"):
+        out["notes"].append(f"Options contract persistence warning: {options_contract_persistence.get('error')}")
     if options_source_health.get("status") == "ok":
         out["notes"].append(
             f"Options source health ({options_source_health.get('lookbackRuns')} runs): ON_FREE rate {int(round(100 * options_source_health.get('onFreeRate', 0.0)))}%"
         )
+    followups_checked = int(options_trigger_followups.get("checked") or 0)
+    followups_pending = int(options_trigger_followups.get("pending") or 0)
+    if followups_checked > 0:
+        out["notes"].append(
+            "OI follow-up checks "
+            f"confirmed={int(options_trigger_followups.get('confirmed') or 0)}, "
+            f"rejected={int(options_trigger_followups.get('rejected') or 0)}, "
+            f"failed={int(options_trigger_followups.get('failed') or 0)}, "
+            f"unresolved={int(options_trigger_followups.get('unresolved') or 0)}."
+        )
+        history_used = int(options_trigger_followups.get("historyFallbackUsed") or 0)
+        if history_used > 0:
+            out["notes"].append(
+                f"OI follow-up history fallback used for {history_used} symbol(s) from prior stored scans."
+            )
+    elif followups_pending > 0:
+        out["notes"].append(f"OI follow-up pending queue: {followups_pending} trigger(s) awaiting next source session.")
+    if int(options_trigger_followups.get("activeConfirmed") or 0) > 0:
+        out["notes"].append(
+            f"Active confirmed trigger lifecycle count: {int(options_trigger_followups.get('activeConfirmed') or 0)}."
+        )
+    if int(options_trigger_followups.get("registered") or 0) > 0:
+        out["notes"].append(
+            f"Tracked {int(options_trigger_followups.get('registered') or 0)} new trigger anchor(s) for next-session OI verification."
+        )
+    if isinstance(options_recommendation_criteria, dict):
+        out["notes"].append(
+            "Recommendation bar "
+            f"{options_recommendation_criteria.get('status', 'base')}: "
+            f"score>={options_recommendation_criteria.get('scoreMin')} "
+            f"direction>={options_recommendation_criteria.get('directionConfidenceMin')} "
+            f"confidence>={options_recommendation_criteria.get('confidenceMin')}."
+        )
+    if single_trigger_options_actionable:
+        out["notes"].append("Single high-quality options trigger passed the elevated actionability gate.")
+    if options_trigger_followups.get("registrationError"):
+        out["notes"].append(f"Trigger follow-up registration warning: {options_trigger_followups.get('registrationError')}")
+    tracking_status = (options_trigger_followups.get("trackingSnapshot") or {}).get("status")
+    if tracking_status == "error":
+        out["notes"].append(
+            f"Trigger lifecycle tracking warning: {(options_trigger_followups.get('trackingSnapshot') or {}).get('error') or 'unknown error'}"
+        )
     if trade_decision == "NO_TRADE":
         out["notes"].append(f"No-trade policy gate active: {risk_guardrails.get('decisionReason')}")
-    if should_alert:
-        out["notes"].append("Scorecard follow-up: backfill directional_hit_1s after next session and directional_hit_3s after 3 sessions in trade_outcomes or data/alert_outcome_log.csv")
+    trade_outcome_labeling = run_trade_outcome_labeling(
+        max_rows=TRADE_OUTCOME_LABEL_MAX_ROWS,
+        strict=False,
+        now_utc=run_ts_utc,
+    )
+    out["tradeOutcomeLabeling"] = trade_outcome_labeling
+    if int(trade_outcome_labeling.get("updatedRows") or 0) > 0:
+        out["notes"].append(
+            f"Scorecard refresh: labeled {int(trade_outcome_labeling.get('updatedRows') or 0)} prior alert outcome row(s)."
+        )
+    elif trade_outcome_labeling.get("status") not in {"ok", "no-pending"}:
+        out["notes"].append(
+            f"Scorecard refresh warning: {trade_outcome_labeling.get('status')} ({trade_outcome_labeling.get('fatalError') or trade_outcome_labeling.get('note') or 'see tradeOutcomeLabeling'})"
+        )
+    scorecard_summary = load_scorecard_summary(
+        lookback_days=SCORECARD_LOOKBACK_DAYS,
+        actionable_only=True,
+    )
+    out["scorecardSummary"] = scorecard_summary
+    if (
+        isinstance(scorecard_summary, dict)
+        and str(scorecard_summary.get("status")) == "ok"
+        and int(scorecard_summary.get("labeled1s") or 0) > 0
+    ):
+        hit1 = scorecard_summary.get("directionalHitRate1s")
+        if isinstance(hit1, (int, float)):
+            out["notes"].append(
+                f"Actionable scorecard {int(scorecard_summary.get('lookbackDays') or SCORECARD_LOOKBACK_DAYS)}d: "
+                f"T+1 directional hit rate {int(round(float(hit1) * 100))}% over {int(scorecard_summary.get('labeled1s') or 0)} labeled setups."
+            )
+    out["humanReadable"] = attach_human_readable_payload(out, out.get("humanReadable"))
     try:
         store_run(out)
         if not store_signal_event_and_outcome_stub(out):
@@ -10135,6 +13435,19 @@ def main():
         except Exception as e:
             out.setdefault("notes", []).append(f"Latest error snapshot cleanup warning: {_err_text(e)}")
 
+    _write_heartbeat_progress(
+        "complete",
+        {
+            "elapsedSec": round(float(time.monotonic() - run_started_mono), 1),
+            "optionsState": out.get("optionsState"),
+            "optionsMode": out.get("optionsMode"),
+            "triggerCount": int(len(out.get("triggers", []))),
+            "confidence": out.get("confidence"),
+            "scanStats": out.get("optionsScanStats"),
+            "httpProviderStats": out.get("httpProviderStats"),
+        },
+        force_log=True,
+    )
     print(json.dumps(out))
 
 

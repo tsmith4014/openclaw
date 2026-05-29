@@ -209,14 +209,20 @@ The goal: Be helpful without being annoying. Check in a few times a day, do usef
 
 ## Market Heartbeat Access (Critical)
 
-When Chad asks market/heartbeat questions (especially SLV options flow, fib levels, trigger state), do **not** answer from memory alone.
+When Chad asks market/heartbeat questions (options activity, trigger state, confidence), do **not** answer from memory alone.
 
 Quick retrieval order:
-1. Read `data/latest_heartbeat.json` if present.
-2. If missing/stale, query `data/market_heartbeat.sqlite` (`heartbeat_runs` latest row).
-3. If needed, run `python3 scripts/latest_heartbeat_context.py` to produce concise context.
+1. Read `data/latest_heartbeat_launchd.json` when present (launchd-run payload).
+2. Else read `data/latest_heartbeat.json`.
+3. If missing/stale, query `data/market_heartbeat.sqlite` (`heartbeat_runs` latest row).
+4. If needed, run `python3 scripts/latest_heartbeat_context.py` for concise context.
 
-If options mode is `fallback-proxy`, explicitly say options-flow confidence is limited.
+Interpretation rules:
+- Treat `optionsTriggerCandidates` as the primary full-scan anomaly trigger source.
+- `optionsWatchlist` is for top situational monitoring and may differ from trigger candidates.
+- `anomalyScore` is a signal-strength score, **not** a price.
+- In replay notes, `A -> B` means baseline score to adjusted replay score, **not** price movement.
+- If options mode is `fallback-proxy`, explicitly say options-flow confidence is limited.
 
 ## Upstream Maintenance (Critical)
 
